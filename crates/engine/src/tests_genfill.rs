@@ -422,7 +422,7 @@ fn retry_fetches_an_accepted_generation_instead_of_paying_again() {
     crate::genfill_send::testing::generate(&mut s, serde_json::json!({"provider": "bfl"})).unwrap();
     assert_eq!(posts(&mock), 1, "fetched, not bought again");
     assert!(shown(&s, 0).is_some());
-    assert!(s.genfill.resume.is_none());
+    assert!(s.genfill.resumes.is_empty());
     let _ = std::fs::remove_dir_all(dir);
 }
 

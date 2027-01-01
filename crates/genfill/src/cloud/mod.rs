@@ -564,6 +564,11 @@ impl Accepted {
         l.push((p, slot, v));
     }
 
+    /// The service says that job is over (moderated, failed, filtered whole): there is nothing to fetch.
+    fn forget(&self, p: Provider, slot: u32) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).retain(|(q, s, _)| !(*q == p && *s == slot));
+    }
+
     /// Accepted generations awaiting results.
     pub fn len(&self) -> usize {
         self.0.lock().unwrap_or_else(PoisonError::into_inner).len()
@@ -583,6 +588,12 @@ impl Control<'_> {
 
     fn accepted(&self, p: Provider, slot: u32) -> Option<Value> {
         self.accepted.and_then(|a| a.get(p, slot))
+    }
+
+    fn forget(&self, p: Provider, slot: u32) {
+        if let Some(a) = self.accepted {
+            a.forget(p, slot);
+        }
     }
 }
 
@@ -896,11 +907,13 @@ pub struct Posting<'a> {
 pub struct Outcome {
     pub images: Vec<Image>,
     pub error: Option<GenError>,
+    /// A picture of a batch the service made did not arrive: asking for the same request again fetches it.
+    pub owed: bool,
 }
 
 impl Outcome {
     fn failed(e: GenError) -> Outcome {
-        Outcome { images: Vec::new(), error: Some(e) }
+        Outcome { error: Some(e), ..Outcome::default() }
     }
 }
 
@@ -909,7 +922,7 @@ impl Outcome {
 pub fn post_generation(p: Provider, key: &str, at: &Endpoint, r: &Request, ctl: &Control, post: &Posting) -> Outcome {
     if p.is_local() {
         return match local(r, ctl) {
-            Ok(images) => Outcome { images, error: None },
+            Ok(images) => Outcome { images, ..Outcome::default() },
             Err(e) => Outcome::failed(e),
         };
     }
@@ -938,10 +951,11 @@ pub fn post_generation(p: Provider, key: &str, at: &Endpoint, r: &Request, ctl: 
     let n = r.variations.clamp(1, 8);
     let started = Instant::now();
     let mut out = Vec::new();
+    let mut owed = false;
     let done = match p {
         Provider::OpenAi => openai(key, at, r, n, ctl, post, &mut out),
         Provider::Bfl => (0..n).try_for_each(|i| bfl(key, at, r, i, ctl, started, post).map(|image| out.push(image))),
-        Provider::Fal => fal(key, at, r, n, ctl, started, post, &mut out),
+        Provider::Fal => fal(key, at, r, n, ctl, started, post, &mut out, &mut owed),
         Provider::Local => local(r, ctl).map(|images| out.extend(images)),
     };
     let error = done.err().map(|e| match e {
@@ -956,7 +970,7 @@ pub fn post_generation(p: Provider, key: &str, at: &Endpoint, r: &Request, ctl: 
         GenError::Provider(t) => GenError::Provider(redact(&t, key)),
         e => e,
     });
-    Outcome { images: out, error }
+    Outcome { images: out, error, owed }
 }
 
 /// [`post_generation`] with the default models and nothing held back, for the tests of the requests themselves.
@@ -1050,10 +1064,19 @@ fn openai_with(
         if data.is_empty() {
             return Err(GenError::Provider("no images in the reply".into()));
         }
-        // never more decoded than asked for
+        // never more decoded than asked for; one that can't be read takes none of the others (all are paid for)
+        let mut unreadable = None;
         for d in data.iter().take(ask as usize) {
-            let b = d.get("b64_json").and_then(Value::as_str).ok_or_else(|| GenError::Provider("an image without data".into()))?;
-            out.push(decode_b64_png(b)?);
+            let b = d.get("b64_json").and_then(Value::as_str).ok_or_else(|| GenError::Provider("an image without data".into()));
+            match b.and_then(decode_b64_png) {
+                Ok(image) => out.push(image),
+                Err(e) => {
+                    unreadable.get_or_insert(e);
+                }
+            }
+        }
+        if let Some(e) = unreadable {
+            return Err(e);
         }
     }
     Ok(())
@@ -1146,8 +1169,14 @@ fn bfl(key: &str, at: &Endpoint, r: &Request, i: u32, ctl: &Control, started: In
     let res = poll(Provider::Bfl, &polling, &headers[..1], ctl, started, |v| match v.get("status").and_then(Value::as_str).unwrap_or_default() {
         "Ready" => Ok(true),
         "Pending" | "Reasoning" | "Generating" | "Queued" | "Task not found" => Ok(false),
-        s if s.contains("Moderated") => Err(GenError::Refused(s.to_string())),
-        s @ ("Error" | "Failed") => Err(GenError::Failed(format!("status {s}"))),
+        s if s.contains("Moderated") => {
+            ctl.forget(Provider::Bfl, i);
+            Err(GenError::Refused(s.to_string()))
+        }
+        s @ ("Error" | "Failed") => {
+            ctl.forget(Provider::Bfl, i);
+            Err(GenError::Failed(format!("status {s}")))
+        }
         s => Err(GenError::Provider(format!("status {s}"))),
     })?;
     let sample = res.pointer("/result/sample").and_then(Value::as_str).ok_or_else(|| GenError::Provider("no result image".into()))?;
@@ -1155,7 +1184,17 @@ fn bfl(key: &str, at: &Endpoint, r: &Request, i: u32, ctl: &Control, started: In
 }
 
 #[allow(clippy::too_many_arguments)]
-fn fal(key: &str, at: &Endpoint, r: &Request, n: u32, ctl: &Control, started: Instant, post: &Posting, out: &mut Vec<Image>) -> Result<(), GenError> {
+fn fal(
+    key: &str,
+    at: &Endpoint,
+    r: &Request,
+    n: u32,
+    ctl: &Control,
+    started: Instant,
+    post: &Posting,
+    out: &mut Vec<Image>,
+    owed: &mut bool,
+) -> Result<(), GenError> {
     let (image, mask) = pngs(Provider::Fal, r)?;
     let erase = r.intent == Intent::Erase;
     let (img_uri, mask_uri) = (format!("data:image/png;base64,{}", b64_encode(&image)), format!("data:image/png;base64,{}", b64_encode(&mask)));
@@ -1165,7 +1204,7 @@ fn fal(key: &str, at: &Endpoint, r: &Request, n: u32, ctl: &Control, started: In
         ("Accept", "application/json".to_string()),
         ("X-Fal-Store-IO", "0".to_string()),
     ];
-    let one = |slot: u32, model: &str, body: Value, asked: u32| -> Result<Vec<Image>, GenError> {
+    let one = |slot: u32, model: &str, body: Value, asked: u32, out: &mut Vec<Image>, owed: &mut bool| -> Result<(), GenError> {
         let addresses =
             |v: &Value| -> Option<(String, String)> { Some((v.get("status")?.as_str()?.to_string(), v.get("response")?.as_str()?.to_string())) };
         // reuse an accepted generation instead of paying twice
@@ -1206,6 +1245,11 @@ fn fal(key: &str, at: &Endpoint, r: &Request, n: u32, ctl: &Control, started: In
         };
         let (su, ru) = (at.follow(Provider::Fal, &status_url)?, at.follow(Provider::Fal, &response_url)?);
         poll(Provider::Fal, &su, &headers[..1], ctl, started, |v| match v.get("status").and_then(Value::as_str).unwrap_or_default() {
+            // (a failed request is completed too, and says so)
+            "COMPLETED" if v.get("error").is_some_and(|e| !e.is_null()) => {
+                ctl.forget(Provider::Fal, slot);
+                Err(GenError::Failed(error_text(v.to_string().as_bytes())))
+            }
             "COMPLETED" => Ok(true),
             "IN_QUEUE" | "IN_PROGRESS" => Ok(false),
             s => Err(GenError::Provider(format!("status {s}"))),
@@ -1213,26 +1257,55 @@ fn fal(key: &str, at: &Endpoint, r: &Request, n: u32, ctl: &Control, started: In
         let (status, reply) = call("GET", &ru, &headers[..1], None, ctl)?;
         check_status(Provider::Fal, status, &reply)?;
         let v = json_body(&reply)?;
-        if v.get("has_nsfw_concepts").and_then(Value::as_array).is_some_and(|a| a.iter().any(|b| b.as_bool() == Some(true))) {
-            return Err(GenError::Refused("the result was filtered".into()));
-        }
-        let imgs: Vec<&str> = match v.get("images").and_then(Value::as_array) {
-            Some(a) => a.iter().filter_map(|i| i.get("url").and_then(Value::as_str)).collect(),
-            None => v.pointer("/image/url").and_then(Value::as_str).into_iter().collect(),
+        // each picture stands for itself: one filtered or unreadable one takes none of the others with it
+        let asked = asked as usize;
+        let flags: Vec<bool> = v
+            .get("has_nsfw_concepts")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().take(asked).map(|b| b.as_bool() == Some(true)).collect())
+            .unwrap_or_default();
+        let imgs: Vec<Option<&str>> = match v.get("images").and_then(Value::as_array) {
+            Some(a) => a.iter().take(asked).map(|i| i.get("url").and_then(Value::as_str)).collect(),
+            None => v.pointer("/image/url").and_then(Value::as_str).map(Some).into_iter().collect(),
         };
-        if imgs.is_empty() {
+        let filtered = flags.iter().filter(|f| **f).count();
+        let had = out.len();
+        let (mut unfetched, mut nameless) = (None, false);
+        for (k, url) in imgs.iter().enumerate() {
+            if flags.get(k) == Some(&true) {
+                continue;
+            }
+            let Some(url) = url else {
+                nameless = true;
+                continue;
+            };
+            match fetch_image(Provider::Fal, at, url, ctl) {
+                Ok(image) => out.push(image),
+                Err(e) => {
+                    unfetched.get_or_insert(e);
+                }
+            }
+        }
+        if let Some(e) = unfetched {
+            *owed = true;
+            return Err(e);
+        }
+        // nothing came and nothing will: the job is over
+        if out.len() == had {
+            ctl.forget(Provider::Fal, slot);
+        }
+        if filtered > 0 {
+            return Err(GenError::Refused(format!("{filtered} of {} pictures filtered", imgs.len().max(filtered))));
+        }
+        if imgs.is_empty() || nameless {
             return Err(GenError::Provider("no images in the reply".into()));
         }
-        imgs.into_iter().take(asked as usize).map(|u| fetch_image(Provider::Fal, at, u, ctl)).collect()
+        Ok(())
     };
     if erase {
         for slot in 0..n {
-            out.extend(one(
-                slot,
-                FAL.remove_model,
-                json!({"image_url": img_uri, "mask_url": mask_uri, "model": "best_quality", "mask_expansion": 4}),
-                1,
-            )?);
+            let body = json!({"image_url": img_uri, "mask_url": mask_uri, "model": "best_quality", "mask_expansion": 4});
+            one(slot, FAL.remove_model, body, 1, out, owed)?;
         }
         Ok(())
     } else {
@@ -1241,8 +1314,9 @@ fn fal(key: &str, at: &Endpoint, r: &Request, n: u32, ctl: &Control, started: In
             FAL.fill_model,
             json!({"prompt": r.prompt.trim(), "image_url": img_uri, "mask_url": mask_uri, "num_images": n.min(FAL.per_request), "output_format": "png", "safety_tolerance": "2", "sync_mode": true, "seed": r.seed % 4_294_967_294}),
             n.min(FAL.per_request),
+            out,
+            owed,
         )
-        .map(|images| out.extend(images))
     }
 }
 

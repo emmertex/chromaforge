@@ -15,7 +15,7 @@ use lcc_raster::Rgb32f;
 
 use super::{Job, NEEDS_PRESS, PLAN_TTL, PlanView, Totals, Wanted, WantedJob};
 use crate::activity::Cancel;
-use crate::genfill::{Generated, JobState, Limits, MAX_REQUESTS, MAX_VARIATION_BYTES, MAX_VARIATIONS, PatchCache, Plan, RESUME_FOR, Record, Resume};
+use crate::genfill::{Generated, JobState, Limits, MAX_REQUESTS, MAX_VARIATION_BYTES, MAX_VARIATIONS, PatchCache, Plan, Record, Resume, ResumeOf};
 use crate::{Session, genfill};
 
 /// What a plan and a send say when the photo is not as it was approved.
@@ -92,8 +92,28 @@ pub(crate) struct BuildInput {
     key_source: KeySource,
     endpoint: Endpoint,
     models: Vec<String>,
-    resume: Option<Resume>,
+    /// What services accepted and have not delivered, for a send like this one.
+    resumes: Vec<Resume>,
+    /// The photo's file as it is ([`file_hash`]): what Fill Edges uploads is cut from it.
+    file: u64,
     restorable: Vec<String>,
+}
+
+impl BuildInput {
+    /// What to keep of a request, so that sending the same again fetches it.
+    fn owed(&self, of: ResumeOf, id: &str, accepted: &Arc<Accepted>) -> Resume {
+        Resume {
+            photo: self.wanted.photo,
+            of,
+            provider: self.provider.info().id.to_string(),
+            prompt: self.prompt.clone(),
+            intent: self.intent,
+            variations: self.n,
+            id: id.to_string(),
+            accepted: accepted.clone(),
+            at: web_time::Instant::now(),
+        }
+    }
 }
 
 /// One area, ready to post: the request holds the picture and mask as they are sent.
@@ -115,6 +135,8 @@ struct EdgeItem {
     prepared: crate::expand::EdgePrepared,
     request: Request,
     id: String,
+    of: ResumeOf,
+    accepted: Arc<Accepted>,
 }
 
 enum Items {
@@ -202,7 +224,13 @@ pub(crate) fn build(input: BuildInput, cancel: &AtomicBool) -> Result<SendPlan, 
     let items = if input.wanted.job == WantedJob::Edges {
         let rect = crate::expand::fill_area(&input.settings, info.lens.as_ref(), src.width, src.height).ok_or(crate::expand::NOTHING_TO_FILL)?;
         let mut prepared = crate::expand::edge_prepare(provider, src, rect)?;
-        let id = genfill::new_id(input.wanted.photo.0);
+        // what a service accepted for this very upload is fetched, not sent (and paid for) again
+        let of = ResumeOf::Edges { file: input.file, rect: rect.map(f64::to_bits) };
+        let (id, accepted) = match input.resumes.iter().rev().find(|r| r.of == of) {
+            Some(r) => (r.id.clone(), r.accepted.clone()),
+            None => (genfill::new_id(input.wanted.photo.0), Arc::new(Accepted::default())),
+        };
+        resumed = u32::try_from(accepted.len()).unwrap_or(u32::MAX);
         let request = Request {
             width: prepared.send.0,
             height: prepared.send.1,
@@ -213,14 +241,14 @@ pub(crate) fn build(input: BuildInput, cancel: &AtomicBool) -> Result<SendPlan, 
             variations: 1,
             seed: u64::from_str_radix(&id, 16).unwrap_or(1),
         };
-        tally.add(provider, input.intent, prepared.send, 1, 0);
+        tally.add(provider, input.intent, prepared.send, 1, resumed);
         scale = prepared.k;
-        Items::Edges(Box::new(EdgeItem { prepared, request, id }))
+        Items::Edges(Box::new(EdgeItem { prepared, request, id, of, accepted }))
     } else {
         let lim = Limits::for_provider(provider);
         let mut items: Vec<AreaItem> = Vec::new();
         let mut held = 0usize;
-        let mut resume = input.resume.clone();
+        let mut kept = input.resumes.clone();
         for (index, stroke, spot) in &input.spots {
             stopped()?;
             let plan = match genfill::plan(spot, &input.settings, info.lens.as_ref(), src.width, src.height, lim) {
@@ -233,7 +261,7 @@ pub(crate) fn build(input: BuildInput, cancel: &AtomicBool) -> Result<SendPlan, 
                 }
             };
             // what a service accepted before a failure is fetched, not sent (and paid for) again
-            let again = resume.take_if(|r| r.stroke == *stroke);
+            let again = kept.iter().rposition(|r| r.of == ResumeOf::Area(*stroke)).map(|i| kept.remove(i));
             let (id, accepted) = match &again {
                 Some(r) => (r.id.clone(), r.accepted.clone()),
                 None => (genfill::new_id(input.wanted.photo.0), Arc::new(Accepted::default())),
@@ -301,6 +329,17 @@ pub(crate) fn build(input: BuildInput, cancel: &AtomicBool) -> Result<SendPlan, 
     Ok(SendPlan { view, input, items, made: web_time::Instant::now() })
 }
 
+/// The photo's file as it is: which one, its size and when it was written.
+fn file_hash(p: &lcc_catalog::Photo) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    serde_json::to_vec(&(&p.source, p.file_size, p.width, p.height)).ok().hash(&mut h);
+    if let lcc_catalog::Source::File { path } = &p.source {
+        std::fs::metadata(path).ok().and_then(|m| m.modified().ok()).hash(&mut h);
+    }
+    h.finish()
+}
+
 /// A key's last four characters.
 fn hint(key: &str) -> String {
     let mut last: Vec<char> = key.chars().rev().take(4).collect();
@@ -347,6 +386,7 @@ struct AreaDone {
 
 /// What is said of a result the service accepted and has not delivered.
 const FETCHABLE: &str = "The service already made it: Retry within a few minutes fetches it without paying again.";
+const FETCHABLE_EDGES: &str = "The service already made it: Fill Edges again within a few minutes fetches it without paying again.";
 
 /// How a run ended.
 #[derive(Default)]
@@ -369,6 +409,8 @@ pub(super) struct Run {
     turned: Condvar,
     done: Mutex<VecDeque<AreaDone>>,
     end: Mutex<RunEnd>,
+    /// An area that failed can be fetched without paying again.
+    fetchable: AtomicBool,
     /// What the session applied and what failed, as the areas come in.
     applied: Mutex<Vec<Generated>>,
     failed: Mutex<Vec<(usize, u64, String)>>,
@@ -478,8 +520,8 @@ fn post(
     if input.provider.is_local() {
         // nothing is sent: Cancel stops it at once
         return match lcc_genfill::local::generate(request, cancel, progress) {
-            Ok(images) => Outcome { images, error: None },
-            Err(e) => Outcome { images: Vec::new(), error: Some(e) },
+            Ok(images) => Outcome { images, ..Outcome::default() },
+            Err(e) => Outcome { error: Some(e), ..Outcome::default() },
         };
     }
     // Cancel means send nothing more: a request not fully sent is broken off (`abort_unsent`), and what was sent is
@@ -532,17 +574,8 @@ fn run_areas(job: &Arc<Job>, plan: &SendPlan, cache: &PatchCache, may_post: &dyn
         // (kept for a retry only where the service accepted something that has not arrived: all of an area's
         // results, or some of them)
         let short = error.is_some() && item.accepted.len() > out.images.len();
-        let resume = ((outcome.is_err() && !item.accepted.is_empty()) || short).then(|| Resume {
-            photo: input.wanted.photo,
-            stroke: item.stroke,
-            provider: input.provider.info().id.to_string(),
-            prompt: input.prompt.trim().to_string(),
-            intent: input.intent,
-            variations: input.n,
-            id: item.id.clone(),
-            accepted: item.accepted.clone(),
-            at: web_time::Instant::now(),
-        });
+        let resume = (!item.accepted.is_empty() && (outcome.is_err() || short || out.owed))
+            .then(|| input.owed(ResumeOf::Area(item.stroke), &item.id, &item.accepted));
         lock(&job.run.done).push_back(AreaDone { index: item.index, stroke: item.stroke, spot: item.spot.clone(), outcome, resume });
         done += lcc_genfill::cloud::requests_for(input.provider, input.n, input.intent == Intent::Erase);
         progress(done.min(total), total);
@@ -566,10 +599,11 @@ pub(crate) fn post_edges(send: EdgeSend, cancel: &AtomicBool) -> Result<EdgeResu
     };
     let Items::Edges(item) = &plan.items else { return Err("this send is not a Fill Edges".into()) };
     let may_post = || !cancel.load(Ordering::Relaxed);
-    let accepted = Accepted::default();
-    let out = post(&plan.input, &item.request, &accepted, &may_post, cancel, &|_, _| {});
+    let out = post(&plan.input, &item.request, &item.accepted, &may_post, cancel, &|_, _| {});
     let Some(img) = out.images.first() else {
-        return Err(out.error.map_or_else(|| "the provider sent no image".to_string(), |e| e.to_string()));
+        let why = out.error.map_or_else(|| "the provider sent no image".to_string(), |e| e.to_string());
+        // (the session keeps it: [`Session::genfill_send_approved`])
+        return Err(if item.accepted.is_empty() { why } else { format!("{why}. {FETCHABLE_EDGES}") });
     };
     let provider = plan.input.provider.info().id;
     let layer = crate::expand::edge_finish(&item.prepared, img, provider)?;
@@ -646,9 +680,7 @@ impl Session {
         let bytes = serde_json::to_vec(&(&p.source, p.file_size, p.width, p.height, settings)).ok()?;
         let mut h = std::collections::hash_map::DefaultHasher::new();
         bytes.hash(&mut h);
-        if let lcc_catalog::Source::File { path } = &p.source {
-            std::fs::metadata(path).ok().and_then(|m| m.modified().ok()).hash(&mut h);
-        }
+        file_hash(p).hash(&mut h);
         Some(h.finish())
     }
 
@@ -702,14 +734,7 @@ impl Session {
             self.genfill_estimate(wanted)?;
         }
         let n = wanted.variations.clamp(1, MAX_VARIATIONS);
-        let resume = self.genfill.resume.clone().filter(|r| {
-            r.photo == wanted.photo
-                && r.provider == provider.info().id
-                && r.prompt == prompt.trim()
-                && r.intent == intent
-                && r.variations == n
-                && r.at.elapsed() < RESUME_FOR
-        });
+        let resumes = self.genfill.resumes_for(wanted.photo, provider.info().id, prompt.trim(), intent, n);
         let restorable = self.genfill_restorable(wanted.photo, &spots);
         let basis = self.genfill_basis(wanted).ok_or("no such photo")?;
         Ok(BuildInput {
@@ -729,7 +754,8 @@ impl Session {
             key_source,
             endpoint,
             models: lcc_genfill::cloud::models_for(provider, intent),
-            resume,
+            resumes,
+            file: file_hash(&p),
             restorable,
         })
     }
@@ -857,6 +883,11 @@ impl Session {
         let photo = plan.input.wanted.photo;
         let approved = Approved { plan };
         if edges {
+            // kept before it is sent, so that whatever happens to the run, what the service accepts can be fetched
+            // (removed when the fill is on its photo)
+            if let Items::Edges(item) = &approved.plan.items {
+                self.genfill.keep_resume(approved.plan.input.owed(item.of, &item.id, &item.accepted));
+            }
             let to = (!provider.is_local()).then(|| provider.info().id.to_string());
             self.edge_fill_send(photo, Outgoing::Approved(approved), to).map(|_| ())
         } else {
@@ -942,6 +973,7 @@ impl Session {
                 turned: Condvar::new(),
                 done: Mutex::default(),
                 end: Mutex::default(),
+                fetchable: AtomicBool::new(false),
                 applied: Mutex::default(),
                 failed: Mutex::default(),
             },
@@ -1074,10 +1106,10 @@ impl Session {
                         g.warnings.extend(note);
                         if let Some(r) = done.resume {
                             // part of it arrived: the rest is fetched by a retry
-                            self.genfill.resume = Some(r);
+                            self.genfill.keep_resume(r);
                             lock(&job.run.failed).push((done.index, done.stroke, format!("{}. {FETCHABLE}", g.warnings.join("; "))));
-                        } else if self.genfill.resume.as_ref().is_some_and(|r| r.id == g.fill.id) {
-                            self.genfill.resume = None;
+                        } else {
+                            self.genfill.drop_resume(&g.fill.id);
                         }
                         lock(&job.run.applied).push(g);
                     }
@@ -1091,7 +1123,8 @@ impl Session {
                 )),
                 Err(e) => {
                     if same_library && let Some(r) = done.resume {
-                        self.genfill.resume = Some(r);
+                        self.genfill.keep_resume(r);
+                        job.run.fetchable.store(true, Ordering::Relaxed);
                     }
                     lock(&job.run.failed).push((done.index, done.stroke, e));
                 }
@@ -1156,7 +1189,7 @@ impl Session {
             let why = end.why.filter(|_| !failed.is_empty()).map(|w| format!(" ({w})")).unwrap_or_default();
             message = format!("{message}{}{}: {} not sent", if failed.is_empty() { "" } else { "; " }, why, areas(not_sent));
         }
-        if !message.contains(FETCHABLE) && self.genfill.resume.as_ref().is_some_and(|r| failed.iter().any(|(_, k, _)| *k == r.stroke)) {
+        if !message.contains(FETCHABLE) && job.run.fetchable.load(Ordering::Relaxed) {
             message = format!("{message}. {FETCHABLE}");
         }
         if let Some(more) = more {

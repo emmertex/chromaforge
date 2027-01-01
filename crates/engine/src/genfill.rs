@@ -18,7 +18,8 @@
 //!   by accident (its brush size is the next stroke's); one moved before this was so can be put back
 //!   ([`lcc_develop::Spot::put_back`]). Every generation in the library's folder can be restored
 //!   ([`Session::genfill_results`], [`Session::genfill_restore`]). A generation that failed after the service
-//!   accepted it is fetched, not paid for again, when it is tried again within a few minutes ([`Resume`]).
+//!   accepted it is fetched, not paid for again, when it is tried again within a few minutes ([`Resume`]), Fill
+//!   Edges too.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -163,13 +164,23 @@ pub enum JobState {
     Cancelled,
 }
 
+/// What a kept request was made for.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ResumeOf {
+    /// The area painted by this stroke.
+    Area(u64),
+    /// Fill Edges: the file the upload was cut from and the area filled, which another crop would change.
+    Edges { file: u64, rect: [u64; 4] },
+}
+
 /// What trying a failed generation again needs to fetch, rather than pay for again, what the service already
 /// accepted: the same generation (its id, so its files are the same) and the requests the service accepted.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Debug)]
 pub struct Resume {
     pub photo: PhotoId,
-    pub stroke: u64,
+    pub of: ResumeOf,
     pub provider: String,
     pub prompt: String,
     pub intent: lcc_genfill::cloud::Intent,
@@ -234,15 +245,46 @@ pub struct GenfillState {
     pub job: Option<Arc<crate::genfill_send::Job>>,
     /// The last finished job's warnings or error, for the panel.
     pub last: Option<Result<Generated, String>>,
-    /// A generation that failed after the service accepted (and billed) it: Generate or Retry on the same spot with
-    /// the same choices fetches its results instead of sending it again.
+    /// Generations that failed after the service accepted (and billed) them: asking for the same again fetches their
+    /// results instead of sending them again. One for each, none taking another's place.
     #[cfg(not(target_arch = "wasm32"))]
-    pub resume: Option<Resume>,
+    pub resumes: Vec<Resume>,
 }
 
 /// The consent kept in `p` of at most `max` bytes (a FIFO or a device in its place is not opened): `None` when it can't be used.
 fn read_consent(p: &Path, max: u64) -> Option<ConsentFile> {
     serde_json::from_slice(&lcc_readcap::read(p, max).ok()?).ok()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl GenfillState {
+    /// Keep (or renew) what one generation can fetch. Only those too old to fetch make way.
+    pub(crate) fn keep_resume(&mut self, r: Resume) {
+        self.resumes.retain(|k| k.id != r.id && k.at.elapsed() < RESUME_FOR);
+        self.resumes.push(r);
+    }
+
+    /// Generation `id` is on its photo: nothing of it is left to fetch.
+    pub(crate) fn drop_resume(&mut self, id: &str) {
+        self.resumes.retain(|k| k.id != id);
+    }
+
+    /// What is still to be fetched of sends made to `provider` with these choices for `photo`, oldest first.
+    pub(crate) fn resumes_for(
+        &self,
+        photo: PhotoId,
+        provider: &str,
+        prompt: &str,
+        intent: lcc_genfill::cloud::Intent,
+        variations: u32,
+    ) -> Vec<Resume> {
+        self.resumes
+            .iter()
+            .filter(|r| r.photo == photo && r.provider == provider && r.prompt == prompt && r.intent == intent && r.variations == variations)
+            .filter(|r| r.at.elapsed() < RESUME_FOR && !r.accepted.is_empty())
+            .cloned()
+            .collect()
+    }
 }
 
 impl GenfillState {

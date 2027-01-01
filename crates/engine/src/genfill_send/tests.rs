@@ -395,6 +395,165 @@ fn a_result_still_owed_for_part_of_an_area_is_fetched_not_bought_again() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Each area that did not arrive is kept for itself: a later one takes no earlier one's place.
+#[test]
+fn two_areas_that_did_not_arrive_are_both_fetched_later() {
+    let (mut s, mock, dir) = session("two-owed", 2);
+    set_up(&mut s, "bfl", KEY);
+    let photo = s.active().unwrap();
+    for index in [0, 1] {
+        mock.drop_next("/v1/get_result", 3);
+        let e = generate(&mut s, json!({"provider": "bfl", "index": index})).unwrap_err();
+        assert!(e.contains("without paying again"), "{e}");
+    }
+    assert_eq!(posts(&mock), 2);
+    for index in [0, 1] {
+        generate(&mut s, json!({"provider": "bfl", "index": index})).unwrap();
+    }
+    assert_eq!(posts(&mock), 2, "both fetched, neither bought again");
+    assert!(s.develop_of(photo).unwrap().spots.iter().all(|x| x.generated.is_some()));
+    assert!(s.genfill.resumes.is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A demo session whose crop reaches past the photo, ready for Fill Edges with `provider`.
+fn edges(tag: &str, provider: &str) -> (Session, MockServer, PathBuf) {
+    let (mut s, mock, dir) = session(tag, 0);
+    set_up(&mut s, provider, KEY);
+    extend_crop(&mut s, 0.1);
+    (s, mock, dir)
+}
+
+fn extend_crop(s: &mut Session, past: f64) {
+    let photo = s.active().unwrap();
+    let mut d = (*s.develop_of(photo).unwrap()).clone();
+    d.crop.extend = true;
+    d.crop.geometry = lcc_geom::CropGeometry { rect: lcc_geom::Rect::new(-past, 0.0, 1.0 + 2.0 * past, 1.0), angle: 0.0 };
+    s.set_develop(photo, d, "test").unwrap();
+}
+
+#[test]
+fn fill_edges_that_did_not_arrive_is_fetched_not_bought_again() {
+    let (mut s, mock, dir) = edges("edge-owed", "bfl");
+    let photo = s.active().unwrap();
+    mock.drop_next("/v1/get_result", 3);
+    let e = testing::fill_edges(&mut s, "bfl", "").unwrap_err();
+    assert!(e.contains("without paying again"), "{e}");
+    assert_eq!(posts(&mock), 1);
+    testing::fill_edges(&mut s, "bfl", "").unwrap();
+    assert_eq!(posts(&mock), 1, "fetched, not bought again");
+    assert!(s.develop_of(photo).unwrap().edge_fill.is_some());
+    assert!(s.genfill.resumes.is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// What was made for another crop is not put on this one: its picture is sent.
+#[test]
+fn fill_edges_of_another_crop_is_a_new_request() {
+    let (mut s, mock, dir) = edges("edge-recrop", "bfl");
+    mock.drop_next("/v1/get_result", 3);
+    testing::fill_edges(&mut s, "bfl", "").unwrap_err();
+    extend_crop(&mut s, 0.2);
+    testing::fill_edges(&mut s, "bfl", "").unwrap();
+    assert_eq!(posts(&mock), 2);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_job_the_service_gave_up_on_is_not_kept() {
+    for status in ["Content Moderated", "Request Moderated", "Error", "Failed"] {
+        let (mut s, mock, dir) = session("ended", 1);
+        set_up(&mut s, "bfl", KEY);
+        mock.end_next(status);
+        let e = generate(&mut s, json!({"provider": "bfl"})).unwrap_err();
+        assert!(!e.contains("without paying again"), "{status}: {e}");
+        generate(&mut s, json!({"provider": "bfl"})).unwrap();
+        assert_eq!(posts(&mock), 2, "{status}: sent anew");
+        let _ = std::fs::remove_dir_all(dir);
+
+        let (mut s, mock, dir) = edges("edge-ended", "bfl");
+        mock.end_next(status);
+        let e = testing::fill_edges(&mut s, "bfl", "").unwrap_err();
+        assert!(!e.contains("without paying again"), "{status}: {e}");
+        testing::fill_edges(&mut s, "bfl", "").unwrap();
+        assert_eq!(posts(&mock), 2, "{status}: sent anew");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn a_fal_request_that_completed_with_an_error_is_not_kept() {
+    let (mut s, mock, dir) = session("fal-ended", 1);
+    set_up(&mut s, "fal", KEY);
+    mock.end_next("runner crashed");
+    let e = generate(&mut s, json!({"provider": "fal"})).unwrap_err();
+    assert!(e.contains("runner crashed") && !e.contains("without paying again"), "{e}");
+    generate(&mut s, json!({"provider": "fal"})).unwrap();
+    assert_eq!(posts(&mock), 2);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// One filtered picture of a batch takes none of the others with it (the first and last place too).
+#[test]
+fn a_filtered_picture_leaves_the_rest_of_its_batch() {
+    for place in [0, 1, 3] {
+        let (mut s, mock, dir) = session("flag", 1);
+        set_up(&mut s, "fal", KEY);
+        mock.flag(&[place]);
+        let out = generate(&mut s, json!({"provider": "fal", "mode": "fill", "prompt": "grass", "variations": 4})).unwrap();
+        assert_eq!(out["generated"]["variants"], 3, "{out}");
+        assert!(out["warnings"].to_string().contains("1 of 4 pictures"), "{out}");
+        assert!(s.genfill_retry().is_none() && s.genfill.resumes.is_empty(), "there is nothing left to fetch");
+        assert_eq!(posts(&mock), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn a_batch_filtered_whole_is_not_kept() {
+    let (mut s, mock, dir) = session("flag-all", 1);
+    set_up(&mut s, "fal", KEY);
+    mock.flag(&[0, 1]);
+    let p = json!({"provider": "fal", "mode": "fill", "prompt": "grass", "variations": 2});
+    let e = generate(&mut s, p.clone()).unwrap_err();
+    assert!(e.contains("2 of 2 pictures") && !e.contains("without paying again"), "{e}");
+    mock.flag(&[]);
+    generate(&mut s, p).unwrap();
+    assert_eq!(posts(&mock), 2);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn an_unreadable_picture_of_a_batch_is_fetched_again_and_the_rest_kept() {
+    let (mut s, mock, dir) = session("spoiled", 1);
+    set_up(&mut s, "fal", KEY);
+    s.genfill.background = true;
+    let photo = s.active().unwrap();
+    mock.spoil_once(2);
+    generate(&mut s, json!({"provider": "fal", "mode": "fill", "prompt": "grass", "variations": 4})).unwrap();
+    let e = finish(&mut s).unwrap_err();
+    assert!(e.contains("without paying again"), "{e}");
+    let filled = |s: &Session| s.develop_of(photo).unwrap().spots[0].generated.clone().unwrap();
+    assert_eq!(filled(&s).variants, 3);
+    let retry = s.genfill_retry().expect("the area is short of what was asked");
+    testing::send(&mut s, retry).unwrap();
+    finish(&mut s).unwrap();
+    assert_eq!((posts(&mock), filled(&s).variants), (1, 4));
+    assert!(s.genfill.resumes.is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn an_unreadable_picture_from_openai_leaves_the_ones_after_it() {
+    let (mut s, mock, dir) = session("spoiled-openai", 1);
+    set_up(&mut s, "openai", KEY);
+    mock.spoil_once(0);
+    let out = generate(&mut s, json!({"variations": 3})).unwrap();
+    assert_eq!(out["generated"]["variants"], 2, "{out}");
+    assert_eq!(posts(&mock), 1);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn a_run_over_many_areas_finishes_in_the_app_and_says_what_it_left() {
     let (mut s, mock, dir) = session("many", 0);

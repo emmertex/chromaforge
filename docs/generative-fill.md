@@ -126,7 +126,8 @@ plan are the bytes sent), and the price is worked out. Then:
 - **Backups:** a backup holds the whole `genfill/` folder (local and cloud results alike, and the `edge/` fills); Library Settings ▸ **Include generative fills** (`catalog.settings {backupGenfill}`) leaves it out, and shows what it takes now. The copy kept before an upgrade does not take it.
 - **Locked spot geometry:** Generated spots refuse drag/resize (*"A generated fill stays where it was made"*); sliders/`[`/`]` affect next stroke. Legacy moved spots offer **Put Back** (`spot.putBack`).
 - **History & restore:** Up to 32 generations retained per spot (`spot.variation` `result`/`delta`). Completed generations always attach even if spot moved/deleted while running. Deleted/older generations remain restorable (`genfill.results`, `spot.restoreGenerated`).
-- **No double-charge retry:** BFL/fal polling URLs are retained for several minutes so **Retry** fetches the existing job instead of re-submitting.
+- **No double-charge retry:** BFL/fal polling URLs of each request that was accepted and has not arrived are kept for 9 minutes, in memory, so asking for the same again (**Retry**, or **Fill Edges** for the same area of the same file) fetches it instead of re-submitting. Every such request is kept, not only the last. A job the service says is over (moderated, failed, filtered whole) is dropped. Quitting drops them all.
+- **Each picture for itself:** one filtered or unreadable picture of a batch is reported and the others are applied.
 
 ### Networking (`crates/net`)
 - Fresh connection per request (no pooling). Retries up to 3× on read/fetch drops; auto-retries paid POST only if TLS/socket failed before reaching server, and only if it may still be sent.

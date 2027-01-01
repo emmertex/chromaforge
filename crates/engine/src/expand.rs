@@ -494,6 +494,8 @@ impl crate::Session {
             d.crop.extend = true;
             d.edge_fill = Some(fill.clone());
             self.set_develop(job.photo, d, "Fill Edges").map_err(|e| e.to_string())?;
+            #[cfg(not(target_arch = "wasm32"))]
+            self.genfill.drop_resume(&fill.fill.id);
             Ok(fill)
         }))
     }
