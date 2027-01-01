@@ -505,7 +505,8 @@ fn a_dropped_folder_and_its_subfolders_are_scanned_into_the_review() {
     let Some(crate::state::Dialog::Import { opts }) = &h.app.ui.dialog else { panic!("no import review") };
     assert_eq!(opts.candidates.len(), 2, "both files, the subfolder's too");
     assert_eq!(opts.sources, vec![dir.to_string_lossy().to_string()]);
-    assert!(h.app.session.activity.list().is_empty(), "the scan's activity row finished: {:?}", h.app.session.activity.list());
+    // (the row stays while the review checks the files)
+    assert!(wait_for(&mut h, |h| h.app.session.activity.list().is_empty()), "the activity row finished: {:?}", h.app.session.activity.list());
 
     let r = h.request("ui.dialog.confirm", serde_json::json!({}), T);
     assert_eq!(r["ok"], true, "{r}");

@@ -102,6 +102,7 @@ pub mod help_overlay;
 pub mod i18n;
 pub mod icons;
 pub mod import;
+mod import_check;
 pub mod import_report;
 mod import_screen;
 pub mod import_tab;
@@ -440,6 +441,8 @@ mod tests_id_clash;
 mod tests_immich_ui;
 #[cfg(test)]
 mod tests_import_body_profiles;
+#[cfg(test)]
+mod tests_import_check;
 #[cfg(test)]
 mod tests_import_drives;
 #[cfg(test)]
@@ -1599,7 +1602,7 @@ pub struct LccApp {
     pub enhance: enhance_ui::EnhanceUi,
     /// An import in progress (the import review dialog's batches).
     pub import: Option<import::ImportTask>,
-    /// The last import's XMP warnings (File ▸ More Imports ▸ Import Warnings…).
+    /// The last import's XMP warnings (File ▸ More Imports ▸ Import Report…).
     pub import_report: Option<import_report::Report>,
     /// The notice that the engine opened the library again after an internal error, shown until it is dismissed
     /// ([`torn_notice`]).
@@ -1642,6 +1645,10 @@ pub struct LccApp {
     pub(crate) lightroom_result: Option<state::Dialog>,
     /// The import review of a finished scan, waiting for another dialog to close.
     pub(crate) review_pending: Option<state::Dialog>,
+    /// The import review's background check of its files.
+    // (the web build reads every file before the review opens: nothing to poll there)
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) import_check: Option<import_check::ImportCheck>,
     /// The library generation the window title and the recent list were last updated for.
     pub shown_library: Option<u64>,
     /// A background export in progress.
@@ -2142,6 +2149,7 @@ impl LccApp {
             onboarding: Default::default(),
             lightroom_result: None,
             review_pending: None,
+            import_check: None,
             shown_library: None,
             export: None,
             export_queue: Default::default(),
@@ -3753,6 +3761,7 @@ impl LccApp {
         self.lap(&mut lap, "logic.renders");
         merge::poll(self, ctx);
         import::poll_scan(self, ctx);
+        import_check::poll(self, ctx);
         self.lap(&mut lap, "logic.folderRead");
         sync::poll(self, ctx);
         sync::poll_run(self, ctx);
