@@ -242,6 +242,15 @@ fn sync_fails(_: &Path) -> bool {
 #[cfg(test)]
 pub(crate) static FAIL_REPLACES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
+/// Logs whose folder won't flush after a rewrite, on the writer's thread.
+#[cfg(test)]
+pub(crate) static FAIL_DIR_SYNCS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn dir_sync_fails(path: &Path) -> bool {
+    FAIL_DIR_SYNCS.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|p| p == path)
+}
+
 #[cfg(test)]
 fn replace_fails(path: &Path) -> bool {
     FAIL_REPLACES.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|p| p == path)
@@ -347,7 +356,6 @@ impl Log {
             }
             // the store's own sequence (temp synced, renamed; a temp left by a failure removed there)
             crate::store::stage_and_publish(&p.tmp, &p.path, &mut |w| w.write_all(data))?;
-            sync_dir(&p.dir);
             Ok(())
         })();
         if written.is_ok() {
@@ -355,7 +363,11 @@ impl Log {
             self.synced = self.written;
             self.failed = None;
         }
-        written
+        written?;
+        // (published: the log is the new one whatever the folder says, and a folder that won't flush is reported)
+        #[cfg(test)]
+        let _fault = dir_sync_fails(&p.path).then(crate::safe_file::fail_dir_syncs);
+        crate::safe_file::try_sync_dir(&p.dir).map_err(crate::store::not_durable)
     }
 }
 

@@ -1205,18 +1205,10 @@ impl CatalogDb {
     /// followed as far as it goes in order.
     pub(crate) fn load_with_log(&mut self, log: &[u8]) -> Result<(Catalog, u64)> {
         let (mut catalog, mut seq, _) = self.load()?;
-        for line in log.split(|b| *b == b'\n') {
-            let Ok(line) = std::str::from_utf8(line) else { break };
-            let line = line.trim_end_matches('\r');
-            if line.trim().is_empty() {
-                continue;
-            }
-            let Some((n, op)) = crate::journal::decode_record(line) else { break };
-            if n <= seq {
-                continue;
-            }
-            if n != seq.saturating_add(1) || catalog.apply(op).is_err() {
-                break;
+        for (n, op) in crate::journal::Follow::new(log, seq, crate::journal::decode_line) {
+            // (a change that doesn't apply is passed over, as the open passes over it)
+            if let Err(e) = catalog.apply(op) {
+                log::warn!("catalog log: record {n} could not be applied: {e}");
             }
             seq = n;
         }
@@ -1651,24 +1643,14 @@ impl CatalogDb {
     /// the log can't be followed (a record out of order, one that doesn't apply, one that stops short of `last_seq`).
     pub(crate) fn log_carries_every_change(&self, log: &[u8], last_seq: u64, live: &Catalog) -> bool {
         let mut shadow = self.base.to_catalog();
-        let mut next = self.stored_seq.saturating_add(1);
-        for line in log.split(|b| *b == b'\n') {
-            let Ok(line) = std::str::from_utf8(line) else { return false };
-            let line = line.trim_end_matches('\r');
-            if line.trim().is_empty() {
-                continue;
-            }
-            let Some((seq, op)) = crate::journal::decode_record(line) else { return false };
-            if seq < next {
-                // (already in the store: a crash between a checkpoint and the log's reset)
-                continue;
-            }
-            if seq != next || shadow.apply(op).is_err() {
+        let mut follow = crate::journal::Follow::new(log, self.stored_seq, crate::journal::decode_line);
+        for (_, op) in follow.by_ref() {
+            if shadow.apply(op).is_err() {
                 return false;
             }
-            next = next.saturating_add(1);
         }
-        if next.saturating_sub(1) != last_seq {
+        // (stricter than a reader: anything but a log read whole, with no torn start in it, means a checkpoint)
+        if follow.end != crate::journal::LogEnd::Clean || follow.torn_fragments > 0 || follow.seq != last_seq {
             return false;
         }
         same_stored(&Stored::of(&shadow), &Stored::of(live))
@@ -1914,11 +1896,16 @@ impl CatalogDb {
                 self.unreadable_records()
             )));
         }
-        let tmp = self.path.with_extension("redb.rewrite");
+        // (a link at the store is written through, as it is followed when read: the new file is made beside the real one)
+        let real = crate::safe_file::replace_target(&self.path).map_err(|e| CatalogError::Io(e.to_string()))?;
+        let tmp = real.with_extension("redb.rewrite");
         let _ = std::fs::remove_file(&tmp);
         let written = CatalogDb::create(&tmp).and_then(|mut fresh| guarded("rewrite", || fresh.write_tables(cat, seq, true)).map(|_| fresh));
         let fresh = match written.and_then(|f| {
-            std::fs::rename(&tmp, &self.path).map(|()| f).map_err(|e| CatalogError::Io(format!("replace {}: {e}", self.path.display())))
+            crate::safe_file::keep_mode_if_possible(&tmp, &real);
+            crate::safe_file::rename_into_place(&tmp, &real)
+                .map(|()| f)
+                .map_err(|e| CatalogError::Io(format!("replace {}: {e}", self.path.display())))
         }) {
             Ok(f) => f,
             Err(e) => {
@@ -1926,11 +1913,13 @@ impl CatalogDb {
                 return Err(e);
             }
         };
+        // (the new file is the store from here on; the rename is flushed before anything is written that relies on it)
+        let flushed = crate::safe_file::try_sync_dir(crate::safe_file::parent_of(&real));
         let CatalogDb { generation, version, known, base, last, .. } = fresh;
         (self.generation, self.version, self.known, self.base, self.last) = (generation, version, known, base, last);
         // (the new file's head is `cat`'s)
         self.head_behind = false;
-        Ok(())
+        flushed.map_err(|e| CatalogError::Io(format!("{} was rewritten, but its folder could not be flushed to disk: {e}", self.path.display())))
     }
 
     /// redb's own consistency check (checksums of every page). `Ok(true)`: intact.

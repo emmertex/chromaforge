@@ -2460,6 +2460,9 @@ mod tests_non_finite;
 #[cfg(test)]
 mod tests_open_writes_nothing;
 #[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests_publish;
+#[cfg(test)]
 mod tests_quality;
 #[cfg(test)]
 mod tests_random_worlds;
@@ -2467,6 +2470,9 @@ mod tests_random_worlds;
 mod tests_record;
 #[cfg(test)]
 mod tests_repair;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests_replay;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests_restore;
