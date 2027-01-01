@@ -197,10 +197,14 @@ pub(crate) fn exported(full: (usize, usize), resize: Option<&Resize>) -> ((usize
     resize.map_or((full, false), |r| (r.apply(w, h), r.held_back(w, h)))
 }
 
-/// The size `px` worked out for `p`, cropped to `full` pixels, as the render writes it: whole pixels say little about
-/// the shape of a crop only some pixels wide, and a file enlarged from one has the crop's true shape.
+/// Half a pixel of rounding on each side changes the shape of a crop this small by up to 1/64.
+const TINY: usize = 64;
+
+/// The size `px` worked out for `p`, cropped to `full` pixels, as the export's render writes it, asked of the render's
+/// own [`lcc_pipeline::output_size`]. The render takes the crop's true shape where the one rounded to whole pixels is
+/// more than about 1/64 off. Only an enlarged crop with a side under [`TINY`] can be: others need not ask.
 pub(crate) fn written(p: &Photo, full: (usize, usize), px: (usize, usize)) -> (usize, usize) {
-    if px == full || full.0.min(full.1) > 64 {
+    if px == full || full.0.min(full.1) > TINY {
         return px;
     }
     let (w, h) = (p.width.max(1) as usize, p.height.max(1) as usize);
