@@ -85,7 +85,7 @@ fn picker(app: &mut LccApp, ui: &mut egui::Ui, id: &str, current: &str, active: 
         // a drop-down of the kit; one that is at work shows the solid grey of a selection
         let w = match id {
             "ratingOp" => s.grid.control_h + s.grid.gutter,
-            "kind" | "edited" => FIELD_WIDE,
+            "kind" | "edited" | "missing" => FIELD_WIDE,
             _ => FIELD_W,
         };
         let (rect, _) = ui.allocate_exact_size(vec2(w, s.grid.control_h), Sense::hover());
@@ -436,6 +436,20 @@ pub fn show(app: &mut LccApp, outer: &mut egui::Ui) {
             .map(|(l, v, e)| (l.to_string(), json!({"edited": v}), f.edited == e))
             .collect()
     });
+    // Missing files (issue #2713): shown when the filter is on, on the Missing Photos source, or
+    // once the availability sweep has found a file gone — as the sidebar's Missing Photos row is.
+    if f.missing.is_some() || app.session.source == lcc_engine::LibrarySource::Missing || app.session.media.availability.gone_len() > 0 {
+        let options = [("Files: any photo", Value::Null), ("Missing files", json!(true)), ("Present files", json!(false))];
+        let effective = f.missing.or(if app.session.source == lcc_engine::LibrarySource::Missing { Some(true) } else { None });
+        let current = match effective {
+            Some(true) => "Missing files",
+            Some(false) => "Present files",
+            None => "Files: any photo",
+        };
+        picker(app, ui, "missing", current, f.missing.is_some(), |_| {
+            options.iter().map(|(l, v)| (l.to_string(), json!({"missing": v.clone()}), effective == v.as_bool())).collect()
+        });
+    }
     if f.immich.is_some() || !app.session.catalog.remote_links().is_empty() {
         let current = match f.immich.as_deref() {
             Some("linked") => lcc_brand::msgid("In Immich"),

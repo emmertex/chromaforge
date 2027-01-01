@@ -461,6 +461,10 @@ pub fn filter_chips(f: &Filter, cat: &Catalog) -> Vec<FilterChip> {
     if let Some(e) = f.edited {
         add(if e { "Edited".into() } else { "Unedited".into() }, json!({"edited": Null}));
     }
+    // the filter bar's own options, translated as they stand there
+    if let Some(m) = f.missing {
+        add(if m { "Missing files".into() } else { "Present files".into() }, json!({"missing": Null}));
+    }
     // a facet's single value and its multi-select list are one chip ("Keyword: travel or family")
     for (name, key, list_key, val, list) in [
         ("Camera", "camera", "cameras", &f.camera, &f.cameras),

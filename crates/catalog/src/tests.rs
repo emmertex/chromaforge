@@ -1496,6 +1496,57 @@ fn search_boolean_tokens_reject_invalid_values() {
     assert!(q("edited:yes").is_empty());
 }
 
+/// The `missing` filter (issue #2713): as the engine lists gone files to the catalog
+/// ([`Catalog::set_missing_files`]), `missing: true` keeps only those photos, `false` the rest —
+/// a demo photo, a Local browse record and a deleted one are never missing; an unlisted file
+/// counts as present. The search tokens `missing:`/`offline:` read the same list, and setting it
+/// again to the same list changes nothing (no revision spent).
+#[test]
+fn missing_filter_and_tokens_follow_the_listed_gone_files() {
+    let mut c = Catalog::new();
+    let file = |c: &mut Catalog, name: &str, local: bool, deleted: bool| {
+        let id = c.alloc_photo_id();
+        let mut p = Photo::new(id, Source::File { path: format!("/pics/{name}") }, name, "JPEG", 4, 3, "2026-01-01T00:00:00");
+        p.local = local;
+        p.deleted = deleted;
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        id
+    };
+    let gone = file(&mut c, "gone.jpg", false, false);
+    let here = file(&mut c, "here.jpg", false, false);
+    let local = file(&mut c, "local.jpg", true, false);
+    let demo = photo(&mut c, "demo.jpg", "2026-01-01T00:00:00");
+    let _trashed = file(&mut c, "trashed.jpg", false, true);
+    let q = |c: &Catalog, f: Filter| c.query(&f, &Sort::default());
+    let text = |c: &Catalog, t: &str| q(c, Filter { text: t.into(), ..Default::default() });
+
+    // nothing listed yet: nothing is missing, everything is present
+    assert!(q(&c, Filter { missing: Some(true), ..Default::default() }).is_empty());
+    assert_eq!(q(&c, Filter { missing: Some(false), ..Default::default() }).len(), 3, "the library photos: gone (unlisted), here and the demo one");
+    assert!(text(&c, "missing:true").is_empty() && text(&c, "offline:true").is_empty());
+
+    // the engine lists the gone photo (and, tried, the local and demo ones: out of scope)
+    c.set_missing_files([gone, local, demo].into_iter().collect());
+    let revision = c.revision;
+    c.set_missing_files([gone, local, demo].into_iter().collect());
+    assert_eq!(c.revision, revision, "the same list spends no revision");
+    assert_eq!(q(&c, Filter { missing: Some(true), ..Default::default() }), vec![gone]);
+    assert_eq!(q(&c, Filter { missing: Some(false), ..Default::default() }).len(), 2, "here and the demo photo");
+    assert_eq!(text(&c, "missing:true"), vec![gone]);
+    assert_eq!(text(&c, "offline:yes"), vec![gone]);
+    assert_eq!(text(&c, "missing:false").len(), 2);
+    assert!(text(&c, "missing:garbage").is_empty(), "an unreadable value matches nothing");
+    // in Recently Deleted the trashed photo is a library photo again for that view, but still not missing
+    assert!(q(&c, Filter { missing: Some(true), deleted: true, ..Default::default() }).is_empty());
+    // the describe names it, and the key round-trips (absent when unset, so old saves still read)
+    assert!(Filter { missing: Some(true), ..Default::default() }.describe().contains("missing files"));
+    let saved = serde_json::to_value(Filter { missing: Some(false), ..Default::default() }).unwrap();
+    assert_eq!(saved["missing"], json!(false));
+    assert_eq!(serde_json::from_value::<Filter>(saved).unwrap().missing, Some(false));
+    assert!(serde_json::to_value(Filter::default()).unwrap().get("missing").is_none());
+    assert_eq!(serde_json::from_value::<Filter>(json!({})).unwrap().missing, None);
+}
+
 /// Any photo can carry a Copy Name (a Lightroom catalog gives some a short title there): only a virtual copy is shown
 /// with its name as one, and Import from Catalog matches a photo that isn't a copy by its file alone.
 #[test]

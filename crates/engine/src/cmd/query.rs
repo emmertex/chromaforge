@@ -234,6 +234,8 @@ pub fn specs() -> Vec<CommandSpec> {
             Ok(json!({"present": true, "text": recipe.text(), "lines": lines}))
         }),
         cmd!(query "albums.list", "List Collections", [], None, "{}", always, |s, _| {
+            // a smart collection's Missing File rules read the catalog's list of gone files
+            s.sync_missing_files();
             let all: Vec<Album> = s.catalog.albums().cloned().collect();
             // every album counted in one pass, so a smart album tested by others is worked out once
             let counts = lcc_catalog::tally::AlbumTally::of(&s.catalog);

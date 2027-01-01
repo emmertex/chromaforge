@@ -54,6 +54,10 @@ pub struct Filter {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub copy: Option<bool>,
     pub edited: Option<bool>,
+    /// `Some(true)` = only photos whose original file is gone (as last listed to the catalog,
+    /// [`Catalog::set_missing_files`]), `Some(false)` = only the rest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing: Option<bool>,
     pub album: Option<AlbumId>,
     pub deleted: bool,
     /// `Some(true)` = in library, `Some(false)` = outside (Local/deleted/demo).
@@ -943,7 +947,7 @@ fn unquote(s: &str) -> &str {
     s.strip_prefix('"').map_or(s, |inner| inner.strip_suffix('"').unwrap_or(inner))
 }
 
-fn token_matches(p: &Photo, tok: &str, kept: Option<&[Box<str>]>) -> bool {
+fn token_matches(p: &Photo, cat: &Catalog, tok: &str, kept: Option<&[Box<str>]>) -> bool {
     let t = tok.to_lowercase();
     // a token that starts with a quote is a phrase, even with a colon in it
     if let Some((field, val)) = t.split_once(':').filter(|_| !t.starts_with('"')) {
@@ -1000,6 +1004,9 @@ fn token_matches(p: &Photo, tok: &str, kept: Option<&[Box<str>]>) -> bool {
             "type" | "kind" => format!("{:?}", p.kind).eq_ignore_ascii_case(val),
             "video" => boolean(val).is_some_and(|video| video == (p.kind == MediaKind::Video)),
             "edited" => boolean(val).is_some_and(|edited| edited == p.is_edited()),
+            // `missing:true` (also `offline:`) is the photos whose file is gone, as listed to the
+            // catalog; `missing:false` is the rest, as `missing:` with no value matches nothing
+            "missing" | "offline" => boolean(val).is_some_and(|missing| missing == cat.is_missing_file(p)),
             "date" => p.captured.as_deref().is_some_and(|c| {
                 // the token is lower-cased, the stored time has an upper-case `T`
                 crate::dates::capture_start(c).get(..val.len()).is_some_and(|head| head.eq_ignore_ascii_case(val))
@@ -1199,6 +1206,9 @@ impl Filter {
         }
         if let Some(e) = self.edited {
             v.push(if e { "edited".into() } else { "unedited".into() });
+        }
+        if let Some(m) = self.missing {
+            v.push(if m { "missing files".into() } else { "present files".into() });
         }
         for (name, val) in [
             ("keyword", &self.keyword),
@@ -1415,6 +1425,9 @@ impl Filter {
         if self.edited.is_some_and(|e| e != p.is_edited()) {
             return false;
         }
+        if self.missing.is_some_and(|m| m != cat.is_missing_file(p)) {
+            return false;
+        }
         if let Some(rs) = &self.rule_set {
             // (only a yes lists a photo: a rule the matcher can't read answers unknown, see `RuleSet::matches`)
             let listed = match &prepared.plan {
@@ -1607,7 +1620,7 @@ impl Filter {
             return true;
         }
         let kept = cat.search_fields(p, prepared.whole);
-        tokens.all(|tok| token_matches(p, tok, kept))
+        tokens.all(|tok| token_matches(p, cat, tok, kept))
     }
 }
 
