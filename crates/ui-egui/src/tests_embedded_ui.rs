@@ -147,6 +147,49 @@ fn confirming_writes_the_file_and_shows_the_result() {
     assert!(h.app.catalog_ui.dialog.is_none());
 }
 
+/// The key writes the photos the preview was of, whatever is selected by the time it is clicked.
+#[test]
+fn confirming_writes_the_photos_that_were_previewed() {
+    let names = ["a.jpg", "b.jpg"];
+    let (dir, mut h) = app("previewed", |dir| names.iter().for_each(|name| jpeg(&dir.join(name), name)));
+    let ids: Vec<u64> = names.iter().map(|name| id_of(&h, name)).collect();
+    h.app.session.execute("photo.setMeta", &json!({"ids": ids, "title": "After"})).unwrap();
+    run_item(&mut h.app, WRITE, json!({})).unwrap();
+    wait(&mut h, |shown| shown.report["plan"]["write"] == 1);
+    click(&mut h, "radio:embeddedScopeAll");
+    let shown = wait(&mut h, |shown| shown.report["plan"]["write"] == 2);
+    h.app.session.execute("library.select", &json!({"ids": [ids[0]]})).unwrap();
+    assert_eq!(shown.confirmed().unwrap().1["ids"], shown.report["ids"]);
+    click(&mut h, "button:embeddedConfirm");
+    let shown = wait(&mut h, |shown| shown.report["preview"] == false);
+    assert_eq!(shown.report["written"], 2, "{}", shown.report);
+    assert!(names.iter().all(|name| says(&dir.join(name), "After")));
+}
+
+/// Photo ids belong to one library: a window, or a report still to be shown, of another one could write into the files
+/// of photos nobody looked at.
+#[test]
+fn another_library_takes_the_window_and_its_report_away() {
+    let (dir, _file, mut h) = retitled("switch");
+    run_item(&mut h.app, WRITE, json!({})).unwrap();
+    wait(&mut h, |_| true);
+    h.app.run("app.openLibrary", json!({"path": dir.path().join("library-b").to_string_lossy()})).unwrap();
+    h.settle(T);
+    assert!(h.app.catalog_ui.dialog.is_none(), "{:?}", h.app.catalog_ui.dialog);
+
+    // one that waits for another window to close
+    h.app.ui.dialog = Some(Dialog::Settings { tab: "general".into() });
+    h.app.run(CHECK, json!({"scope": "all"})).unwrap();
+    assert!(h.step_until(T, |h| !h.app.session.embedded_job_running()));
+    (0..5).for_each(|_| h.step());
+    assert!(h.app.catalog_ui.dialog.is_none());
+    h.app.run("app.openLibrary", json!({"path": dir.path().join("library-c").to_string_lossy()})).unwrap();
+    h.app.ui.dialog = None;
+    (0..5).for_each(|_| h.step());
+    h.settle(T);
+    assert!(h.app.catalog_ui.dialog.is_none(), "{:?}", h.app.catalog_ui.dialog);
+}
+
 #[test]
 fn pending_changes_are_written_from_the_menu() {
     let (_dir, file, mut h) = retitled("pending");

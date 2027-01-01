@@ -1535,6 +1535,24 @@ fn regions_the_catalog_has_not_read_are_not_dropped() {
     assert_eq!((r["written"].as_u64(), people_of(&stated(&file).regions)), (Some(1), vec!["face\u{1f}Bea".to_string()]), "{r}");
 }
 
+/// A named entry the reader can't place (here one without an area) is in no count of boxes, and is all the same gone
+/// once the list is replaced.
+#[test]
+fn a_named_region_the_app_cannot_place_is_not_dropped() {
+    let listed = faces(&["Ada"]);
+    let at = listed.rfind("</rdf:Bag>").unwrap();
+    let packet = format!("{}<rdf:li rdf:parseType=\"Resource\"><mwg-rs:Name>Bobby</mwg-rs:Name></rdf:li>{}", &listed[..at], &listed[at..]);
+    let (_src, file, mut s, id) = imported("write-unplaced", Some(&packet), None);
+    assert_eq!(state(&check(&mut s)), "inSync");
+    assert_eq!(people_of(&s.catalog.photo(id).unwrap().meta.regions), ["face\u{1f}Ada"], "the fixture: only Ada is placed");
+    let bytes = std::fs::read(&file).unwrap();
+    edit(&mut s, id, |m| m.regions.iter_mut().for_each(|r| r.name = Some("Bea".into())));
+    let r = write_selected(&mut s);
+    assert_eq!((&r["photos"][0]["held"], r["written"].as_u64()), (&json!(["people"]), Some(0)), "{r}");
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+    assert!(packet_of(&file).contains("Bobby"));
+}
+
 /// Writes the selected photo's title over the file and expects a refusal for `reason` that leaves the file and its
 /// folder as they are, and that is not tried again by itself.
 fn refused(s: &mut Session, id: PhotoId, file: &Path, reason: &str) {
