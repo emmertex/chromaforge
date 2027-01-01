@@ -1557,7 +1557,7 @@ impl Work {
             .enumerate()
             .filter(|(c, now)| has(how.mask, *c) && !catalog.same(&file.snapshot, *c) && stamp.category(*c, **now) != EmbeddedCategoryState::Same)
             .fold(0u16, |mask, (c, _)| mask | bit(c));
-        let look = Look { catalog, prints, head, file, stamp, state, differing };
+        let mut look = Look { catalog, prints, head, file, stamp, state, differing };
         let Decision { write, read, held, why } = how.decide(&look);
         let went = match how.mode {
             Mode::Check => Went::Neither(None),
@@ -1566,7 +1566,51 @@ impl Work {
             Mode::ToFile | Mode::Newer | Mode::Pending if read != 0 => self.read(&look, read),
             Mode::ToFile | Mode::Newer | Mode::Pending => Went::Neither(why),
         };
+        // a write that was refused for this very catalog state is looked at again, unless this job has just tried it:
+        // the looks above clear the problem, and only the record of the refusal is left
+        let tried = how.confirm && matches!(went, Went::ToFile { .. });
+        if let Some(old) = p.embedded.as_ref().filter(|old| !tried && old.refused != 0 && old.refused == embedded_fold(&look.prints, how.mask)) {
+            match self.refusal_stands(&look, old.problem) {
+                Ok(()) => look.stamp.refused = 0,
+                Err(problem) => {
+                    look.stamp.problem = problem;
+                    look.state = look.stamp.state(&look.prints, how.mask);
+                }
+            }
+        }
         Came::Seen(Box::new(Seen { look, went }))
+    }
+
+    /// Whether the file now takes what a flush would write (`Ok`), or else the problem that keeps the photo off the
+    /// queue (`before`, where looking says nothing new). It looks as a write does, and changes nothing.
+    fn refusal_stands(&self, look: &Look, before: Option<EmbeddedProblem>) -> std::result::Result<(), Option<EmbeddedProblem>> {
+        let unread = look.file.unread();
+        let wanted = look.choose(|c, st| {
+            let unsaid = st == EmbeddedCategoryState::Unknown && look.file.snapshot.is_empty(c);
+            !has(unread, c) && (st == EmbeddedCategoryState::CatalogNewer || unsaid)
+        });
+        // a change of the catalog's that a flush would leave behind, as one without a baseline the file still agrees
+        // with, is held as before
+        let left = look
+            .prints
+            .iter()
+            .enumerate()
+            .any(|(c, now)| has(self.how.mask, c) && !has(wanted, c) && look.stamp.catalog.get(c).is_some_and(|base| *base != 0 && base != now));
+        if left {
+            return Err(before);
+        }
+        if wanted == 0 {
+            return Ok(());
+        }
+        let original = Path::new(&self.path);
+        let prepared = replaceable(original)
+            .and_then(|()| read_whole(original, look))
+            .and_then(|bytes| prepare(&bytes, &self.photo, &self.labels, look, wanted, self.how.mask, false));
+        match prepared {
+            Ok(prepared) if prepared.held == 0 => Ok(()),
+            Ok(_) => Err(Some(EmbeddedProblem::Held)),
+            Err(refusal) => Err(refusal.problem.or(before)),
+        }
     }
 
     /// Writes the categories in `wanted` into the file, or without `confirm` says what that would make of it.
@@ -2108,8 +2152,9 @@ impl EmbeddedJob {
             if held != 0 {
                 stamp.problem = Some(EmbeddedProblem::Held);
                 stamp.refused = embedded_fold(&look.prints, mask);
-            } else if after.is_some() {
-                stamp.refused = 0;
+            } else {
+                // (the write went through, or found nothing to do: nothing stands against it)
+                (stamp.problem, stamp.refused) = (None, 0);
             }
             if self.how.give_up(&mut stamp, &look.prints) {
                 row["problem"] = json!(EmbeddedProblem::Held.key());
@@ -2208,7 +2253,8 @@ impl EmbeddedJob {
             ops.push(Op::SetEmbeddedStamp { id, stamp: Some(stamp) });
             self.reads.push(Reading { id, photo, ops });
         } else {
-            // no value to undo: bookkeeping, as a check's
+            // no value to undo: bookkeeping, as a check's, and what stands against a write goes on standing
+            stamp.problem = look.stamp.problem;
             record(s, &photo, stamp);
         }
     }

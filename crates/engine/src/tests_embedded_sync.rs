@@ -4101,3 +4101,108 @@ fn a_renamed_label_set_is_still_written_over_the_colours_name() {
     let r = write_selected(&mut s);
     assert_eq!((r["written"].as_u64(), stated(&file).label.as_deref()), (Some(1), Some("Hot")), "{r}");
 }
+
+// ---- a refusal that stands, looked at again ----
+
+/// The refusal stays reported and off the queue.
+fn still_refused(s: &mut Session, id: PhotoId, reason: &str) {
+    check(s);
+    assert_eq!((problem(s, id).as_deref(), shown(s, "problem"), status(s, id).1), (Some(reason), Some(1), false), "{reason}");
+}
+
+#[test]
+fn a_check_keeps_a_refusal_until_the_file_is_fixed() {
+    let (_src, file, mut s, id) = imported("refused-readonly", Some(&packet(2, "Before")), None);
+    assert_eq!(state(&check(&mut s)), "inSync");
+    edit(&mut s, id, |m| m.title = "After".into());
+    let original = std::fs::metadata(&file).unwrap().permissions();
+    let mut read_only = original.clone();
+    read_only.set_readonly(true);
+    std::fs::set_permissions(&file, read_only).unwrap();
+    refused(&mut s, id, &file, "readOnly");
+    still_refused(&mut s, id, "readOnly");
+    still_refused(&mut s, id, "readOnly");
+    std::fs::set_permissions(&file, original).unwrap();
+    check(&mut s);
+    assert_eq!((problem(&mut s, id), status(&mut s, id).1), (None, true));
+
+    // another picture in the file: seen from its header too
+    let plain = std::fs::read(&file).unwrap();
+    std::fs::write(&file, with_segment(&plain, 0xe2, b"MPF\0II*\0")).unwrap();
+    refused(&mut s, id, &file, "multiPicture");
+    still_refused(&mut s, id, "multiPicture");
+    std::fs::write(&file, &plain).unwrap();
+    check(&mut s);
+    assert_eq!((problem(&mut s, id), status(&mut s, id).1), (None, true));
+
+    // what only the whole file shows is looked for in the whole file
+    for (reason, bytes) in [("trailingData", [plain.as_slice(), b"more".as_slice()].concat()), ("unreadable", plain[..plain.len() - 2].to_vec())] {
+        std::fs::write(&file, &bytes).unwrap();
+        refused(&mut s, id, &file, reason);
+        still_refused(&mut s, id, reason);
+        assert_eq!(std::fs::read(&file).unwrap(), bytes);
+        std::fs::write(&file, &plain).unwrap();
+        check(&mut s);
+        assert_eq!((problem(&mut s, id), status(&mut s, id).1), (None, true), "{reason}");
+    }
+    assert_eq!(write_selected(&mut s)["written"].as_u64(), Some(1));
+    assert_eq!((problem(&mut s, id), status(&mut s, id)), (None, ("inSync".to_string(), false)));
+}
+
+/// A held value stays held on every look until the file would take it.
+#[test]
+fn a_check_keeps_a_held_change_until_the_file_takes_it() {
+    let (_src, file, mut s, id) = imported("refused-held", Some(&face_with("<mwg-rs:BarCodeValue>1</mwg-rs:BarCodeValue>")), None);
+    assert_eq!(state(&check(&mut s)), "inSync");
+    edit(&mut s, id, |m| m.regions.iter_mut().for_each(|r| r.name = Some("Bea".into())));
+    assert_eq!(write_selected(&mut s)["held"].as_u64(), Some(1));
+    still_refused(&mut s, id, "held");
+    // a preview and a sync look again too
+    write(&mut s, json!({}));
+    sync(&mut s, json!({"confirm": true}));
+    assert_eq!((problem(&mut s, id).as_deref(), status(&mut s, id).1), (Some("held"), false));
+    jpeg(&file, Some(&faces(&["Ada"])), None);
+    check(&mut s);
+    assert_eq!((problem(&mut s, id), status(&mut s, id).1), (None, true));
+}
+
+/// A change without a baseline, over a file that says something else, is not queued again by a look.
+#[test]
+fn a_check_keeps_a_change_without_a_baseline_held() {
+    let src = temp_dir("emb-refused-unbased");
+    let file = src.join("photo.jpg");
+    jpeg(&file, Some(&packet(2, "Imported")), None);
+    let mut s = Session::new().with_fs();
+    turn_on(&mut s);
+    s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    edit(&mut s, id, |m| m.title = "Here".into());
+    jpeg(&file, Some(&packet(2, "There")), None);
+    flush(&mut s, json!({"confirm": true}));
+    still_refused(&mut s, id, "held");
+    // the file as it was imported again: the catalog is the side that moved
+    jpeg(&file, Some(&packet(2, "Imported")), None);
+    check(&mut s);
+    assert_eq!((problem(&mut s, id), status(&mut s, id)), (None, ("catalogNewer".to_string(), true)));
+}
+
+/// A header that could not be read once can be: the write that was refused for it waits again.
+#[test]
+fn a_check_lifts_a_refusal_for_a_header_that_reads_again() {
+    let (_src, file, mut s, id) = imported("refused-header", Some(&packet(2, "Before")), None);
+    assert_eq!(state(&check(&mut s)), "inSync");
+    let plain = std::fs::read(&file).unwrap();
+    edit(&mut s, id, |m| m.title = "After".into());
+    std::fs::write(&file, vec![0x5au8; 512]).unwrap();
+    refused(&mut s, id, &file, "unreadable");
+    still_refused_unreadable(&mut s, id);
+    std::fs::write(&file, &plain).unwrap();
+    let r = check(&mut s);
+    assert_eq!((state(&r), problem(&mut s, id), status(&mut s, id).1), ("catalogNewer", None, true), "{r}");
+}
+
+fn still_refused_unreadable(s: &mut Session, id: PhotoId) {
+    let r = check(s);
+    assert_eq!((state(&r), problem(s, id).as_deref(), status(s, id).1), ("unreadable", Some("unreadable"), false), "{r}");
+}
