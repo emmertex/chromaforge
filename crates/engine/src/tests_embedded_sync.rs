@@ -853,6 +853,20 @@ fn a_label_read_under_its_colours_name_is_in_sync() {
     assert_eq!((state(&r), &r["photos"][0]["changed"]), ("inSync", &json!([])), "{r}");
 }
 
+/// The two spellings count as one only while nothing says which the file had: once both sides were compared, another
+/// program changing one to the other is a change of the file, and reading it keeps the label.
+#[test]
+fn a_file_respelled_with_the_colours_name_after_a_check_reads_file_newer() {
+    let (_src, file, mut s, id) = imported("read-colour-respelled", Some(&labelled("Urgent")), None);
+    red_is_urgent(&mut s);
+    s.commit("Label", Op::SetLabel { id, label: Some(ColorLabel::Red) }).unwrap();
+    assert_eq!(state(&check(&mut s)), "inSync");
+    jpeg(&file, Some(&labelled("Red")), None);
+    assert_eq!(state(&check(&mut s)), "fileNewer");
+    read_selected(&mut s);
+    assert_eq!((s.catalog.photo(id).unwrap().label, status(&mut s, id).0.as_str()), (Some(ColorLabel::Red), "inSync"));
+}
+
 #[test]
 fn a_disagreeing_sidecar_is_bypassed() {
     let (src, file, mut s, id) = imported("read-sidecar", Some(&packet(2, "Before")), None);

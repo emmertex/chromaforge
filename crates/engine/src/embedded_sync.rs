@@ -6,8 +6,9 @@
 //!
 //! - **The file's side** is what an import would read from the file: Exif, IPTC filling what Exif leaves out and
 //!   XMP over both ([`lcc_meta::extract`]), with the pick flag and a reject by the XMP packet's own rules
-//!   ([`crate::sidecar::parse_sidecar`]). Only the header is read, up to the first scan, through a handle that
-//!   follows no link.
+//!   ([`crate::sidecar::parse_sidecar`]). It is read from the header, up to the first scan, through a handle that
+//!   follows no link. The whole file is read for a write, for the preview of one, and on a check of a photo whose
+//!   write was refused, to see whether it still is.
 //! - **Which side is newer** comes from the baseline the catalog keeps per photo
 //!   ([`lcc_catalog::EmbeddedStamp`]), never from file dates: a check records what it saw (journaled, not an undo
 //!   step), and sets a category's baseline only where both sides agree. Without a baseline a difference is
