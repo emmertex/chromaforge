@@ -3062,6 +3062,27 @@ fn finish_deep_over_at<'a>(img: &'a DeepImage, alpha: Option<&mut Plane>, o: &Ex
     std::borrow::Cow::Owned(img)
 }
 
+/// The 8-bit picture `img` of colour space `space` as sRGB, colours outside it cut off.
+pub fn to_srgb8(img: &mut Rgba8, space: OutputSpace) {
+    if space == OutputSpace::Srgb {
+        return;
+    }
+    let trc = space.trc();
+    let m = lcc_color::RgbSpace::to_space(&space.rgb_space(), &lcc_color::SRGB).to_f32();
+    let lut: [f32; 256] = std::array::from_fn(|v| trc.decode(v as f32 / 255.0));
+    lcc_raster::par_rows(&mut img.data, img.width.max(1), |_, row| {
+        for p in row {
+            let lin = [0, 1, 2].map(|c| lut.get(usize::from(p[c])).copied().unwrap_or(0.0));
+            let out = [0, 1, 2].map(|i| {
+                let v = (0..3).map(|k| m[i][k] * lin[k]).sum::<f32>();
+                lcc_color::transfer::linear_to_srgb(if v.is_finite() { v.max(0.0) } else { 0.0 })
+            });
+            let v: [u8; 3] = out.map(|v| (v * 255.0 + 0.5) as u8);
+            *p = [v[0], v[1], v[2], p[3]];
+        }
+    });
+}
+
 /// Encode a gain map file of `o.format` (JPEG, AVIF or JPEG XL; see [`ExportOptions::gain_map`])
 /// from an SDR and an HDR rendition: the JPEG path with its file-size limit, or the single encode
 /// of AVIF and JPEG XL (their gain map is written once, with the base).
@@ -3076,30 +3097,14 @@ fn encode_gain_map_file(
         ExportFormat::Jpeg => encode_gain_map_with_quality(sdr, hdr, o, meta, check),
         ExportFormat::Avif | ExportFormat::Jxl => {
             note_encode();
-            use lcc_codecs::gainmap;
             let mut t = lap_clock();
             let base = finish_8bit(sdr, o);
             let hdr = finish_deep(hdr, o);
             lap("gain map: output sharpening and watermark", &mut t);
-            check()?;
-            let DeepSamples::F32(hv) = &hdr.samples else {
-                return Err("HDR export needs a float HDR render".into());
-            };
-            let (w, h) = (base.width, base.height);
-            if (hdr.width, hdr.height) != (w, h) || hv.len() < w * h * 3 {
-                return Err("HDR and SDR renders differ in size".into());
-            }
-            let space = o.effective_space();
-            let sdr_lin = linear_of_8bit(&base, space.trc());
-            let hdr_lin: &[[f32; 3]] = hv.as_chunks::<3>().0;
-            lap("gain map: SDR to linear", &mut t);
-            check()?;
-            // the map is measured against the base as written (decoded from its 8-bit codes)
-            let (map, gm) =
-                gainmap::compute(&sdr_lin, hdr_lin, w, h, space.luma(), &gainmap::GainMapOptions::default()).map_err(|e| e.to_string())?;
-            drop(sdr_lin);
+            let (map, gm) = gain_map_of(&base, &hdr, o, check)?;
             lap("gain map: compute", &mut t);
             check()?;
+            let space = o.effective_space();
             let embedded = Embedded::of_export(space, None, meta, o)?;
             let em = embedded.encode_meta();
             let e = EncodeImage::rgba8(&base);
@@ -3114,6 +3119,43 @@ fn encode_gain_map_file(
         }
         f => Err(format!("{f:?} cannot carry a gain map")),
     }
+}
+
+/// The gain map that turns `base` (the finished SDR picture, 8-bit in `o`'s output space) into `hdr` (the finished
+/// float HDR rendition, same space and size): what every gain map file holds, and what a preview of one rebuilds its
+/// HDR picture from. Every setting of the map is made here.
+pub(crate) fn gain_map_of(
+    base: &Rgba8,
+    hdr: &DeepImage,
+    o: &ExportOptions,
+    check: &dyn Fn() -> Result<(), String>,
+) -> Result<(lcc_codecs::gainmap::GainImage, lcc_codecs::gainmap::GainMapMeta), String> {
+    use lcc_codecs::gainmap;
+    check()?;
+    let DeepSamples::F32(hv) = &hdr.samples else {
+        return Err("HDR export needs a float HDR render".into());
+    };
+    let (w, h) = (base.width, base.height);
+    if (hdr.width, hdr.height) != (w, h) || hv.len() < w * h * 3 {
+        return Err("HDR and SDR renders differ in size".into());
+    }
+    let space = o.effective_space();
+    // the map is measured against the base as written (decoded from its 8-bit codes)
+    let sdr_lin = linear_of_8bit(base, space.trc());
+    let hdr_lin: &[[f32; 3]] = hv.as_chunks::<3>().0;
+    check()?;
+    // JPEG: one gain per colour, at half resolution, so a bright saturated colour keeps its colour. The AVIF and
+    // JPEG XL writers take a single channel
+    let jpeg = o.format == ExportFormat::Jpeg;
+    let options = gainmap::GainMapOptions { multichannel: jpeg, ..Default::default() };
+    let (map, mut gm) = gainmap::compute(&sdr_lin, hdr_lin, w, h, space.luma(), &options).map_err(|e| e.to_string())?;
+    if jpeg {
+        // the headroom is what a screen needs to show the picture: no more than the HDR render reaches, however
+        // large a gain is (a channel that is black in the SDR picture only has a large one)
+        let peak = hdr_peak(hdr_lin.get(..w * h).unwrap_or(hdr_lin), w);
+        gm.alternate_headroom = gm.alternate_headroom.min(peak.log2()).max(1e-3);
+    }
+    Ok((map, gm))
 }
 
 /// Encode an ISO 21496-1 gain map JPEG from the SDR rendition `sdr` (8-bit, in the output space)
@@ -3142,30 +3184,10 @@ fn encode_gain_map_with_quality(
     let base = finish_8bit(sdr, o);
     let hdr = finish_deep(hdr, o);
     lap("gain map: output sharpening and watermark", &mut t);
-    check()?;
-    let DeepSamples::F32(hv) = &hdr.samples else {
-        return Err("HDR export needs a float HDR render".into());
-    };
-    let (w, h) = (base.width, base.height);
-    if (hdr.width, hdr.height) != (w, h) || hv.len() < w * h * 3 {
-        return Err("HDR and SDR renders differ in size".into());
-    }
-    let space = o.effective_space();
-    let sdr_lin = linear_of_8bit(&base, space.trc());
-    let hdr_lin: &[[f32; 3]] = hv.as_chunks::<3>().0;
-    lap("gain map: SDR to linear", &mut t);
-    check()?;
-    // one gain per colour, at half resolution: a bright saturated colour keeps its colour (JPEG only; the
-    // AVIF writer takes a single channel)
-    let options = gainmap::GainMapOptions { multichannel: true, ..Default::default() };
-    let (map, mut gm) = gainmap::compute(&sdr_lin, hdr_lin, w, h, space.luma(), &options).map_err(|e| e.to_string())?;
-    // the headroom is what a screen needs to show the picture: no more than the HDR render reaches, however
-    // large a gain is (a channel that is black in the SDR picture only has a large one)
-    let peak = hdr_peak(hdr_lin.get(..w * h).unwrap_or(hdr_lin), w);
-    gm.alternate_headroom = gm.alternate_headroom.min(peak.log2()).max(1e-3);
-    drop(sdr_lin);
+    let (map, gm) = gain_map_of(&base, &hdr, o, check)?;
     lap("gain map: compute", &mut t);
     check()?;
+    let space = o.effective_space();
     let embedded = Embedded::of_export(space, None, meta, o)?;
     let em = embedded.encode_meta();
     let sub = if o.limit_kb.is_some() { ChromaSubsampling::S420 } else { ChromaSubsampling::S444 };
@@ -4022,6 +4044,15 @@ fn full_preview_on(p: &lcc_catalog::Photo, o: &ExportOptions, limit: usize, gpu:
     }
 }
 
+/// [`full_preview`] for a preview that also shows HDR ([`crate::export_hdr_preview`]): the plan, and whether HDR is
+/// part of it at full size. When only the SDR picture fits, the plan is the SDR one and HDR is shown from a smaller
+/// render.
+pub fn full_preview_with_hdr(p: &lcc_catalog::Photo, o: &ExportOptions, limit: usize) -> (FullPreview, bool) {
+    let (w, h) = output_size(p, o);
+    let both = full_preview(p, o, limit.saturating_sub(w.saturating_mul(h).saturating_mul(GAIN_MAP_BYTES_PER_PX)));
+    if both != FullPreview::TooLarge { (both, true) } else { (full_preview(p, o, limit), false) }
+}
+
 /// Hold `bytes` of the export's memory while a preview renders, so that it and a running export don't add up. `None`:
 /// `stop()` said so while it waited.
 pub fn hold_preview_memory(bytes: usize, stop: &dyn Fn() -> bool) -> Option<impl Sized> {
@@ -4646,18 +4677,8 @@ impl ExportPreview {
     /// than sRGB both are converted with the same matrix the pipeline uses.
     pub fn to_display(&self) -> (Rgba8, Option<(usize, usize, Vec<[f32; 3]>)>) {
         let to_srgb = |space: OutputSpace| lcc_color::RgbSpace::to_space(&space.rgb_space(), &lcc_color::SRGB).to_f32();
-        let trc = self.space.trc();
-        let m = to_srgb(self.space);
         let mut sdr = self.sdr.clone();
-        for p in sdr.data.iter_mut() {
-            let lin = [0, 1, 2].map(|c| trc.decode(f32::from(p[c]) / 255.0));
-            let out = [0, 1, 2].map(|i| {
-                let v = (0..3).map(|k| m[i][k] * lin[k]).sum::<f32>();
-                lcc_color::transfer::linear_to_srgb(if v.is_finite() { v.max(0.0) } else { 0.0 })
-            });
-            let v: [u8; 3] = out.map(|v| (v * 255.0 + 0.5) as u8);
-            *p = [v[0], v[1], v[2], p[3]];
-        }
+        to_srgb8(&mut sdr, self.space);
         let hdr = self.hdr.as_ref().map(|h| {
             let m = to_srgb(h.space);
             let v = match &h.samples {
@@ -5993,7 +6014,7 @@ pub fn export_mix() -> bool {
 
 /// Working memory a gain map JPEG adds per output pixel ([`encode_gain_map_jpeg`]): the float HDR
 /// rendition (12 B), the SDR one in linear light (12 B) and the stages its two renders share.
-const GAIN_MAP_BYTES_PER_PX: usize = 48;
+pub const GAIN_MAP_BYTES_PER_PX: usize = 48;
 /// Mixed into an export job's key: its exact-size request renders differently from a fitted one.
 const EXACT_SIZE_KEY: u64 = 0x86e2_fadc_0917_b435;
 

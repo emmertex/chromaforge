@@ -65,6 +65,7 @@ pub mod enhance;
 mod errors;
 pub mod expand;
 pub mod export;
+pub mod export_hdr_preview;
 mod export_jpeg_meta;
 pub mod export_video;
 pub mod export_warnings;

@@ -259,6 +259,7 @@
   "Generative fills take {size} now.": "Các vùng tô màu tạo sinh hiện chiếm {size}.",
   "Go Back to Version {version}": "Quay lại phiên bản {version}",
   "Goes into the group “{group}” that exists already.": "Sẽ vào nhóm “{group}” đã có sẵn.",
+  "HDR shows a {n} px version": "HDR hiển thị phiên bản {n} px",
   "Healed {n} blemishes": "Đã chữa {n} vết mụn",
   "Healed {n} dust spot{}": "Đã xử lý {n} vết bụi{:.0}",
   "Hold the key: {name}": "Giữ phím: {name}",

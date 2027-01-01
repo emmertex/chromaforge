@@ -6,7 +6,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use egui::TextureHandle;
+use egui::{TextureHandle, TextureId};
 use lcc_catalog::PhotoId;
 use lcc_engine::activity::Cancel;
 use lcc_engine::export::ExportOptions;
@@ -15,6 +15,7 @@ use lcc_raster::Rgba8;
 use crate::LccApp;
 use crate::export_detail::{Detail, Source};
 use crate::export_fit::Kind;
+use crate::export_hdr::{self, Made, Part, Rendered, Screen, Tries};
 
 pub(crate) const KIND: &str = "exportTabPreview";
 pub(crate) const TASK: &str = lcc_brand::msgid("Rendering export preview");
@@ -31,6 +32,8 @@ pub(crate) struct Wish {
     /// The screen pixels the picture covers.
     pub px: [usize; 2],
     pub file: FileInfo,
+    /// The screen HDR is shown on, when it is.
+    pub screen: Option<Screen>,
 }
 
 /// The file a picture stands for.
@@ -48,6 +51,10 @@ pub(crate) struct Shown {
     pub photo: PhotoId,
     pub file: FileInfo,
     pub tex: TextureHandle,
+    /// The same picture in HDR.
+    pub hdr: Option<TextureId>,
+    /// The screen the HDR one was made for ([`Screen::key`]).
+    lit_for: Option<u32>,
     /// Which settings it shows (without the size it was rendered at).
     pub of: u64,
     key: u64,
@@ -59,10 +66,10 @@ pub(crate) struct Shown {
 struct Frame {
     key: u64,
     of: u64,
-    sdr: Arc<Rgba8>,
+    pic: Rendered,
 }
 
-type Slot = Arc<Mutex<Option<Result<(Frame, Rgba8), String>>>>;
+type Slot = Arc<Mutex<Option<Result<(Frame, Rgba8, Option<Result<Part, String>>), String>>>>;
 
 type Work = Box<dyn FnOnce() + Send>;
 
@@ -72,6 +79,9 @@ struct Job {
     key: u64,
     px: [usize; 2],
     of: u64,
+    screen: Option<u32>,
+    /// What its HDR is a try at ([`export_hdr::what`]).
+    what: u64,
     cancel: Arc<AtomicBool>,
     done: Slot,
     /// The render not started yet, and the frame it was asked for in: it runs on the UI thread ([`Picture::inline`]).
@@ -80,6 +90,10 @@ struct Job {
 
 #[derive(Default)]
 pub(crate) struct Picture {
+    /// Which of the HDR textures (fit, zoomed) are on the GPU ([`export_hdr::tidy`] frees those nothing shows).
+    pub uploaded: [bool; 2],
+    /// The failed tries at the same two textures.
+    pub tries: [Tries; 2],
     pub shown: Option<Shown>,
     /// Why the current wish has no picture.
     failed: Option<(u64, String)>,
@@ -160,6 +174,7 @@ impl Picture {
             }
         }
         (self.shown, self.failed, self.frame, self.seen, self.source, self.busy) = (None, None, None, None, None, false);
+        self.tries = Default::default();
         self.detail.forget();
     }
 
@@ -167,21 +182,29 @@ impl Picture {
     /// from it, with no full render of its own.
     pub(crate) fn real(&self, file: [usize; 2]) -> Option<Source> {
         let f = self.frame.as_ref()?;
-        (f.sdr.width.max(f.sdr.height).saturating_add(1) >= file[0].max(file[1])).then(|| Source { of: f.of, sdr: Arc::clone(&f.sdr) })
+        (f.pic.sdr.width.max(f.pic.sdr.height).saturating_add(1) >= file[0].max(file[1])).then(|| Source {
+            of: f.of,
+            pic: f.pic.clone(),
+            asked_hdr: false,
+        })
     }
 
     /// Take a finished render over.
-    fn collect(&mut self, ctx: &egui::Context, photo: PhotoId) {
-        let Some(job) = &self.job else { return };
-        let Some(result) = job.done.lock().unwrap_or_else(PoisonError::into_inner).take() else { return };
-        let Some(job) = self.job.take() else { return };
+    /// Returns the HDR picture to put up with it.
+    fn collect(&mut self, ctx: &egui::Context, photo: PhotoId) -> Option<Made> {
+        let job = self.job.as_ref()?;
+        let result = job.done.lock().unwrap_or_else(PoisonError::into_inner).take()?;
+        let job = self.job.take()?;
         // a cancelled render's result, whatever it is, is of a wish that is gone
         if job.cancel.load(Ordering::Relaxed) || job.photo != photo {
-            return;
+            return None;
         }
         match result {
-            Err(e) => self.failed = Some((job.key, e)),
-            Ok((frame, picture)) => {
+            Err(e) => {
+                self.failed = Some((job.key, e));
+                None
+            }
+            Ok((frame, picture, hdr)) => {
                 let color = egui::ColorImage::from_rgba_unmultiplied([picture.width, picture.height], &picture.as_bytes());
                 // smooth: zoomed in, it stands in until the file's own pixels are up
                 let options = egui::TextureOptions::LINEAR;
@@ -194,7 +217,8 @@ impl Picture {
                 };
                 self.frame = Some(frame);
                 self.failed = None;
-                self.shown = Some(Shown { photo: job.photo, file: job.file, tex, of: job.of, key: job.key, px: job.px });
+                self.shown = Some(Shown { photo: job.photo, file: job.file, tex, hdr: None, lit_for: None, of: job.of, key: job.key, px: job.px });
+                Some(Made { hdr, screen: job.screen, what: job.what })
             }
         }
     }
@@ -203,14 +227,30 @@ impl Picture {
 /// Bring the tab's picture towards `wish`; `paused` (an export running, the Export dialog open) keeps what is shown.
 /// Returns the wish's settings and whether the picture shown is of them.
 pub(crate) fn update(app: &mut LccApp, ctx: &egui::Context, wish: Wish, paused: bool) -> (u64, bool) {
-    app.export_picture.collect(ctx, wish.photo);
+    let now = ctx.input(|i| i.time);
+    if let Some(made) = app.export_picture.collect(ctx, wish.photo) {
+        let (shows, lit_for) = export_hdr::light(app, export_hdr::FIT_SLOT, made, now);
+        if let Some(s) = &mut app.export_picture.shown {
+            (s.hdr, s.lit_for) = (shows, lit_for);
+        }
+    }
     let (key, of) = key_of(app, &wish);
+    let what = export_hdr::what(app, of, wish.screen);
+    let [tries, _] = app.export_picture.tries;
     let ready = app.export_picture.shown.as_ref().is_some_and(|s| s.key == key);
     let state = &mut app.export_picture;
     if state.failed.as_ref().is_some_and(|(k, _)| *k != key) {
         state.failed = None;
     }
-    let current = state.failed.is_some() || state.shown.as_ref().is_some_and(|s| s.key == key && s.px == wish.px);
+    // (HDR to be shown: the picture up has it, made for the screen as it is now, or a failed upload isn't to be
+    // tried again yet)
+    let lit = |s: &Shown| wish.screen.is_none() || s.lit_for == Screen::key(wish.screen) || !tries.due(what, now);
+    if wish.screen.is_some()
+        && let Some(wait) = tries.wait(what, now)
+    {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait.max(0.0)));
+    }
+    let current = state.failed.is_some() || state.shown.as_ref().is_some_and(|s| s.key == key && s.px == wish.px && lit(s));
     state.busy = !paused && !current;
     if let Some(job) = &mut state.job
         && job.queued.is_some()
@@ -238,7 +278,6 @@ pub(crate) fn update(app: &mut LccApp, ctx: &egui::Context, wish: Wish, paused: 
         }
         return (of, ready);
     }
-    let now = ctx.input(|i| i.time);
     let since = match state.seen {
         Some((k, px, since)) if k == key && px == wish.px && since <= now => since,
         _ => {
@@ -255,13 +294,16 @@ pub(crate) fn update(app: &mut LccApp, ctx: &egui::Context, wish: Wish, paused: 
 }
 
 fn start(app: &mut LccApp, ctx: &egui::Context, wish: Wish, key: u64, of: u64) {
-    let kept = app.export_picture.frame.clone().filter(|f| f.key == key);
+    let what = export_hdr::what(app, of, wish.screen);
+    let [tries, _] = app.export_picture.tries;
+    let screen = wish.screen.map(|s| s.after(&tries, what, ctx.input(|i| i.time)));
+    let kept = app.export_picture.frame.clone().filter(|f| f.key == key && (screen.is_none() || f.pic.hdr.is_some()));
     let prepared = match kept {
         Some(_) => None,
         None => match lcc_engine::export::prepare_preview_at(&mut app.session, wish.photo, &wish.opts, wish.edge) {
             Ok(p) => {
                 app.export_picture.renders = app.export_picture.renders.saturating_add(1);
-                Some(p.keep_hdr(false))
+                Some(p.keep_hdr(screen.is_some()))
             }
             Err(e) => {
                 app.export_picture.failed = Some((key, e));
@@ -278,7 +320,7 @@ fn start(app: &mut LccApp, ctx: &egui::Context, wish: Wish, key: u64, of: u64) {
     #[cfg(test)]
     let hold = app.export_picture.hold.clone();
     let work = {
-        let (cancel, done, ctx, px, display) = (Arc::clone(&cancel), Arc::clone(&done), ctx.clone(), wish.px, display);
+        let (cancel, done, ctx, px, opts) = (Arc::clone(&cancel), Arc::clone(&done), ctx.clone(), wish.px, wish.opts.clone());
         move || {
             let _guard = guard;
             #[cfg(test)]
@@ -286,29 +328,20 @@ fn start(app: &mut LccApp, ctx: &egui::Context, wish: Wish, key: u64, of: u64) {
             let stopped = || cancel.load(Ordering::Relaxed);
             let frame = match (kept, prepared) {
                 (Some(f), _) => Ok(f),
-                (None, Some(p)) => p.preview_as_exported_until(&stopped).map(|p| {
-                    // an sRGB render is what the screen takes; another space is converted
-                    let sdr = if p.space == lcc_pipeline::OutputSpace::Srgb { p.sdr } else { p.to_display().0 };
-                    Frame { key, of, sdr: Arc::new(sdr) }
-                }),
+                (None, Some(p)) => crate::export_detail::render(p, &opts, screen.is_some(), &stopped).map(|pic| Frame { key, of, pic }),
                 (None, None) => Err("there is nothing to render".into()),
             };
+            // (the screen's colours and profile, here rather than on the UI thread: a lookup-table profile over a
+            // whole view takes a while)
             let result = frame.map(|f| {
-                let mut picture =
-                    if [f.sdr.width, f.sdr.height] == px { (*f.sdr).clone() } else { crate::export_preview::resize8(&f.sdr, px[0], px[1]) };
-                // (the screen's profile, here rather than on the UI thread: a lookup-table profile over a whole view takes a while)
-                if let Some(d) = &display
-                    && let Err(e) = d.profile.from_srgb(&mut picture)
-                {
-                    log::warn!("display profile: {e}");
-                }
-                (f, picture)
+                let (picture, hdr) = export_hdr::part(&f.pic, [0.0, 0.0, 1.0, 1.0], px, screen, display.as_deref());
+                (f, picture, hdr)
             });
             *done.lock().unwrap_or_else(PoisonError::into_inner) = Some(result);
             ctx.request_repaint();
         }
     };
-    let mut job = Job { photo: wish.photo, file: wish.file, key, of, px: wish.px, cancel, done, queued: None };
+    let mut job = Job { photo: wish.photo, file: wish.file, key, of, screen: Screen::key(screen), what, px: wish.px, cancel, done, queued: None };
     if app.export_picture.inline() {
         job.queued = Some((Box::new(work), ctx.cumulative_frame_nr()));
         ctx.request_repaint();

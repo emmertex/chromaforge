@@ -80,6 +80,7 @@ mod enhance_pump;
 pub mod enhance_ui;
 mod export_detail;
 mod export_fit;
+mod export_hdr;
 pub mod export_module;
 mod export_picture;
 pub mod export_popup;
@@ -1713,6 +1714,8 @@ pub struct LccApp {
     /// The Export screen's preview's HDR texture ([`export_preview`]), while it has one: freed
     /// when the screen closes or the preview shows SDR.
     pub export_preview_hdr: Option<egui::TextureId>,
+    /// The Export tab shows the SDR picture of an HDR file rather than the HDR one ([`export_hdr`]).
+    pub(crate) export_tab_sdr: bool,
     /// The Export tab's picture ([`export_picture`]).
     pub(crate) export_picture: export_picture::Picture,
     /// Its zoom and pan ([`export_zoom`]).
@@ -2172,6 +2175,7 @@ impl LccApp {
             startup_update_check: false,
             hdr_display_sdr: false,
             export_preview_hdr: None,
+            export_tab_sdr: false,
             export_picture: Default::default(),
             export_zoom: Default::default(),
             hdr_headroom: None,
@@ -3630,6 +3634,7 @@ impl LccApp {
             self.export_picture.forget();
             self.export_zoom.forget();
         }
+        export_hdr::tidy(self);
         // a session saved on the Export module opens on Library in the new look, where Export is a popup
         if self.ui.module == module::ModuleId::Export && self.compact() {
             let _ = self.run("module.library", serde_json::json!({}));

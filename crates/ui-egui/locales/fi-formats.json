@@ -259,6 +259,7 @@
   "Generative fills take {size} now.": "Generatiiviset täytöt vievät nyt tilaa {size}.",
   "Go Back to Version {version}": "Palaa versioon {version}",
   "Goes into the group “{group}” that exists already.": "Menee olemassa olevaan ryhmään ”{group}”.",
+  "HDR shows a {n} px version": "HDR näyttää {n} px:n version",
   "Healed {n} blemishes": "Korjattu {n} näppylää",
   "Healed {n} dust spot{}": "Korjattuja pölyhiukkasia: {n}{:.0}",
   "Hold the key: {name}": "Pidä näppäin painettuna: {name}",
