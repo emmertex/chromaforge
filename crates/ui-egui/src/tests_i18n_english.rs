@@ -3,7 +3,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use lcc_engine::gpu::Unavailable;
+use lcc_engine::gpu::cards::{AdapterEntry, AdapterKey, AdapterKind};
+use serde_json::json;
+
+use crate::example_machine::{Graphics, Machine};
 use crate::i18n::Locale;
+use crate::i18n::tr_format;
 use crate::theme::UiFontSize;
 
 /// Georgian shares no letter with English.
@@ -275,33 +281,114 @@ fn english_word(word: &str) -> bool {
     word.len() >= 2 && word.bytes().all(|b| b.is_ascii_alphabetic())
 }
 
-/// What a screen shows that depends on where the test runs, asked of whatever the screen asks, since no list could hold
-/// it: this computer's graphics cards, folders, name and platform, and the fonts this build carries.
+/// What the screens are given as the computer's, or the build's, and so is not the app's own text.
 #[derive(Default)]
 struct Surroundings {
     /// Taken out of a text wherever they stand.
     parts: Vec<String>,
-    /// Taken out with what follows of a path below them.
-    folders: Vec<String>,
-    /// Short, and could be a word of a sentence: only a text that is nothing else.
-    whole: Vec<String>,
 }
 
 impl Surroundings {
-    fn here() -> Self {
-        let mut parts: Vec<String> = lcc_engine::gpu::adapters().into_iter().map(|card| card.name).collect();
-        parts.extend(lcc_engine::gpu::adapter_name());
-        parts.extend([crate::theme::font_credits(false), crate::theme::font_credits(true)]);
-        let mut folders = vec![crate::control::default_export_dir()];
-        folders.extend(lcc_engine::config::config_dir().map(|d| d.display().to_string()));
-        folders.extend(std::env::var_os("HOME").and_then(|h| h.into_string().ok()));
-        // the longest first: a card's name with its interface before the name alone, a folder before one it is in
-        for list in [&mut parts, &mut folders] {
-            list.retain(|p| p.len() > 1);
-            list.sort_by_key(|p| std::cmp::Reverse(p.len()));
+    fn of(machine: &Machine) -> Self {
+        let mut parts = vec![machine.device_name.clone(), machine.graphics_card.clone(), machine.plugins_dir.clone(), machine.sam3_dir.clone()];
+        parts.extend([&machine.platform, &machine.export_dir, &machine.config_dir].into_iter().flatten().cloned());
+        if let Some(g) = &machine.graphics {
+            parts.extend(g.cards.iter().flat_map(|c| [Some(c.name.clone()), c.why_not.clone()]).flatten());
+            parts.extend(g.adapter_name.clone());
+            parts.extend(g.second.1.clone());
+            parts.extend(g.unavailable.as_ref().map(ToString::to_string));
         }
-        Surroundings { parts, folders, whole: vec![lcc_engine::device_sync::default_device_name(), lcc_engine::update::platform_text()] }
+        if let Some((devices, _)) = &machine.ml {
+            parts.extend(
+                devices.as_array().into_iter().flatten().filter(|d| d["kind"] == "gpu").filter_map(|d| d["name"].as_str()).map(str::to_string),
+            );
+        }
+        parts.extend([crate::theme::font_credits(false), crate::theme::font_credits(true)]);
+        // the longest first: a card's name with its interface before the name alone, a folder before one it is in
+        parts.retain(|p| p.len() > 1);
+        parts.sort_by_key(|p| std::cmp::Reverse(p.len()));
+        Surroundings { parts }
     }
+}
+
+fn card(name: &str, vendor: u32, usable: bool, why_not: Option<&str>) -> AdapterEntry {
+    let backend = "vulkan".to_string();
+    AdapterEntry {
+        key: AdapterKey { backend: backend.clone(), vendor, device: 1, name: name.into(), index: 1 },
+        name: name.into(),
+        kind: AdapterKind::Dedicated,
+        memory: None,
+        backend,
+        drives_screen: usable,
+        usable,
+        why_not: why_not.map(str::to_string),
+    }
+}
+
+/// A computer whose one card can't render.
+fn without_a_card() -> Machine {
+    let reason = "ドライバーが応答しません";
+    Machine {
+        device_name: "Quillfeather".into(),
+        graphics_card: "Zorvex Pebble 3".into(),
+        plugins_dir: "/srv/quill/plugins".into(),
+        sam3_dir: "/srv/quill/models".into(),
+        os: Some("linux"),
+        platform: Some("plan9-sparc".into()),
+        export_dir: Some("/srv/quill/outbox".into()),
+        config_dir: Some("/srv/quill/config".into()),
+        graphics: Some(Graphics {
+            cards: vec![card("Zorvex Pebble 3", 0x1111, false, Some("zorvex: too few buffers"))],
+            editing: None,
+            second: ("off", None),
+            unavailable: Some(Unavailable::NoAdapter(reason.into())),
+            adapter_name: None,
+        }),
+        ml: Some((
+            json!([{"id": "auto", "name": "Automatic", "kind": "auto"}, {"id": "cpu", "name": "CPU", "kind": "cpu"}]),
+            json!({"state": "notLoaded", "compiledIn": true}),
+        )),
+        ..Machine::pictures()
+    }
+}
+
+/// A computer with two cards, the second of which did not start.
+fn with_two_cards() -> Machine {
+    let cards = vec![card("Brimstone Vortex 77", 0x10de, true, None), card("Marrow Glint 12", 0x2222, true, None)];
+    let editing = cards.first().map(|c| c.key.to_string());
+    Machine {
+        device_name: "Hollyhock".into(),
+        graphics_card: "Brimstone Vortex 77 (Vulkan)".into(),
+        plugins_dir: r"Q:\Holly\Plugins".into(),
+        sam3_dir: r"Q:\Holly\Models".into(),
+        os: Some("windows"),
+        platform: Some("amiga-m68k".into()),
+        export_dir: Some(r"Q:\Holly\Outbox".into()),
+        config_dir: Some(r"Q:\Holly\Config".into()),
+        graphics: Some(Graphics {
+            cards,
+            editing,
+            second: ("failed", Some("marrow fault 51: queue stalled".into())),
+            unavailable: None,
+            adapter_name: Some("Brimstone Vortex 77 (Vulkan)".into()),
+        }),
+        ml: Some((
+            json!([{"id": "auto", "name": "Automatic", "kind": "auto"}, {"id": "gpu:0", "name": "Brimstone Vortex 77", "kind": "gpu", "nvidia": true, "usable": true}]),
+            json!({"state": "notLoaded", "compiledIn": true}),
+        )),
+        ..Machine::pictures()
+    }
+}
+
+/// What this computer would show: none of it may be on a screen that was given another's.
+fn real_values_in(text: &str) -> Option<String> {
+    let mut parts: Vec<String> = lcc_engine::gpu::adapters().into_iter().map(|card| card.name).collect();
+    parts.extend(lcc_engine::gpu::adapter_name());
+    parts.push(crate::control::default_export_dir());
+    parts.extend(lcc_engine::config::config_dir().map(|d| d.display().to_string()));
+    parts.extend(["HOME", "USERPROFILE"].iter().filter_map(std::env::var_os).filter_map(|h| h.into_string().ok()));
+    let whole = [lcc_engine::device_sync::default_device_name(), lcc_engine::update::platform_text()];
+    parts.into_iter().filter(|p| p.len() > 3).find(|p| text.contains(p.as_str())).or_else(|| whole.into_iter().find(|w| w == text))
 }
 
 /// The words of three letters or more (shorter ones, "On" or "OK", are not checked) that are left of `text` once everything allowed is taken out.
@@ -310,20 +397,10 @@ fn english(text: &str, around: &Surroundings) -> bool {
     if crate::i18n::translations(LANGUAGE).contains(text) || crate::shortcuts::parse(text).is_some() || command_id(text) {
         return false;
     }
-    if around.whole.iter().any(|w| w == text) {
-        return false;
-    }
     // the longest first, so that a short name takes nothing out of a longer one
     let mut allowed: Vec<String> = ALLOWED.iter().map(|(t, _)| lcc_brand::fill(t).replace("{env}", lcc_brand::ENV_PREFIX)).collect();
     allowed.sort_by_key(|t| std::cmp::Reverse(t.len()));
     let mut left = text.to_string();
-    for folder in &around.folders {
-        while let Some(at) = left.find(folder.as_str()) {
-            let end = at + folder.len();
-            let below = left.get(end..).filter(|rest| rest.starts_with(['/', '\\'])).map_or(0, |rest| rest.find(' ').unwrap_or(rest.len()));
-            left.replace_range(at..end + below, "|");
-        }
-    }
     for part in &around.parts {
         left = left.replace(part.as_str(), "|");
     }
@@ -356,32 +433,20 @@ fn note(painted: &mut BTreeMap<String, BTreeSet<String>>, text: &str, at: &str) 
 }
 
 #[test]
-fn what_depends_on_the_computer_is_not_english_and_the_words_beside_it_still_are() {
-    // (only text to look at, in the form Windows writes it: never a file)
-    let folder = r"C:\Users\someone\Some Exports";
-    let around = Surroundings { parts: vec!["Some Card 9000 (Vulkan)".into()], folders: vec![folder.into()], whole: vec!["buildhost".into()] };
-    let card = "ვიდეობარათი: Some Card 9000 (Vulkan)".to_string();
-    let below = [format!(r"{folder}\plugins  (ნაგულისხმევი)"), format!("აქ: {folder}/plugins/more")];
-    for text in [card, format!("{folder}  (ნაგულისხმევი)"), "buildhost".into()].iter().chain(&below) {
+fn what_the_computer_gives_is_not_english_and_the_words_beside_it_still_are() {
+    let around = Surroundings::of(&with_two_cards());
+    for text in ["ვიდეობარათი: Marrow Glint 12", r"Q:\Holly\Outbox  (ნაგულისხმევი)", "Hollyhock", "ვერა: marrow fault 51: queue stalled"]
+    {
         assert!(!english(text, &around), "{text}");
     }
-    let beside = ["Graphics card: Some Card 9000 (Vulkan)".to_string(), "Rename buildhost".into()];
-    for text in beside.iter().chain(&[format!("Exports go to {folder}"), format!(r"{folder}\plugins is full")]) {
+    for text in ["Graphics card: Marrow Glint 12", "Rename Hollyhock", r"Exports go to Q:\Holly\Outbox", "Not used: marrow fault 51: queue stalled"] {
         assert!(english(text, &around), "{text}");
     }
 }
 
-#[test]
-fn no_window_or_screen_shows_english_in_another_script() {
-    if !LANGUAGE.in_build() {
-        lcc_testkit::skip!(Fonts, "built without a craft-fonts face for Georgian");
-        return;
-    }
+/// Every text of every window and screen, on the computer `machine` makes, with where it was first seen.
+fn screens_on(machine: fn() -> Machine, in_windows: Vec<String>) -> BTreeMap<String, BTreeSet<String>> {
     let mut painted = BTreeMap::new();
-    let in_windows = crate::tests_worst_case::every_window(|name, window, dense, out| {
-        let (_h, texts) = crate::tests_worst_case::open([1400.0, 3000.0], UiFontSize::Medium, dense, LANGUAGE, name, window);
-        out.extend(texts.into_iter().map(|p| p.text.replace('\n', " ")));
-    });
     // the release notes are English in every language but the few they are written in
     for line in in_windows {
         if let Some((at, text)) = line.split_once(": ")
@@ -390,7 +455,8 @@ fn no_window_or_screen_shows_english_in_another_script() {
             note(&mut painted, text, at);
         }
     }
-    let mut h = crate::tests_i18n_sweep::demo();
+    crate::i18n::set_language(LANGUAGE);
+    let mut h = crate::tests_i18n_sweep::demo_on(Some(Box::new(machine())));
     crate::i18n::set_language(LANGUAGE);
     h.app.ui.language = LANGUAGE;
     crate::tests_i18n_sweep::walk(&mut h, |screen, h| {
@@ -399,12 +465,63 @@ fn no_window_or_screen_shows_english_in_another_script() {
         }
     });
     crate::i18n::set_language(Locale::En);
-    // (asked after the screens: the graphics card is listed and set up by then)
-    let around = Surroundings::here();
-    let lines: Vec<String> = painted
-        .iter()
-        .filter(|(text, _)| english(text, &around))
-        .map(|(text, at)| format!("{text:?} on {}", at.iter().next().map_or("", String::as_str)))
-        .collect();
-    assert!(lines.is_empty(), "{} text(s) in English:\n{}", lines.len(), lines.join("\n"));
+    painted
+}
+
+fn window_on(machine: fn() -> Machine, name: &str, window: &crate::tests_worst_case::Opens, dense: bool, out: &mut Vec<String>) {
+    let size = [1400.0, 3000.0];
+    let (_h, texts) = crate::tests_worst_case::open_on(Some(Box::new(machine())), size, UiFontSize::Medium, dense, LANGUAGE, name, window);
+    out.extend(texts.into_iter().map(|p| p.text.replace('\n', " ")));
+}
+
+#[test]
+fn no_window_or_screen_shows_english_in_another_script() {
+    if !LANGUAGE.in_build() {
+        lcc_testkit::skip!(Fonts, "built without a craft-fonts face for Georgian");
+        return;
+    }
+    // no other test installs a plug-in meanwhile: the plug-in manager would list it by its name
+    let _plugins = crate::tests_plugin_guard::Installed::claim("test.none");
+    let none = crate::tests_worst_case::every_window(|name, window, dense, out| window_on(without_a_card, name, window, dense, out));
+    let two = crate::tests_worst_case::every_window(|name, window, dense, out| window_on(with_two_cards, name, window, dense, out));
+    let computers = [
+        ("no usable card", without_a_card as fn() -> Machine, screens_on(without_a_card, none)),
+        ("two cards", with_two_cards, screens_on(with_two_cards, two)),
+    ];
+    let mut lines = Vec::new();
+    for (computer, machine, painted) in &computers {
+        let around = Surroundings::of(&machine());
+        for (text, at) in painted {
+            let at = at.iter().next().map_or("", String::as_str);
+            if let Some(real) = real_values_in(text) {
+                lines.push(format!("{computer}: {text:?} on {at} shows this computer's {real:?}"));
+            }
+            if english(text, &around) {
+                lines.push(format!("{computer}: {text:?} on {at}"));
+            }
+        }
+    }
+    assert!(lines.is_empty(), "{} text(s) in English or of this computer:\n{}", lines.len(), lines.join("\n"));
+
+    // the rows that only some computers have were drawn, so they were checked
+    let [(_, _, none), (_, _, two)] = &computers;
+    crate::i18n::set_language(LANGUAGE);
+    let tr = crate::i18n::tr;
+    let (linux, windows) = (tr("Linux"), tr("Windows"));
+    let rows = [
+        (none, tr("Graphics card for editing").to_string(), true),
+        (none, tr("Second graphics card").to_string(), false),
+        (none, tr("Graphics cards for exports").to_string(), false),
+        (none, tr_format!("Rendering on the CPU: {why}", why = "ドライバーが応答しません"), true),
+        (none, tr_format!("No NVIDIA adapter detected · {platform}", platform = linux), true),
+        (two, tr("Graphics card for editing").to_string(), true),
+        (two, tr("Second graphics card").to_string(), true),
+        (two, tr("Graphics cards for exports").to_string(), true),
+        (two, tr_format!("Second graphics card not used: {why}", why = "marrow fault 51: queue stalled"), true),
+        (two, tr_format!("Detected NVIDIA adapter: {name} · {platform}", name = "Brimstone Vortex 77", platform = windows), true),
+    ];
+    crate::i18n::set_language(Locale::En);
+    for (painted, text, drawn) in rows {
+        assert_eq!(painted.contains_key(&text), drawn, "{text}");
+    }
 }

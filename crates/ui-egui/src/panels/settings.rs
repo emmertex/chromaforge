@@ -1714,7 +1714,7 @@ fn gpu_backend_row(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
 #[cfg(not(target_arch = "wasm32"))]
 fn gpu_card_rows(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     use lcc_engine::gpu;
-    let cards = gpu::adapters();
+    let cards = crate::computer::cards(app);
     if cards.is_empty() {
         return;
     }
@@ -1750,7 +1750,7 @@ fn gpu_card_rows(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         register(ui.ctx(), "combo:settingsGpuCard", combo.response.rect);
     });
     // (another card than the editing one; Automatic picks one when there is one)
-    let (_, editing, switching) = gpu::card_status();
+    let (editing, switching) = crate::computer::editing_card(app);
     let others: Vec<_> = cards.iter().enumerate().filter(|(_, e)| e.usable && editing.as_deref() != Some(e.key.to_string().as_str())).collect();
     // whether the row shows depends only on the cards listed, not on which one is editing yet: the
     // editing card is known once its device is up, and a row that came and went then would move every
@@ -1762,7 +1762,7 @@ fn gpu_card_rows(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         let off = crate::i18n::tr("Off").to_string();
         // Automatic names the card it uses once that card is set up (short: the hint below says
         // what it does, so the choice fits a small Settings window)
-        let auto_now = match gpu::helper_status() {
+        let auto_now = match crate::computer::second_card(app) {
             ("ready", Some(name)) => format!("{auto} ({name})"),
             _ => auto.clone(),
         };
@@ -1783,7 +1783,7 @@ fn gpu_card_rows(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         });
         register(ui.ctx(), "combo:settingsGpuHelper", combo.response.rect);
     });
-    let status = match gpu::helper_status() {
+    let status = match crate::computer::second_card(app) {
         _ if switching => crate::i18n::tr("Setting up the chosen graphics card…").to_string(),
         ("ready", Some(name)) => crate::i18n::tr_format!("Exports, previews and thumbnails also use {card}.", card = name),
         ("starting", _) => crate::i18n::tr("Second graphics card: starting…").to_string(),
@@ -1801,7 +1801,7 @@ fn gpu_card_rows(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
 #[cfg(not(target_arch = "wasm32"))]
 fn export_cards_row(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     use lcc_engine::export::ExportCards;
-    let two = lcc_engine::gpu::adapters().iter().filter(|e| e.usable).count() >= 2;
+    let two = crate::computer::cards(app).iter().filter(|e| e.usable).count() >= 2;
     let st = &mut app.ui.settings;
     if st.export_cpu_only || (!two && st.export_cards == ExportCards::Both) {
         return;
@@ -1895,7 +1895,6 @@ None => crate::i18n::tr(
 }
 
 fn performance_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
-    use lcc_engine::gpu;
     let mut cards = super::settings_cards::Cards::begin(ui);
     cards.card_help(ui, "Rendering", "rendering", |ui| {
 #[cfg(target_os = "windows")]
@@ -1912,15 +1911,15 @@ crate::panels::ml_models::onnx_runtime_library_row(app, ui, t);
 }
 check(ui, "settings.hdrDisplay", &mut app.ui.settings.hdr_display, "HDR display where the screen supports it (applies at next launch)");
 // `available` waits for a device still being created: say so instead of blocking the frame
-let status = if gpu::enabled() && !gpu::ready() {
+let status = if crate::computer::gpu_starting(app) {
 "GPU: starting…".to_string()
-} else if !gpu::available() {
-match gpu::unavailable_reason() {
+} else if !crate::computer::gpu_available(app) {
+match crate::computer::gpu_unavailable(app).map(|u| u.to_string()) {
 Some(why) => crate::i18n::tr_format!("Rendering on the CPU: {why}", why = why),
 None => "No usable GPU found: rendering on the CPU".to_string(),
 }
 } else {
-format!("GPU: {}", gpu::adapter_name().unwrap_or_else(|| "starting…".into()))
+format!("GPU: {}", crate::computer::adapter_name(app).unwrap_or_else(|| "starting…".into()))
 };
 // One line, the whole text on hover: the reason can be a long driver message (no adapter
 // among the backends …), and the GPU state is process-wide, so it may change between frames;
