@@ -794,6 +794,20 @@ struct Prepared {
     new: Option<(Vec<u8>, FileSide)>,
 }
 
+/// What goes from a file's packet along with its coordinates when `new` is written over `stated`: a cleared position
+/// takes every property that says where ([`lcc_meta::GPS_XMP_PROPERTIES`]), and one moved to another place
+/// ([`crate::sidecar::another_place`], as a sidecar save decides it) the old place's altitude.
+fn gps_left_behind(new: Option<(f64, f64)>, stated: Option<lcc_meta::Gps>) -> impl Iterator<Item = &'static str> {
+    let tags: [&[&str]; 2] = match new {
+        None => [lcc_meta::GPS_XMP_PROPERTIES, crate::sidecar::ALTITUDE_TAGS],
+        Some(new) if stated.is_some_and(|old| crate::sidecar::another_place(new, (old.latitude, old.longitude))) => {
+            [crate::sidecar::ALTITUDE_TAGS, &[]]
+        }
+        Some(_) => [&[], &[]],
+    };
+    tags.into_iter().flatten().copied()
+}
+
 /// Merges photo `p`'s values of the categories in `wanted` into the JPEG `bytes` (what `look` was read from) and reads
 /// the result back: a category that does not come back as the catalog has it is held, and the merge done once more
 /// without it; one that changes without having been asked for refuses the file.
@@ -818,9 +832,8 @@ fn prepare(
         if stars && !has(wrote, RATING) {
             owned.push("xmp:Rating");
         }
-        if has(wrote, GPS) && p.meta.gps.is_none() {
-            // (an altitude says nothing without its place)
-            owned.extend(["exif:GPSAltitude", "exif:GPSAltitudeRef"]);
+        if has(wrote, GPS) {
+            owned.extend(gps_left_behind(p.meta.gps, look.file.meta.gps));
         }
         let fresh = fresh_packet(p, labels, wrote, stars);
         let merged = lcc_meta::merge_original_jpeg_xmp(bytes, &fresh, lcc_meta::MergeRules { owned: &owned, owned_if_present: &[] })

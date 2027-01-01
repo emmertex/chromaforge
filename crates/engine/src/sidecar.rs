@@ -2328,15 +2328,15 @@ pub(crate) fn stat_of(m: &std::fs::Metadata) -> SidecarStat {
 const GPS_TAGS: &[&str] = &["exif:GPSLatitude", "exif:GPSLongitude", "exif:GPSAltitude", "exif:GPSAltitudeRef"];
 
 /// The altitude tags: the app neither reads nor writes them into a sidecar, so they can only be left or removed.
-const ALTITUDE_TAGS: &[&str] = &["exif:GPSAltitude", "exif:GPSAltitudeRef"];
+pub(crate) const ALTITUDE_TAGS: &[&str] = &["exif:GPSAltitude", "exif:GPSAltitudeRef"];
 
-/// How far (in degrees of latitude or longitude, about a metre) a position must be from the one a sidecar states to be
+/// How far (in degrees of latitude or longitude, about a metre) a position must be from the one a file states to be
 /// another place, whose altitude the old one says nothing about. Closer is the same place written with fewer decimals.
 const ANOTHER_PLACE_DEGREES: f64 = 1e-5;
 
 /// Whether positions `a` and `b` (latitude, longitude) are more than [`ANOTHER_PLACE_DEGREES`] apart (longitude
 /// measured the short way round, so the two sides of the date line are neighbours).
-fn another_place(a: (f64, f64), b: (f64, f64)) -> bool {
+pub(crate) fn another_place(a: (f64, f64), b: (f64, f64)) -> bool {
     let longitude = (a.1 - b.1).abs();
     (a.0 - b.0).abs() > ANOTHER_PLACE_DEGREES || longitude.min((360.0 - longitude).abs()) > ANOTHER_PLACE_DEGREES
 }

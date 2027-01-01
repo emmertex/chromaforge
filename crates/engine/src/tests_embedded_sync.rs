@@ -3740,3 +3740,57 @@ fn a_relocated_folder_with_other_files_keeps_no_record_of_the_old_ones() {
         }
     }
 }
+
+// ---- a position: what goes with it when it moves or is cleared ----
+
+/// A position with its altitude, a destination and a place name.
+fn placed_packet() -> String {
+    let there = lcc_meta::Gps { latitude: 51.5, longitude: -0.125, altitude: Some(35.0) };
+    let mut xmp = lcc_meta::write_xmp(&lcc_meta::Metadata { gps: Some(there), ..Default::default() }, None);
+    let at = xmp.rfind("  </rdf:Description>").unwrap();
+    xmp.insert_str(
+        at,
+        "   <exif:GPSDestLatitude>48,51.000N</exif:GPSDestLatitude>\n   <exif:GPSDestLongitude>2,21.000E</exif:GPSDestLongitude>\n   <exif:GPSAreaInformation>Home</exif:GPSAreaInformation>\n",
+    );
+    xmp
+}
+
+/// [`imported`] with [`placed_packet`], GPS compared, and checked.
+fn placed_photo(tag: &str) -> (lcc_testkit::TempDir, PathBuf, Session, PhotoId) {
+    let (src, file, mut s, id) = imported(tag, Some(&placed_packet()), None);
+    s.execute("library.embeddedMetadataPreferences", &json!({"gps": true})).unwrap();
+    assert_eq!(state(&check(&mut s)), "inSync");
+    (src, file, s, id)
+}
+
+#[test]
+fn a_moved_position_leaves_the_old_places_altitude_behind() {
+    let (_src, file, mut s, id) = placed_photo("gps-move");
+    edit(&mut s, id, |m| m.gps = Some((-33.856_8, 151.215_3)));
+    let r = write_selected(&mut s);
+    assert_eq!(r["written"].as_u64(), Some(1), "{r}");
+    let packet = packet_of(&file);
+    assert!(!packet.contains("exif:GPSAltitude"), "{packet}");
+    // what a sidecar keeps on a move as well
+    assert!(packet.contains("exif:GPSDestLatitude") && packet.contains("exif:GPSAreaInformation"), "{packet}");
+    assert_eq!(stated(&file).gps.and_then(|g| g.altitude), None);
+}
+
+#[test]
+fn a_position_corrected_by_half_a_metre_keeps_its_altitude() {
+    let (_src, file, mut s, id) = placed_photo("gps-nudge");
+    edit(&mut s, id, |m| m.gps = Some((51.500_005, -0.125)));
+    let r = write_selected(&mut s);
+    assert_eq!(r["written"].as_u64(), Some(1), "{r}");
+    assert_eq!(stated(&file).gps.and_then(|g| g.altitude), Some(35.0), "{}", packet_of(&file));
+}
+
+#[test]
+fn a_cleared_position_takes_everything_that_says_where() {
+    let (_src, file, mut s, id) = placed_photo("gps-clear");
+    edit(&mut s, id, |m| m.gps = None);
+    let r = write_selected(&mut s);
+    assert_eq!(r["written"].as_u64(), Some(1), "{r}");
+    assert!(!packet_of(&file).contains("exif:GPS"), "{}", packet_of(&file));
+    assert_eq!(state(&check(&mut s)), "inSync");
+}
