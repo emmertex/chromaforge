@@ -95,6 +95,8 @@ pub struct Host {
     builder: Option<egui::ViewportBuilder>,
     /// Has drawn a frame (built hidden, shown after, so it never flashes empty).
     painted: bool,
+    /// Filled its display while still hidden: its next frame has the old size, so it is shown with the one after.
+    resized: bool,
     /// Then asked to show.
     pub(crate) shown: bool,
     /// Had keyboard focus at its last frame.
@@ -118,15 +120,26 @@ pub struct Host {
 }
 
 impl Host {
-    /// The window is on screen and on no way to another place.
+    /// There is a window, on screen or about to be, and on no way to another place.
     pub(super) fn placed(&self) -> bool {
-        self.shown && self.move_to.is_none() && self.hold_until.is_none()
+        self.painted && self.move_to.is_none() && self.hold_until.is_none()
     }
 
     /// It was put in or out of full screen: where it is seen next is not where the person left it.
     pub(super) fn reframed(&mut self) {
         self.watch = second_watch();
         self.unseen = true;
+        self.resized = !self.shown;
+    }
+
+    /// Asked each frame until the window is shown: whether this is the frame to show it with. Shown sooner, one
+    /// that fills its display would come up small first.
+    pub(crate) fn shows_now(&mut self) -> bool {
+        if !std::mem::replace(&mut self.painted, true) || std::mem::take(&mut self.resized) {
+            return false;
+        }
+        self.shown = true;
+        true
     }
 }
 
@@ -142,6 +155,7 @@ impl Default for Host {
         Host {
             builder: None,
             painted: false,
+            resized: false,
             shown: false,
             focused: false,
             restored: false,
@@ -224,13 +238,11 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
 fn follow(app: &mut LccApp, ctx: &egui::Context) {
     let host = &mut app.second_host;
     host.focused = ctx.input(|i| i.viewport().focused) == Some(true);
-    if !std::mem::replace(&mut host.painted, true) {
-        // first frame is drawn hidden: shown with the next; frame taken from then on
-        ctx.request_repaint();
-        return;
-    }
-    if !std::mem::replace(&mut host.shown, true) {
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+    if !host.shown {
+        // first frame is drawn hidden: shown with a later one; frame taken from then on
+        if host.shows_now() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        }
         ctx.request_repaint();
         return;
     }

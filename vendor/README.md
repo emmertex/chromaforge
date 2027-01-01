@@ -64,6 +64,12 @@ isn't covered. Its test (`winit::tests`, macOS: a `CAMetalLayer` with no window)
 `cargo test -p egui-wgpu` from the workspace root; the workspace's own test runs don't include
 vendored crates. Marked `Patch (unconfigured surface)`.
 
+Patch: spare buffer. The app asks for the lowest latency, which is two drawables on Metal. A second
+window (the Secondary Display) that filled its display as it opened sometimes got none back for a
+second, twice in a row, with the UI thread waiting: 9 of 64 opens on an M3 Max with an external
+display, 0 of 64 with a third drawable. So on macOS every window but the first takes at least two
+frames in flight (`least_latency`). Marked `Patch (spare buffer)`.
+
 Patch: HDR display output (LR-VIEW-HDR-DISPLAY). Upstream egui-wgpu always picks an
 8-bit surface in the default colour space and never hands the surface to the app. The changes,
 each marked `Patch (HDR display output)` in the source:

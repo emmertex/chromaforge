@@ -64,9 +64,19 @@ fn open(same_display: bool) -> (Headless, Arc<Mutex<Host>>) {
     h.app.ui.second_window = true;
     h.settle(T);
     // (drawn inside the main window here, so its own window's code never says so)
-    h.app.second_host.shown = true;
+    shown(&mut h);
     h.step();
     (h, host)
+}
+
+/// Its window has come on screen.
+fn shown(h: &mut Headless) {
+    for _ in 0..3 {
+        if h.app.second_host.shown || h.app.second_host.shows_now() {
+            return;
+        }
+    }
+    panic!("never shown");
 }
 
 fn full_screen(h: &mut Headless, params: Value) -> Value {
@@ -109,7 +119,7 @@ fn full_screen_is_refused_on_the_main_windows_display() {
     assert_eq!(full_screen(&mut h, json!({}))["ok"], true);
     assert!(h.app.ui.second_window, "it opens");
     assert_eq!(messages(&h), 0);
-    h.app.second_host.shown = true;
+    shown(&mut h);
     h.step();
     assert!(!h.app.ui.second_full_screen);
     assert_eq!(messages(&h), 1);
@@ -144,6 +154,24 @@ fn a_saved_full_screen_waits_for_its_window_and_never_covers_the_main_windows_di
     assert_eq!(fills(&host), [false]);
     assert!(!h.app.ui.second_full_screen);
     assert_eq!(messages(&h), 0, "nobody asked for it now");
+}
+
+#[test]
+fn a_saved_full_screen_fills_its_display_before_the_window_is_shown() {
+    let (mut h, host) = open(false);
+    h.app.ui.second_window = false;
+    h.step();
+    h.app.ui.second_window = true;
+    h.app.ui.second_full_screen = true;
+    h.step();
+    assert_eq!(fills(&host), NONE, "no window drawn yet");
+    assert!(!h.app.second_host.shows_now(), "its first frame is drawn hidden");
+    h.step();
+    assert_eq!(fills(&host), [true], "filled while hidden");
+    assert!(!h.app.second_host.shows_now(), "this frame still has the old size");
+    assert!(h.app.second_host.shows_now());
+    h.step();
+    assert_eq!(fills(&host), NONE, "once shown it is not resized again");
 }
 
 #[test]
