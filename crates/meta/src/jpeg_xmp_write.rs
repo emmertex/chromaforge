@@ -219,6 +219,14 @@ mod tests {
         // A second packet after entropy-coded data must not be missed.
         let late = [b"\xff\xd8".as_slice(), &x, b"\xff\xda\x00\x02\x10\xff\x00\xe1\xff\xd0\x11", &x, b"\xff\xd9"].concat();
         assert_eq!(merge_jpeg_xmp(&late, &p, rules()), Err(JpegXmpWriteError::AmbiguousXmp));
+        // A packet that names an extension is not updated, whether or not its segments are there.
+        let named = p.replace("rdf:about=\"\"", "rdf:about=\"\" xmlns:xmpNote=\"http://ns.adobe.com/xmp/note/\" xmpNote:HasExtendedXMP=\"0123\"");
+        assert!(named.contains("HasExtendedXMP"), "the fixture");
+        let orphaned = [b"\xff\xd8".as_slice(), &segment(XMP, named.as_bytes()), b"\xff\xd9"].concat();
+        assert_eq!(merge_jpeg_xmp(&orphaned, &p, rules()), Err(JpegXmpWriteError::AmbiguousXmp));
+        // A packet that is only after entropy-coded data is one the header readers do not see.
+        let only_late = [b"\xff\xd8\xff\xda\x00\x02\x10\xff\x00\x11".as_slice(), &x, b"\xff\xd9"].concat();
+        assert_eq!(merge_jpeg_xmp(&only_late, &p, rules()), Err(JpegXmpWriteError::AmbiguousXmp));
         let truncated_scan = [b"\xff\xd8\xff\xda\x00\x02\x10\xff\x00".as_slice()].concat();
         assert_eq!(merge_jpeg_xmp(&truncated_scan, &p, rules()), Err(JpegXmpWriteError::InvalidJpeg));
         let bad_xmp = [b"\xff\xd8".as_slice(), &segment(XMP, b"not xml"), b"\xff\xd9"].concat();
@@ -228,6 +236,18 @@ mod tests {
         }
         let big = crate::write_xmp(&crate::Metadata { title: Some("x".repeat(70_000)), ..Default::default() }, None);
         assert_eq!(merge_jpeg_xmp(b"\xff\xd8\xff\xd9", &big, rules()), Err(JpegXmpWriteError::PacketTooLarge));
+    }
+
+    /// A segment's length field is 16 bits and counts itself, the signature and the packet.
+    #[test]
+    fn a_segment_takes_65535_bytes_and_not_one_more() {
+        let titled = |n: usize| crate::write_xmp(&crate::Metadata { title: Some("x".repeat(n)), ..Default::default() }, None);
+        let most = usize::from(u16::MAX) - 2 - XMP.len();
+        let fits = 1000 + most - titled(1000).len();
+        assert_eq!(titled(fits).len(), most, "the fixture");
+        let out = merge_jpeg_xmp(b"\xff\xd8\xff\xd9", &titled(fits), rules()).unwrap();
+        assert_eq!(out.get(2..6), Some(&[0xff, 0xe1, 0xff, 0xff][..]));
+        assert_eq!(merge_jpeg_xmp(b"\xff\xd8\xff\xd9", &titled(fits + 1), rules()), Err(JpegXmpWriteError::PacketTooLarge));
     }
 
     #[test]

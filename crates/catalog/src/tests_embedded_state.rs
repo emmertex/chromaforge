@@ -163,6 +163,13 @@ fn observed_sets_a_baseline_only_on_equality_and_verifies_a_provisional_one() {
     assert!(!moved.seen.is_empty());
     assert_eq!(moved.state(&prints, EMBEDDED_ALL), EmbeddedState::FileNewer);
     assert_eq!(EmbeddedStamp::observed(Some(&moved), &catalog, &catalog), agreed);
+    // a baseline of both sides, which spell one value each their own way, stays when the file comes to state what the
+    // catalog did: only the catalog's half of one is made real by that
+    let label = |name: &str| EmbeddedSnapshot { label: name.into(), ..catalog.clone() };
+    let both = EmbeddedStamp { catalog: label("urgent").prints().to_vec(), file: label("red").prints().to_vec(), ..Default::default() };
+    let after = EmbeddedStamp::observed(Some(&both), &label("later"), &label("urgent"));
+    assert_eq!((&after.catalog, &after.file), (&both.catalog, &both.file));
+    assert_eq!(after.category(LABEL, label("later").prints()[LABEL]), EmbeddedCategoryState::Conflict);
     // a read clears the problem of the one before and keeps a standing refusal
     let failed = EmbeddedStamp { refused: 9, ..EmbeddedStamp::failed(Some(&agreed), EmbeddedProblem::Unreadable) };
     let again = EmbeddedStamp::observed(Some(&failed), &catalog, &catalog);
@@ -305,6 +312,11 @@ fn positions_within_rounding_are_the_same() {
     assert!(catalog.same(&file, GPS) && file.same(&catalog, GPS));
     assert!(!catalog.same(&at(48.8584, 2.294481), GPS), "thirty millionths of a degree is another place");
     assert!(!catalog.same(&at(48.8583704, 2.2945), GPS));
+    // two millionths of a degree apart is still the same place, on either axis (from zero the difference is exact)
+    for (d, same) in [(1.9e-6, true), (2.0e-6, true), (2.1e-6, false)] {
+        assert_eq!(at(0.0, 10.0).same(&at(d, 10.0), GPS), same, "latitude {d}");
+        assert_eq!(at(10.0, 0.0).same(&at(10.0, d), GPS), same, "longitude {d}");
+    }
     assert!(!catalog.same(&EmbeddedSnapshot::default(), GPS) && !EmbeddedSnapshot::default().same(&file, GPS));
     assert!(EmbeddedSnapshot::default().same(&EmbeddedSnapshot::default(), GPS));
     // a read of the two records them as agreeing, each under its own print
