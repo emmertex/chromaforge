@@ -3625,7 +3625,8 @@ fn rendering_wait(app: &LccApp) -> f64 {
 /// is in the way, registered as `id`; `caution` adds the preview-only pill's caution icon. The
 /// loupe's "Rendering…" says the pixels on screen aren't final, so it isn't an activity row (see
 /// docs/background-tasks.md); "This photo can't be opened" says the stand-in on screen is all
-/// there will be. Beside `size_label`, the exported size at the crop box, where that is in the way.
+/// there will be. Beside `size_label`, the exported size at the crop box, where that is in the way; above it in a view
+/// too narrow for both.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn loupe_pill(
     ui: &egui::Ui,
@@ -3647,7 +3648,9 @@ pub(crate) fn loupe_pill(
         r = Rect::from_min_size(pos2(nav.right() - size.x, nav.top() - 8.0 - size.y), size);
     }
     if let Some(l) = size_label.filter(|l| l.expand(4.0).intersects(r)) {
-        r = Rect::from_min_size(pos2(l.left() - 8.0 - size.x, r.top()), size);
+        let left = l.left() - 8.0 - size.x;
+        let at = if left >= canvas.left() { pos2(left, r.top()) } else { pos2(r.left(), l.top() - 8.0 - size.y) };
+        r = Rect::from_min_size(at, size);
     }
     p.rect_filled(r, 10.0, Color32::from_black_alpha(185));
     if caution {
@@ -4793,9 +4796,11 @@ fn crop_overlay(
 fn crop_size_label(app: &mut LccApp, ui: &egui::Ui, resp: &egui::Response, p: &egui::Painter, id: PhotoId, pts: &[Pos2; 4], angle: f64) {
     let resize = crate::export_module::sizing(app, ui.ctx());
     let Some(photo) = app.session.catalog.photo(id) else { return };
-    let full = app.full_sizes.of(photo);
-    let (px, held_back) = crate::crop_size::exported(full, resize.as_ref());
-    let px = crate::crop_size::written(photo, full, px);
+    // (a clip is exported as a movie, which Image Sizing does not apply to)
+    if lcc_engine::export::is_video_clip(photo) {
+        return;
+    }
+    let (px, held_back) = app.crop_size.of(photo, resize);
     // (the readout drawn later this frame, next to the same pointer)
     let readout = matches!(app.gesture, Some(Gesture::CropRotate { .. }))
         .then(|| resp.hover_pos().or_else(|| ui.input(|i| i.pointer.latest_pos())))

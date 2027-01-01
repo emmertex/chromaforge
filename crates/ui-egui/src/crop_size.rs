@@ -27,28 +27,36 @@ pub(crate) const RED: Color32 = Color32::from_rgb(255, 105, 97);
 /// The size a photo is exported at when nothing resizes it, kept until something it depends on changes: with a lens
 /// correction it takes a search, too much for every selected photo on every frame.
 #[derive(Default)]
-pub(crate) struct FullSizes(HashMap<PhotoId, Known>);
+pub(crate) struct FullSizes(HashMap<PhotoId, (Source, (usize, usize))>);
 
-struct Known {
+/// What a photo's size depends on.
+struct Source {
     develop: Arc<DevelopSettings>,
     photo: (u32, u32),
     lens: Option<Box<EmbeddedLens>>,
-    px: (usize, usize),
+}
+
+impl Source {
+    fn of(p: &Photo) -> Self {
+        let lens = lcc_engine::media::render_lens(p).map(|l| Box::new(*l));
+        Self { develop: p.develop.clone(), photo: (p.width, p.height), lens }
+    }
+
+    fn is(&self, p: &Photo) -> bool {
+        // (every edit stores new settings; the ones held here can't be changed in place)
+        Arc::ptr_eq(&self.develop, &p.develop) && self.photo == (p.width, p.height) && self.lens.as_deref() == lcc_engine::media::render_lens(p)
+    }
 }
 
 impl FullSizes {
     pub fn of(&mut self, p: &Photo) -> (usize, usize) {
-        let (photo, lens) = ((p.width, p.height), lcc_engine::media::render_lens(p));
-        // (every edit stores new settings; the ones held here can't be changed in place)
-        if let Some(k) = self.0.get(&p.id)
-            && Arc::ptr_eq(&k.develop, &p.develop)
-            && k.photo == photo
-            && k.lens.as_deref() == lens
+        if let Some((of, px)) = self.0.get(&p.id)
+            && of.is(p)
         {
-            return k.px;
+            return *px;
         }
         let px = output_size(p, &ExportOptions::default());
-        self.0.insert(p.id, Known { develop: p.develop.clone(), photo, lens: lens.map(|l| Box::new(*l)), px });
+        self.0.insert(p.id, (Source::of(p), px));
         px
     }
 
@@ -79,8 +87,18 @@ enum Held {
     At(Place),
 }
 
+/// A photo's [`file_size`] as last worked out, and what for.
+struct Sized {
+    id: PhotoId,
+    of: Source,
+    resize: Option<Resize>,
+    size: ((usize, usize), bool),
+}
+
 #[derive(Default)]
 pub(crate) struct CropSize {
+    /// The photo being cropped only.
+    sized: Option<Sized>,
     photo: Option<PhotoId>,
     held: Held,
     /// Moved aside for the overview map.
@@ -96,11 +114,25 @@ pub(crate) struct CropSize {
 }
 
 impl CropSize {
+    /// [`file_size`], worked out again only when something it depends on changes.
+    pub fn of(&mut self, p: &Photo, resize: Option<Resize>) -> ((usize, usize), bool) {
+        if let Some(s) = &self.sized
+            && s.id == p.id
+            && s.resize == resize
+            && s.of.is(p)
+        {
+            return s.size;
+        }
+        let size = file_size(p, resize.as_ref());
+        self.sized = Some(Sized { id: p.id, of: Source::of(p), resize, size });
+        size
+    }
+
     /// Draw `px` (in red when `held_back`) for the crop box `crop` in `view`, clear of the overview `map`. `readout`: the
     /// angle readout while the crop is being rotated.
     pub fn show(&mut self, p: &egui::Painter, id: PhotoId, px: (usize, usize), held_back: bool, at: At) {
         if self.photo != Some(id) {
-            *self = Self { photo: Some(id), opening: self.opening.take(), ..Default::default() };
+            *self = Self { photo: Some(id), opening: self.opening.take(), sized: self.sized.take(), ..Default::default() };
         }
         let text = format!("{} × {}", px.0, px.1);
         let color = if held_back { RED } else { Color32::WHITE };
@@ -191,25 +223,20 @@ fn place(at: &At, size: Vec2, held: Held, aside: bool) -> Option<(Place, bool, R
     None
 }
 
-/// The file's size for a crop of `full` pixels under the export's `resize`, and whether only Don't Enlarge holds it there.
-pub(crate) fn exported(full: (usize, usize), resize: Option<&Resize>) -> ((usize, usize), bool) {
+/// The size asked for a crop of `full` pixels by the export's `resize`, and whether only Don't Enlarge holds it there.
+fn exported(full: (usize, usize), resize: Option<&Resize>) -> ((usize, usize), bool) {
     let (w, h) = (full.0 as f64, full.1 as f64);
     resize.map_or((full, false), |r| (r.apply(w, h), r.held_back(w, h)))
 }
 
-/// Half a pixel of rounding on each side changes the shape of a crop this small by up to 1/64.
-const TINY: usize = 64;
-
-/// The size `px` worked out for `p`, cropped to `full` pixels, as the export's render writes it, asked of the render's
-/// own [`lcc_pipeline::output_size`]. The render takes the crop's true shape where the one rounded to whole pixels is
-/// more than about 1/64 off. Only an enlarged crop with a side under [`TINY`] can be: others need not ask.
-pub(crate) fn written(p: &Photo, full: (usize, usize), px: (usize, usize)) -> (usize, usize) {
-    if px == full || full.0.min(full.1) > TINY {
-        return px;
-    }
+/// The size of the file an export of the photo `p` under `resize` writes, and whether only Don't Enlarge holds it there.
+/// The render has the last word, as in the export: it is asked for the size worked out from whole pixels, and takes the
+/// crop's true shape instead where the two are too far apart (a tiny crop enlarged, a thin one made small).
+fn file_size(p: &Photo, resize: Option<&Resize>) -> ((usize, usize), bool) {
+    let (px, held_back) = exported(output_size(p, &ExportOptions::default()), resize);
     let (w, h) = (p.width.max(1) as usize, p.height.max(1) as usize);
     let request = lcc_pipeline::RenderRequest::exact(px.0, px.1);
-    lcc_pipeline::output_size(w, h, &p.develop, lcc_engine::media::render_lens(p), &request)
+    (lcc_pipeline::output_size(w, h, &p.develop, lcc_engine::media::render_lens(p), &request), held_back)
 }
 
 #[cfg(test)]

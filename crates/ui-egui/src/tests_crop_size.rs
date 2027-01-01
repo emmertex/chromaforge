@@ -170,6 +170,54 @@ fn the_number_is_the_size_of_the_file_an_export_writes() {
     }
 }
 
+/// A strip so thin that the file made small takes its true shape, not the one of its whole pixels.
+#[test]
+fn a_thin_strip_made_small_has_the_files_size() {
+    let (_dir, mut h) = open("strip", &discs(1600, 400, 0.0, 0.0), "photo");
+    exec(&mut h, "crop.set", json!({"rect": [0.0, 0.3, 1.0, 0.3 + 80.49 / 400.0]}));
+    let params = settings(json!({"longEdge": 609}));
+    h.app.session.last_export = Some(params.clone());
+    h.settle(T);
+    assert_eq!(sized(&h, &json!({"longEdge": 0})), (1600, 80));
+    let file = file_size(&mut h, &params);
+    assert_eq!(file, (596, 30));
+    assert_ne!(file, sized(&h, &params), "the size from whole pixels is another");
+    assert_eq!(label(&h), says(file, false));
+}
+
+/// A clip is exported as a movie, which Image Sizing does not apply to: its crop box has no label.
+#[test]
+fn a_video_clip_has_no_label() {
+    let (dir, mut h) = open("clip", &discs(LONG, SHORT, 0.0, 0.0), "photo");
+    assert!(label(&h).is_some());
+    let s = &mut h.app.session;
+    let id = s.catalog.alloc_photo_id();
+    let path = Path::new(&*dir).join("missing.mp4").to_string_lossy().into_owned();
+    let mut clip = Photo::new(id, Source::File { path }, "missing.mp4", "MP4", 3840, 2160, "now");
+    clip.kind = MediaKind::Video;
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(clip) }).unwrap();
+    exec(&mut h, "library.select", json!({"ids": [id.0], "active": id.0}));
+    crop_tool(&mut h);
+    assert!(rect(&h, "cropHandle:0").is_some(), "the crop box is there");
+    assert!(rect(&h, WIDGET).is_none());
+}
+
+/// "Rendering…" stands beside the label, or above it in a view too narrow for both, and always in the view.
+#[test]
+fn the_rendering_message_stays_in_a_narrow_view() {
+    let ctx = egui::Context::default();
+    for width in [150.0, 220.0, 290.0, 600.0] {
+        let canvas = Rect::from_min_size(Pos2::ZERO, vec2(width, 500.0));
+        let own = Rect::from_center_size(Pos2::new(width / 2.0, 478.0), vec2(90.0, 22.0));
+        let mut pill = Rect::NOTHING;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            pill = crate::panels::detail::loupe_pill(ui, canvas, canvas, None, "loupe:rendering", "Rendering…", false, Some(own));
+        });
+        out.textures_delta.clear();
+        assert!(canvas.contains_rect(pill) && !pill.intersects(own), "{width}: {pill:?} beside {own:?}");
+    }
+}
+
 /// Remove CA pulls the render's crop in by what it finds in the pixels, which the size can't know; the file has the
 /// size asked for all the same.
 #[test]

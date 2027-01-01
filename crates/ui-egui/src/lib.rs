@@ -1511,7 +1511,7 @@ pub struct LccApp {
     pub crop_hold: Option<panels::detail::CropHold>,
     /// The exported size shown at the crop box.
     pub(crate) crop_size: crop_size::CropSize,
-    /// The photos' full sizes as cropped, as last worked out.
+    /// The selected photos' full sizes as cropped, for the Metadata panel, as last worked out.
     pub(crate) full_sizes: crop_size::FullSizes,
     /// Space is held over a tool on the photo: the view's hand has the pointer ([`space_hand`]).
     pub space_hand: Option<space_hand::SpaceHand>,
