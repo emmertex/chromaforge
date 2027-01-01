@@ -142,6 +142,9 @@ fn confirming_writes_the_file_and_shows_the_result() {
     let shown = wait(&mut h, |shown| shown.report["preview"] == false);
     assert_eq!((&shown.report["written"], &shown.report["failed"], &shown.report["pending"]), (&json!(1), &json!(0), &json!(0)), "{}", shown.report);
     assert!(says(&file, "After") && !says(&file, "Before"));
+    // (the report still has the plan it carried out)
+    assert_eq!(shown.report["plan"]["write"], 1, "{}", shown.report);
+    assert!(shown.confirmed().is_none(), "what was done is not offered again");
     click(&mut h, "button:embeddedClose");
     h.settle(T);
     assert!(h.app.catalog_ui.dialog.is_none());
@@ -405,6 +408,32 @@ fn a_preview_that_never_came_takes_the_choice_back() {
     let shown = window(&h).unwrap();
     assert_eq!(shown, before);
     assert_eq!(shown.confirmed().unwrap().1["overwrite"], false);
+}
+
+/// A preview that can't be made anew (a script's job is in the way) takes the choice back: the numbers on screen are
+/// those of what the key does.
+#[test]
+fn a_preview_that_is_refused_takes_the_choice_back() {
+    let names = ["a.jpg", "b.jpg"];
+    let (dir, mut h) = app("refused-again", |dir| names.iter().for_each(|name| jpeg(&dir.join(name), name)));
+    let ids: Vec<u64> = names.iter().map(|name| id_of(&h, name)).collect();
+    h.app.session.execute("photo.setMeta", &json!({"ids": ids, "title": "After"})).unwrap();
+    jpeg(&dir.join("b.jpg"), "Elsewhere");
+    h.app.session.execute("library.select", &json!({"ids": ids})).unwrap();
+    run_item(&mut h.app, WRITE, json!({})).unwrap();
+    let before = wait(&mut h, |shown| shown.report["preview"] == true);
+    // (a drag holds the script's job, so that it is still there at the click)
+    h.app.session.begin_interaction("Exposure").unwrap();
+    h.app.session.execute(CHECK, &json!({"scope": "all", "background": true})).unwrap();
+    h.app.ui.toasts.clear();
+    click(&mut h, "check:embeddedOverwrite");
+    h.step();
+    assert!(!h.app.ui.toasts.is_empty(), "the new preview was asked for and refused");
+    let shown = window(&h).unwrap();
+    assert_eq!(shown, before);
+    assert_eq!(shown.confirmed().unwrap().1["overwrite"], false);
+    h.app.session.embedded_stop();
+    h.app.session.end_interaction().unwrap();
 }
 
 /// What a read holds back is no problem the catalog keeps: Show leads to those photos all the same.
