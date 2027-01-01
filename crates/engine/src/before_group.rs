@@ -250,7 +250,7 @@ mod tests {
         let photos = many(51);
         let groups = pack_groups(&refs(&photos)).unwrap();
         assert_eq!(groups.iter().map(|g| g.photos.len()).collect::<Vec<_>>(), [50, 1]);
-        let chunk = BeforeChunk { groups, albums: vec![] };
+        let chunk = BeforeChunk { groups, albums: vec![], labels: vec![] };
         assert!(chunk.is_well_formed());
         assert_eq!(chunk.photo_count(), 51);
         let all: Vec<Photo> = chunk.groups.iter().flat_map(|g| unpack_group(g).unwrap()).collect();
@@ -316,7 +316,7 @@ mod tests {
     fn a_photo_that_left_its_group_leaves_the_chunk_findable_by_index() {
         // 3 groups of 50, 50 and 7; the photo with id 60 (the 10th of the second group) is dropped
         let photos = many(107);
-        let mut chunk = BeforeChunk { groups: pack_groups(&refs(&photos)).unwrap(), albums: vec![] };
+        let mut chunk = BeforeChunk { groups: pack_groups(&refs(&photos)).unwrap(), albums: vec![], labels: vec![] };
         let (_, rest) = take_photo(&chunk.groups[1], PhotoId(60)).unwrap();
         chunk.groups[1] = rest.unwrap();
         assert!(chunk.is_well_formed());
@@ -377,7 +377,7 @@ mod tests {
         let photos = [record(5), big, record(6), record(7)];
         let groups = pack_groups(&refs(&photos)).unwrap();
         assert_eq!(groups.iter().flat_map(|g| unpack_group(g).unwrap()).collect::<Vec<_>>(), photos);
-        assert!(BeforeChunk { groups, albums: vec![] }.is_well_formed());
+        assert!(BeforeChunk { groups, albums: vec![], labels: vec![] }.is_well_formed());
     }
 
     #[test]

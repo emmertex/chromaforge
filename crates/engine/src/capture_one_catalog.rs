@@ -1290,6 +1290,7 @@ fn read_opened(db_path: &Path, reader: &Reader, guard: &SourceGuard, cancel: &At
         stacks: Vec::new(),
         warnings: unread,
         skipped,
+        folder_labels: Vec::new(),
         not_media: Vec::new(),
     };
     // Here, as the Lightroom reader does, not only where the records are made: the import job adds

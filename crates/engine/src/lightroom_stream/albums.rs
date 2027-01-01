@@ -13,7 +13,9 @@
 //! - **An album that was there** keeps its name, place, rules and layout, and gains the photos it doesn't have; one that is a
 //!   folder or a smart album by now can't, and is named in the report.
 //!
-//! **Stacks** come after them, one unit each, of the photos that are in no stack yet.
+//! **Folder labels** come after them, in chunks of their own before the stacks, of the folders whose label is to be set.
+//!
+//! **Stacks** come last, one unit each, of the photos that are in no stack yet.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -26,6 +28,7 @@ use crate::lightroom_albums::{
     Collection, CollectionKind, CollectionNote, Collections, Duplicate, NewSmartAlbums, ToStack, takes_no_photos, to_stack, too_few_line,
 };
 use crate::lightroom_catalog::{ImportIndex, collection_key};
+use crate::lightroom_labels::{FolderLabel, to_set};
 
 /// An ask ends once its albums hold this many photos together, those of the source included (an album with more is one by
 /// itself): an album that gains a photo is written whole.
@@ -116,9 +119,15 @@ impl LightroomStream {
     pub(super) fn stacks(&mut self, ask: &Ask<'_>, ids: &mut Planner<'_>, after: Option<i64>) -> Supply {
         use std::ops::Bound;
         self.lookups(ask, ids);
-        let Self { stacks, masters, copies, lookups: Some(lookups), .. } = self else {
+        let Self { data, stacks, masters, copies, lookups: Some(lookups), .. } = self else {
             return Supply::Failed(lcc_catalog::imports::FailKind::Internal);
         };
+        if after.is_none() {
+            let units = folder_labels(ask, ids.catalog(), &data.folder_labels);
+            if !units.is_empty() {
+                return Supply::Ready(Planned { units, cursor: ask.cursor, done: false, exempt: false });
+            }
+        }
         let (mut units, mut taken, mut at) = (Vec::new(), HashSet::new(), after);
         let mut left = stacks.by_id.range((after.map_or(Bound::Unbounded, Bound::Excluded), Bound::Unbounded));
         for (source_id, members) in left.by_ref().take(ask.limit) {
@@ -157,6 +166,25 @@ impl LightroomStream {
         let done = left.next().is_none();
         Supply::Ready(Planned { units, cursor: Cursor::Stacks { after: at }, done, exempt: false })
     }
+}
+
+/// A unit for each folder label that is still to be set, as many as a chunk takes. Once they have landed, none of them is
+/// asked for again ([`to_set`]), so the phase goes on to the stacks.
+fn folder_labels(ask: &Ask<'_>, cat: &Catalog, labels: &[FolderLabel]) -> Vec<Unit> {
+    let refused = |id: i64| ask.skipped.iter().any(|s| s.phase == Phase::Stacks && s.source_id == id);
+    to_set(cat, labels, ask.update_existing, cat.import(ask.import).map(|rec| &**rec))
+        .into_iter()
+        .filter(|l| !refused(l.folder))
+        .take(ask.limit)
+        .map(|l| Unit {
+            source_id: l.folder,
+            name: l.path.clone(),
+            record: Record::FolderLabel { folder: l.path.clone(), label: l.label, replace: ask.update_existing },
+            lines: Vec::new(),
+            counts: Vec::new(),
+            after: ask.cursor,
+        })
+        .collect()
 }
 
 /// A unit for every collection that this import has no row for and needs one: an album that is made (empty), and one that was

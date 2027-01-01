@@ -6,7 +6,8 @@
 //! - **the ops**, unit by unit (kept apart so that the search for a rejected record can apply a prefix of them);
 //! - **the rows** of the chunk, with `fp` taken from the record each row stands for;
 //! - **the before-images**: the live record of each photo that is replaced *for the first time* by this import, in groups
-//!   ([`pack_groups_with`]), and the members appended to albums that were there;
+//!   ([`pack_groups_with`]), the members appended to albums that were there, and
+//!   the labels that were where it sets one;
 //! - **the exceptions**: every unit's lines, and its counts folded into counters under the caps of the journal.
 //!
 //! A unit is **stale** when the record it was planned from is not the live one any more (`Arc::ptr_eq`): it is not applied as
@@ -24,7 +25,7 @@ use std::sync::Arc;
 
 use lcc_catalog::imports::{
     BeforeChunk, BeforeGroup, COUNTER_EXAMPLE_BYTES_MAX, COUNTER_EXAMPLES_MAX, COUNTER_KEYS_MAX, ChunkRows, ExceptionChunk, ExceptionCounter,
-    ExceptionKind, GROUP_MAX, ImportRecord, PhotoRow,
+    ExceptionKind, GROUP_MAX, ImportRecord, LabelMark, PhotoRow,
 };
 use lcc_catalog::record::{fp, fp_when_added};
 use lcc_catalog::{AlbumId, Catalog, Op, Photo, PhotoId};
@@ -32,6 +33,7 @@ use lcc_catalog::{AlbumId, Catalog, Op, Photo, PhotoId};
 use super::plan::{Ticker, changed_since, newest_fps};
 use super::unit::{Record, Unit};
 use crate::before_group::{GroupError, PackLimits, pack_group_with, pack_groups_with};
+use crate::lightroom_labels::wanted as wanted_label;
 
 /// Why the units could not be bound as they are.
 #[derive(Debug, PartialEq)]
@@ -57,6 +59,8 @@ pub(super) struct Ops {
     pub per_unit: Vec<Vec<Op>>,
     /// The members each `Append` unit actually appended, by unit (index into the units), for the before-images.
     pub appended: Vec<(usize, AlbumId, Vec<PhotoId>)>,
+    /// The labels set, with what was there.
+    pub labels: Vec<LabelMark>,
     pub notes: Notes,
 }
 
@@ -64,7 +68,7 @@ pub(super) struct Ops {
 pub(super) fn unit_ops(cat: &Catalog, units: &[Unit]) -> Result<Ops, Unfit> {
     // the member lists as they stand after the earlier units of this chunk: an album made earlier in it, or appended twice
     let mut lists: BTreeMap<AlbumId, Vec<PhotoId>> = BTreeMap::new();
-    let mut out = Ops { per_unit: Vec::with_capacity(units.len()), appended: Vec::new(), notes: Notes::default() };
+    let mut out = Ops { per_unit: Vec::with_capacity(units.len()), appended: Vec::new(), labels: Vec::new(), notes: Notes::default() };
     for (n, unit) in units.iter().enumerate() {
         let ops = match &unit.record {
             Record::AddPhoto { photo, .. } => vec![Op::AddPhoto { photo: photo.clone() }],
@@ -113,6 +117,15 @@ pub(super) fn unit_ops(cat: &Catalog, units: &[Unit]) -> Result<Ops, Unfit> {
                     out.appended.push((n, *album, appended));
                 }
                 vec![Op::SetAlbumPhotos { id: *album, photos: list }]
+            }
+            Record::FolderLabel { folder, label, replace } => {
+                let before = cat.folder_color_label(folder);
+                if wanted_label(before, *label, *replace) {
+                    out.labels.push(LabelMark::Folder { folder: folder.clone(), before, set: *label });
+                    vec![cat.folder_label_op(folder, Some(*label))]
+                } else {
+                    Vec::new()
+                }
             }
         };
         out.per_unit.push(ops);
@@ -222,7 +235,7 @@ pub(super) fn rows_of(units: &[Unit], changed: &HashMap<PhotoId, u64>) -> Result
             }
             Record::Album { row, .. } => rows.albums.extend(row.iter().cloned()),
             Record::Stack { row, .. } => rows.stacks.extend(row.iter().cloned()),
-            Record::Append { .. } => {}
+            Record::Append { .. } | Record::FolderLabel { .. } => {}
         }
     }
     Ok(rows)
@@ -312,7 +325,7 @@ pub(super) fn before_of(groups: Vec<BeforeGroup>, ops: &Ops) -> BeforeChunk {
             None => albums.push((*album, appended.clone())),
         }
     }
-    BeforeChunk { groups, albums }
+    BeforeChunk { groups, albums, labels: ops.labels.clone() }
 }
 
 // ---- exceptions

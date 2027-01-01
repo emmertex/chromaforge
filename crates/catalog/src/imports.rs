@@ -32,7 +32,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{AlbumId, Catalog, CatalogError, Op, PhotoId, Result, StackId};
+use crate::{AlbumId, Catalog, CatalogError, ColorLabel, Op, PhotoId, Result, StackId};
 
 /// The number of a chunk within its import: 0, 1, 2, ... in the order they were applied.
 pub type ChunkNo = u64;
@@ -371,18 +371,29 @@ pub struct BeforeGroup {
 }
 
 /// What a start over needs to put back after one chunk: the whole prior record of each photo the chunk updated (in
-/// groups), and for each album that was already there the photos the import appended to it.
+/// groups), for each album that was already there the photos the import appended to it, and the labels it set.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BeforeChunk {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<BeforeGroup>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub albums: Vec<(AlbumId, Vec<PhotoId>)>,
+    /// The colour labels it set of things that aren't photos.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<LabelMark>,
+}
+
+/// A colour label that an import set, and what was there.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LabelMark {
+    /// Of the folder at this path.
+    Folder { folder: String, before: Option<ColorLabel>, set: ColorLabel },
 }
 
 impl BeforeChunk {
     pub fn is_empty(&self) -> bool {
-        self.groups.is_empty() && self.albums.is_empty()
+        self.groups.is_empty() && self.albums.is_empty() && self.labels.is_empty()
     }
 
     /// How many photos have a before-image in this chunk.
