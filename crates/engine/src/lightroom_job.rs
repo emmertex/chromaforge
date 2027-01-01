@@ -288,6 +288,8 @@ pub struct LightroomJob {
     archive_dir: Option<PathBuf>,
     progress: LightroomProgress,
     read_originals_later: bool,
+    /// A Capture One catalog: its originals are always read with the import.
+    capture_one: bool,
 }
 
 impl LightroomJob {
@@ -319,15 +321,29 @@ impl LightroomJob {
             add_done: Arc::clone(&import.done),
             ..LightroomProgress::default()
         };
-        Ok(Self { path, update_existing, import, token: LightroomLibraryToken::capture(s), archive_dir, progress, read_originals_later: false })
+        let capture_one = crate::capture_one_catalog::is_capture_one(&path);
+        Ok(Self {
+            path,
+            update_existing,
+            import,
+            token: LightroomLibraryToken::capture(s),
+            archive_dir,
+            progress,
+            read_originals_later: false,
+            capture_one,
+        })
     }
 
     /// Commit the catalog's photos without reading their originals first (issue #1303): each is added from the
     /// catalog alone, marked "original not yet read" (no content hash), and the originals are read afterwards by
     /// [`crate::cmd::read_originals`] (the app does it in the background). Without this, every original is read and
     /// hashed before anything is committed.
+    ///
+    /// Not for a Capture One catalog, whose originals are always read with the import: its white balance is a change
+    /// from each file's own, and a virtual copy takes the file's capture time, place and lens data from that reading.
+    /// Neither is made up for when the file is read afterwards.
     pub fn read_originals_later(mut self, later: bool) -> Self {
-        self.read_originals_later = later;
+        self.read_originals_later = later && !self.capture_one;
         self
     }
 

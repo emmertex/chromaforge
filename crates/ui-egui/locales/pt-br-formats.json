@@ -682,6 +682,7 @@
   "{count} confirmed faces selected for prototype training.": "{count} rostos confirmados selecionados para o treinamento de protótipos.",
   "{count} modules in the plug-ins folder weren't loaded: it holds more than it can load.": "{count} módulos da pasta de plug-ins não foram carregados: ela tem mais do que é possível carregar.",
   "{count} more failures.": "Mais {count} falhas.",
+  "{count} photos kept what this library already had where the catalog says otherwise.": "{count} fotos mantiveram o que esta biblioteca já tinha onde o catálogo diz outra coisa.",
   "{count} more warnings.": "Mais {count} avisos.",
   "{count} smart preview{} · {:.1} MB": "{count} pré-visualização(ões) inteligente(s){:.0} · {:.1} MB",
   "{done} downloaded": "{done} baixados",

@@ -682,6 +682,7 @@
   "{count} confirmed faces selected for prototype training.": "Đã chọn {count} khuôn mặt đã xác nhận để huấn luyện nguyên mẫu.",
   "{count} modules in the plug-ins folder weren't loaded: it holds more than it can load.": "{count} mô-đun trong thư mục plugin không được tải: thư mục chứa nhiều hơn mức có thể tải.",
   "{count} more failures.": "Còn {count} lỗi khác.",
+  "{count} photos kept what this library already had where the catalog says otherwise.": "{count} ảnh giữ nguyên nội dung đã có trong thư viện này ở những chỗ danh mục ghi khác.",
   "{count} more warnings.": "Còn {count} cảnh báo khác.",
   "{count} smart preview{} · {:.1} MB": "{count} xem trước thông minh{:.0} · {:.1} MB",
   "{done} downloaded": "Đã tải {done}",

@@ -77,14 +77,9 @@ pub fn default_name(catalog: &Path, location: Option<&Path>) -> String {
     }
 }
 
-fn busy(app: &LccApp) -> Result<(), String> {
-    if crate::lightroom_import::is_running(app) {
-        return Err("a Lightroom catalog task is already running; wait for it to finish".into());
-    }
-    if app.import.is_some() || app.scan.is_some() {
-        return Err("an import is running; wait for it to finish before importing a Lightroom catalog".into());
-    }
-    Ok(())
+/// Whether there is a Lightroom catalog file, or a Capture One catalog (a folder or a package), at `path`.
+fn catalog_there(path: &str) -> bool {
+    Path::new(path).is_file() || crate::lightroom_import::is_capture_one(Path::new(path))
 }
 
 pub fn import(app: &mut LccApp, path: &str, req: &Request) -> Result<Value, String> {
@@ -100,8 +95,8 @@ pub fn import(app: &mut LccApp, path: &str, req: &Request) -> Result<Value, Stri
         Plan::Merge => app.run(lcc_engine::lightroom_import::IMPORT, json!({"path": path})),
         Plan::NewLibrary => into_new_library(app, path, req),
         Plan::Ask { new_library } => {
-            busy(app)?;
-            if !Path::new(path).is_file() {
+            crate::lightroom_import::busy(app)?;
+            if !catalog_there(path) {
                 return Err(format!("{path}: there is no Lightroom catalog file here"));
             }
             let location = req.location.clone().or_else(|| default_location(app).map(|d| d.to_string_lossy().into_owned())).unwrap_or_default();
@@ -122,8 +117,8 @@ pub fn import(app: &mut LccApp, path: &str, req: &Request) -> Result<Value, Stri
 }
 
 fn into_new_library(app: &mut LccApp, path: &str, req: &Request) -> Result<Value, String> {
-    busy(app)?;
-    if !Path::new(path).is_file() {
+    crate::lightroom_import::busy(app)?;
+    if !catalog_there(path) {
         return Err(format!("{path}: there is no Lightroom catalog file here"));
     }
     let location = match req.location.as_deref().map(str::trim) {

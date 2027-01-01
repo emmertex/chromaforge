@@ -682,6 +682,7 @@
   "{count} confirmed faces selected for prototype training.": "{count} visages confirmés sélectionnés pour l'entraînement des prototypes.",
   "{count} modules in the plug-ins folder weren't loaded: it holds more than it can load.": "{count} modules du dossier des modules externes n'ont pas été chargés : il en contient plus qu'il n'est possible d'en charger.",
   "{count} more failures.": "{count} échecs de plus.",
+  "{count} photos kept what this library already had where the catalog says otherwise.": "{count} photos ont gardé ce que cette bibliothèque avait déjà là où le catalogue dit autre chose.",
   "{count} more warnings.": "{count} avertissements supplémentaires.",
   "{count} smart preview{} · {:.1} MB": "{count} aperçu{0} dynamique{0} · {1:.1} Mo",
   "{done} downloaded": "{done} téléchargés",

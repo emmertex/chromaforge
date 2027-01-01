@@ -1415,17 +1415,12 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                 }
                 Dialog::DenoiseModel { info, accepted } => crate::panels::denoise::model_dialog(app, ui, &t, info, accepted),
                 Dialog::FaceModel { info, accepted, .. } => crate::panels::faces::model_dialog(app, ui, &t, info, accepted),
-                Dialog::LightroomResult { summary, library, details, capture_one, .. } => {
+                Dialog::LightroomResult { summary, library, details, .. } => {
                     ui.label(summary.as_str());
                     ui.add_space(8.0);
                     if let Some(library) = library {
                         ui.label(crate::i18n::tr("Destination catalog"));
                         ui.add(egui::Label::new(library.as_str()).wrap().selectable(true));
-                        ui.label(crate::i18n::tr(if *capture_one {
-                            "Capture One catalogs import into the open catalog; no new catalog folder is created."
-                        } else {
-                            "Lightroom catalogs import into the open catalog; no new catalog folder is created."
-                        }));
                     } else {
                         ui.label(crate::i18n::tr("These photos are only in memory. Open a catalog on disk and import again to save them."));
                     }

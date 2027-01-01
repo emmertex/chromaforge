@@ -682,6 +682,7 @@
   "{count} confirmed faces selected for prototype training.": "{count} bekräftade ansikten markerade för prototypträning.",
   "{count} modules in the plug-ins folder weren't loaded: it holds more than it can load.": "{count} moduler i tilläggsmappen lästes inte in: den innehåller fler än som kan läsas in.",
   "{count} more failures.": "{count} fler fel.",
+  "{count} photos kept what this library already had where the catalog says otherwise.": "{count} foton behöll det som biblioteket redan hade där katalogen säger något annat.",
   "{count} more warnings.": "{count} varningar till.",
   "{count} smart preview{} · {:.1} MB": "{count} smarta förhandsgranskning{} · {:.1} MB",
   "{done} downloaded": "{done} hämtat",
