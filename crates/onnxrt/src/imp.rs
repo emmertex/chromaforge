@@ -247,7 +247,7 @@ pub(crate) struct Session(Mutex<OrtSession>);
 
 /// The session, its provider, input and output names, and each input's element type and declared dimensions (-1:
 /// free).
-type LoadedSession = (Session, Provider, Vec<String>, Vec<String>, Vec<(Elem, Vec<i64>)>);
+type LoadedSession = (Session, Provider, Vec<String>, Vec<String>, Vec<(Elem, Vec<i64>)>, bool);
 
 /// Where a model comes from: bytes read by the caller, or a file ONNX Runtime opens itself (so it finds the weight
 /// files kept beside it).
@@ -264,7 +264,22 @@ pub(crate) fn load(rt: &Runtime, src: Source<'_>, want: Want, shape: &[usize]) -
         Source::Bytes(bytes) => guarded("reading the model", || fixed_dimensions(env, bytes, shape))?,
         Source::File(_) => return Err(Error::Load("fixed input sizes are only taken with a model read into memory".into())),
     };
-    let session = |p, threads| session(rt, env, src, p, threads, &fixed, shape);
+    let session = |p, threads, fp16| session(rt, env, src, p, threads, &fixed, shape, fp16);
+    // TensorRT builds FP16 engines first. When ONNX Runtime cannot build one (a fused subgraph the FP16 builder
+    // rejects), the same model is retried with FP32 engines, which are cached under their own key.
+    let load_provider = |p: Provider| -> Result<LoadedSession, Error> {
+        if p != Provider::TensorRt {
+            return guarded("loading the model", || session(p, 0, true));
+        }
+        match guarded("loading the model", || session(p, 0, true)) {
+            Ok(s) => Ok(s),
+            Err(fp16_error) => {
+                log::warn!("TensorRT could not build an FP16 engine for this model ({fp16_error}); retrying with FP32");
+                guarded("loading the model", || session(p, 0, false))
+                    .map_err(|fp32_error| Error::Load(format!("{fp16_error}; the FP32 retry failed too: {fp32_error}")))
+            }
+        }
+    };
     match want {
         Want::Gpu => {
             let mut candidates = Vec::with_capacity(4);
@@ -282,7 +297,7 @@ pub(crate) fn load(rt: &Runtime, src: Source<'_>, want: Want, shape: &[usize]) -
                     why.push(reason);
                     continue;
                 }
-                match guarded("loading the model", || session(p, 0)) {
+                match load_provider(p) {
                     Ok(s) => return Ok(s),
                     Err(e) => {
                         log::warn!("ONNX Runtime {} provider did not load this model: {e}", p.label());
@@ -295,9 +310,9 @@ pub(crate) fn load(rt: &Runtime, src: Source<'_>, want: Want, shape: &[usize]) -
             }
             Err(Error::Load(why.join("; ")))
         }
-        Want::TensorRt if rt.providers.contains(&Provider::TensorRt) => guarded("loading the model", || session(Provider::TensorRt, 0)),
+        Want::TensorRt if rt.providers.contains(&Provider::TensorRt) => load_provider(Provider::TensorRt),
         Want::TensorRt => Err(Error::Load("TensorRT is not available in this ONNX Runtime".into())),
-        Want::Cpu { threads } => guarded("loading the model", || session(Provider::Cpu, threads)),
+        Want::Cpu { threads } => guarded("loading the model", || session(Provider::Cpu, threads, true)),
     }
 }
 
@@ -376,17 +391,16 @@ pub(super) fn tensorrt_cache_prefix(
     digest.iter().take(16).map(|b| format!("{b:02x}")).collect::<Vec<_>>().join("")
 }
 
-fn tensorrt_provider(rt: &Runtime, bytes: &[u8], fixed: &[(String, i64)], shape: &[usize]) -> (ep::TensorRT, String) {
+fn tensorrt_provider(rt: &Runtime, bytes: &[u8], fixed: &[(String, i64)], shape: &[usize], fp16: bool) -> (ep::TensorRT, String) {
     const DEVICE_ID: u32 = 0;
-    const FP16: bool = true;
     let visible_devices = format!(
         "cuda={};nvidia={}",
         std::env::var_os("CUDA_VISIBLE_DEVICES").unwrap_or_default().to_string_lossy(),
         std::env::var_os("NVIDIA_VISIBLE_DEVICES").unwrap_or_default().to_string_lossy()
     );
     let prefix =
-        tensorrt_cache_prefix(bytes, rt.version.as_deref().unwrap_or("unknown-ort-version"), fixed, shape, &visible_devices, DEVICE_ID, FP16);
-    let base = ep::TensorRT::default().with_device_id(DEVICE_ID as i32).with_fp16(FP16);
+        tensorrt_cache_prefix(bytes, rt.version.as_deref().unwrap_or("unknown-ort-version"), fixed, shape, &visible_devices, DEVICE_ID, fp16);
+    let base = ep::TensorRT::default().with_device_id(DEVICE_ID as i32).with_fp16(fp16);
     let Some(dir) = tensorrt_cache_dir() else {
         return (base, "TensorRT engine caching is disabled; building engines for this session".into());
     };
@@ -429,6 +443,7 @@ fn tensorrt_cache_dir() -> Option<PathBuf> {
     root.map(|p| p.join("tensorrt-engines"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn session(
     rt: &Runtime,
     env: &ort::environment::Environment,
@@ -437,6 +452,7 @@ fn session(
     threads: usize,
     fixed: &[(String, i64)],
     shape: &[usize],
+    fp16: bool,
 ) -> Result<LoadedSession, Error> {
     let load = |e: ort::Error<_>| Error::Load(e.to_string());
     let mut b = OrtSession::builder(env).map_err(|e| Error::Load(e.to_string()))?;
@@ -462,7 +478,7 @@ fn session(
             .map_err(load)?,
         Provider::TensorRt => {
             let Source::Bytes(bytes) = src else { return Err(Error::Load("TensorRT cache requires an in-memory model".into())) };
-            let (provider, cache_state) = tensorrt_provider(rt, bytes, fixed, shape);
+            let (provider, cache_state) = tensorrt_provider(rt, bytes, fixed, shape, fp16);
             log::info!("{cache_state}");
             b.with_execution_providers([provider.build().error_on_failure()]).map_err(load)?
         }
@@ -500,7 +516,7 @@ fn session(
     let types = inputs.iter().map(|(_, t, d)| (*t, d.clone())).collect();
     let inputs = inputs.into_iter().map(|(n, ..)| n).collect();
     let outputs = outputs.into_iter().map(|(n, ..)| n).collect();
-    Ok((Session(Mutex::new(s)), provider, inputs, outputs, types))
+    Ok((Session(Mutex::new(s)), provider, inputs, outputs, types, fp16))
 }
 
 pub(crate) fn run(s: &Session, names: &[String], types: &[Elem], inputs: &[Input]) -> Result<Vec<Tensor>, Error> {

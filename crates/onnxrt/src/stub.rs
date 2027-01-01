@@ -28,7 +28,7 @@ pub(crate) fn loaded_from_override() -> bool {
 
 pub(crate) struct Session;
 
-type LoadedSession = (Session, Provider, Vec<String>, Vec<String>, Vec<(Elem, Vec<i64>)>);
+type LoadedSession = (Session, Provider, Vec<String>, Vec<String>, Vec<(Elem, Vec<i64>)>, bool);
 
 #[allow(dead_code)] // the variants are built only where ONNX Runtime is compiled in
 pub(crate) enum Source<'a> {

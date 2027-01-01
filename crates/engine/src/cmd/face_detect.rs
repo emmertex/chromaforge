@@ -389,11 +389,11 @@ pub(crate) fn offer_tensorrt(s: &Session, embedder: Arc<lcc_faces::runtime::Embe
     let spawned = std::thread::Builder::new().name("faces-tensorrt-setup".into()).spawn(move || {
         let _task = task;
         match embedder.enable_tensorrt() {
-            Ok(provider) => {
+            Ok((provider, precision)) => {
                 log::info!("faces: recognition uses {provider}");
                 set_gpu_state(
                     "recognition",
-                    GpuState { device: Some("TensorRT (ONNX Runtime)".into()), precision: Some("fp16"), ..GpuState::default() },
+                    GpuState { device: Some("TensorRT (ONNX Runtime)".into()), precision, ..GpuState::default() },
                 );
             }
             Err(why) => {
@@ -637,11 +637,11 @@ pub(crate) fn gpu_json(s: &Session) -> Value {
     let onnx_backend_choice = st.effective_onnx_backend();
     let mut recognition = recognition_gpu_state(s);
     #[cfg(not(target_arch = "wasm32"))]
-    let tensorrt_active = s.faces.embedder.as_ref().is_some_and(|(_, embedder)| embedder.tensorrt_active());
+    let tensorrt_precision = s.faces.embedder.as_ref().and_then(|(_, embedder)| embedder.tensorrt_precision());
     #[cfg(target_arch = "wasm32")]
-    let tensorrt_active = false;
-    if tensorrt_active {
-        recognition = GpuState { device: Some("TensorRT (ONNX Runtime)".into()), precision: Some("fp16"), ..GpuState::default() };
+    let tensorrt_precision: Option<&'static str> = None;
+    if let Some(precision) = tensorrt_precision {
+        recognition = GpuState { device: Some("TensorRT (ONNX Runtime)".into()), precision: Some(precision), ..GpuState::default() };
     } else if recognition.device.as_deref() == Some("TensorRT (ONNX Runtime)") {
         recognition = GpuState::default();
     }

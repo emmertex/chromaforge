@@ -427,6 +427,8 @@ pub struct Session {
     outputs: Vec<String>,
     /// Each input's element type and declared dimensions (-1: free).
     input_types: Vec<(Elem, Vec<i64>)>,
+    /// TensorRT engines built at FP16 (`false`: FP32, after the FP16 build failed); meaningful for TensorRT only.
+    fp16: bool,
 }
 
 impl std::fmt::Debug for Session {
@@ -462,8 +464,8 @@ impl Session {
             return Err(Error::Load(format!("an input shape with {} dimensions", shape.len())));
         }
         let rt = runtime()?;
-        let (inner, provider, inputs, outputs, input_types) = imp::load(rt, imp::Source::Bytes(bytes), want, shape)?;
-        Ok(Session { inner, provider, inputs, outputs, input_types })
+        let (inner, provider, inputs, outputs, input_types, fp16) = imp::load(rt, imp::Source::Bytes(bytes), want, shape)?;
+        Ok(Session { inner, provider, inputs, outputs, input_types, fp16 })
     }
 
     /// Load the model at `path` with ONNX Runtime reading the file itself, so weights kept in files beside it
@@ -475,8 +477,8 @@ impl Session {
             return Err(Error::Load(format!("{} is not a model file of at most {} MiB", path.display(), MAX_MODEL_BYTES / (1024 * 1024))));
         }
         let rt = runtime()?;
-        let (inner, provider, inputs, outputs, input_types) = imp::load(rt, imp::Source::File(path), want, &[])?;
-        Ok(Session { inner, provider, inputs, outputs, input_types })
+        let (inner, provider, inputs, outputs, input_types, fp16) = imp::load(rt, imp::Source::File(path), want, &[])?;
+        Ok(Session { inner, provider, inputs, outputs, input_types, fp16 })
     }
 
     /// The element type of each input, in the model's order.
@@ -492,6 +494,11 @@ impl Session {
 
     pub fn provider(&self) -> Provider {
         self.provider
+    }
+
+    /// The precision of the TensorRT engines this session runs ("fp16" or "fp32"); `None` for other providers.
+    pub fn tensorrt_precision(&self) -> Option<&'static str> {
+        (self.provider == Provider::TensorRt).then_some(if self.fp16 { "fp16" } else { "fp32" })
     }
 
     pub fn inputs(&self) -> &[String] {

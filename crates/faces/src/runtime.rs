@@ -115,7 +115,7 @@ impl Embedder {
 
     /// Attach a TensorRT ONNX Runtime session after checking its answer against the Rust reference on a deterministic
     /// probe. Any later inference error disables this session for all clones and falls back to the checked Rust/GPU net.
-    pub fn enable_tensorrt(&self) -> Result<String, RuntimeError> {
+    pub fn enable_tensorrt(&self) -> Result<(String, Option<&'static str>), RuntimeError> {
         let generation = self.onnx_generation.load(Ordering::Acquire);
         let shape = [1, 3, self.height, self.width];
         let session = Arc::new(
@@ -142,6 +142,7 @@ impl Embedder {
             return Err(RuntimeError::Run(format!("TensorRT output disagrees with the reference (cosine similarity {similarity:.6})")));
         }
         let label = session.describe();
+        let precision = session.tensorrt_precision();
         let next_generation = generation.wrapping_add(1);
         let mut runtime = self.onnx_runtime.lock().unwrap_or_else(PoisonError::into_inner);
         self.onnx_generation
@@ -149,7 +150,7 @@ impl Embedder {
             .map_err(|_| RuntimeError::Run("TensorRT setup was superseded by a settings change".into()))?;
         *runtime = Some(session);
         self.onnx_active.store(true, Ordering::Release);
-        Ok(label)
+        Ok((label, precision))
     }
 
     /// Stop using TensorRT for this model; the checked Rust and optional wgpu runners remain available.
@@ -163,6 +164,14 @@ impl Embedder {
     /// Whether the checked TensorRT session is currently active.
     pub fn tensorrt_active(&self) -> bool {
         self.onnx_active.load(Ordering::Acquire)
+    }
+
+    /// The precision ("fp16" or "fp32") of the active TensorRT session, if one is active.
+    pub fn tensorrt_precision(&self) -> Option<&'static str> {
+        if !self.tensorrt_active() {
+            return None;
+        }
+        self.onnx_runtime.lock().unwrap_or_else(PoisonError::into_inner).as_ref().and_then(|session| session.tensorrt_precision())
     }
 
     fn run_tensorrt(&self, input: &Tensor) -> Option<(u64, Result<Vec<f32>, RuntimeError>)> {
