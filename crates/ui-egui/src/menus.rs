@@ -2808,7 +2808,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             } else {
                 let prev = crate::export_module::stored(app).cloned().unwrap_or_default();
                 let u = |k: &str, d: u64| prev.get(k).and_then(Value::as_u64).unwrap_or(d);
-                let dir = prev.get("dir").and_then(Value::as_str).map(str::to_string).unwrap_or_else(crate::control::default_export_dir);
+                let dir = prev.get("dir").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| crate::computer::export_dir(app));
                 let (mut opts, full_size, resize) = crate::export_module::opening(&prev);
                 // never exported: no folder picked for the person, it is asked for when the export
                 // starts (Lightroom Classic's "Choose folder later"); not on the web, which has no folders

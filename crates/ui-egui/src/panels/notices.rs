@@ -24,11 +24,10 @@ pub fn logic(app: &mut LccApp) {
     if let Some(problems) = app.font_problems.take() {
         app.notices.extend(font_notice(problems));
     }
-    use lcc_engine::gpu;
-    if app.gpu_notice && app.gpu_applied == Some(true) && gpu::ready() {
+    if app.gpu_notice && app.gpu_applied == Some(true) && crate::computer::gpu_ready(app) {
         app.gpu_notice = false;
-        if !gpu::available() {
-            app.notices.extend(gpu_notice(gpu::unavailable().as_ref(), app.ui.settings.gpu));
+        if !crate::computer::gpu_available(app) {
+            app.notices.extend(gpu_notice(crate::computer::gpu_unavailable(app).as_ref(), app.ui.settings.gpu));
         }
     }
 }

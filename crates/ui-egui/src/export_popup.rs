@@ -195,7 +195,7 @@ pub(crate) fn open_dialog(app: &mut LccApp) -> crate::state::Dialog {
         .and_then(Value::as_str)
         .filter(|d| !d.trim().is_empty())
         .map(str::to_string)
-        .unwrap_or_else(crate::control::default_export_dir);
+        .unwrap_or_else(|| crate::computer::export_dir(app));
     let (mut opts, full_size, resize) = crate::export_module::opening(&prev);
     // never exported: no folder picked for the person, it is asked for when the export starts
     // (Lightroom Classic's "Choose folder later"); not on the web, which has no folders
@@ -1010,7 +1010,7 @@ pub(crate) fn summary(app: &mut LccApp, f: &ExportForm<'_>) -> [String; 2] {
     let first = crate::i18n::tr_format!("{files} × {kind} into {place}", files = files, kind = kind, place = place);
     // the card list exists on native builds only; the web build has the one browser GPU
     #[cfg(not(target_arch = "wasm32"))]
-    let two = lcc_engine::gpu::adapters().iter().filter(|e| e.usable).count() >= 2;
+    let two = crate::computer::cards(app).iter().filter(|e| e.usable).count() >= 2;
     #[cfg(target_arch = "wasm32")]
     let two = false;
     let st = &app.ui.settings;

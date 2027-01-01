@@ -173,10 +173,16 @@ pub(crate) fn no_window(name: &str, dense: bool) -> bool {
 }
 
 pub(crate) fn app(size: [f32; 2], font: UiFontSize, dense: bool) -> Headless {
+    app_on(None, size, font, dense)
+}
+
+/// [`app`] on a made-up computer, from the first frame.
+pub(crate) fn app_on(machine: Option<Box<crate::example_machine::Machine>>, size: [f32; 2], font: UiFontSize, dense: bool) -> Headless {
     let mut session = lcc_engine::Session::with_demo();
     // no actions or editor presets that another test saved in the settings folder
     session.workflow = lcc_engine::cmd::actions::Workflow::in_dir(None);
     let mut h = Headless::new(LccApp::new(session, Services { png: None, ..Default::default() }), size, 1.0);
+    h.app.example_machine = machine;
     h.app.ui.settings.ui_font_size = font;
     h.app.ui.settings.compact_layout = dense;
     h.settle(T);
