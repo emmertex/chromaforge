@@ -56,7 +56,7 @@ impl Tries {
 
     /// The seconds until `what` is tried again, while it waits for that.
     pub(crate) fn wait(&self, what: u64, now: f64) -> Option<f64> {
-        (self.failed(what) && !self.given_up(what) && !self.due(what, now)).then(|| self.at + RETRY_AFTER - now)
+        (self.failed(what) && !self.given_up(what) && !self.due(what, now)).then_some(self.at + RETRY_AFTER - now)
     }
 
     fn note(&mut self, what: u64, now: f64) {
@@ -208,21 +208,20 @@ pub(crate) fn part(
     let from = pixels(region, of.sdr.width, of.sdr.height);
     let size = [size[0].min(from[2] - from[0]).max(1), size[1].min(from[3] - from[1]).max(1)];
     let mut sdr = cut(&of.sdr, from, size);
-    let hdr = screen.zip(of.hdr.as_ref()).and_then(|(screen, hdr)| {
+    let hdr = screen.zip(of.hdr.as_ref()).map(|(screen, hdr)| {
         let base = (!Arc::ptr_eq(&hdr.base, &of.sdr)).then(|| {
             let from = pixels(region, hdr.base.width, hdr.base.height);
             cut(&hdr.base, from, [size[0].min(from[2] - from[0]).max(1), size[1].min(from[3] - from[1]).max(1)])
         });
         let base = base.as_ref().unwrap_or(&sdr);
         if screen.skip {
-            return Some(Err(NOT_TRIED.to_owned()));
+            return Err(NOT_TRIED.to_owned());
         }
-        let made = hdr.layer.screen_part(base, region, of.space, screen.headroom).and_then(|floats| {
+        hdr.layer.screen_part(base, region, of.space, screen.headroom).and_then(|floats| {
             let texels =
                 screen.texels.map(|h| lcc_engine::hdr_texture::encode_rgba16f(&floats, base.width, base.height, h).map(|t| (t, h))).transpose()?;
             Ok(Part { size: [base.width, base.height], floats, texels })
-        });
-        Some(made)
+        })
     });
     lcc_engine::export::to_srgb8(&mut sdr, of.space);
     if let Some(d) = display
