@@ -4241,7 +4241,8 @@ impl LccApp {
     /// another screen is followed. Without the service (or a profile) the display is sRGB.
     ///
     /// Where Windows says it converts a monitor's colours itself (`services.screen_managed`), no profile is used on
-    /// it, and a chosen one comes back on the next monitor where it doesn't.
+    /// it, and a chosen one comes back on the next monitor where it doesn't. The mode is asked with the profile, about once
+    /// a second, so a switch on the same monitor is followed too.
     fn follow_screen_profile(&mut self, ctx: &egui::Context) {
         let now = ctx.input(|i| i.time);
         let chosen = !self.ui.settings.display_profile.is_empty();
