@@ -1550,7 +1550,7 @@ mod tests {
         let report = crate::lightroom_catalog::import(&mut s, &db, true).unwrap();
         let (a, b) = (find(&s, "a.NEF"), find(&s, "b.NEF"));
         assert_eq!((a.develop.light.brightness, a.develop.light.contrast), (30.0, 11.0), "what was edited here is not taken back");
-        assert!(report["warnings"].to_string().contains("Update Existing: 1 photo(s) have edits made here"), "{report}");
+        assert!(report["warnings"].to_string().contains("Update Existing: 1 photo(s) may have edits of their own"), "{report}");
         assert_eq!(*b.develop, b.import_defaults(), "a variant with no settings left goes back whole");
     }
 
@@ -1580,6 +1580,80 @@ mod tests {
         let first = (a.develop.clone(), b.develop.clone());
         crate::lightroom_catalog::import(&mut s, &db, true).unwrap();
         assert_eq!((find(&s, "a.NEF").develop.clone(), find(&s, "b.NEF").develop.clone()), first);
+        // in Capture One since: a's settings reset, b given one. a goes back to the camera's defaults, not to the
+        // preset; b keeps the preset's value beside its new one
+        std::fs::write(&db, develop_catalog(vec![layer(1, 18, 8, json!({})), layer(2, 17, 8, json!({"ZBRIGHTNESS": 5}))])).unwrap();
+        crate::lightroom_catalog::import(&mut s, &db, true).unwrap();
+        let (a, b) = (find(&s, "a.NEF"), find(&s, "b.NEF"));
+        assert_eq!((a.develop.light.shadows, a.develop.light.brightness), (0.0, 0.0));
+        assert_eq!((b.develop.light.shadows, b.develop.light.brightness), (40.0, 10.0));
+    }
+
+    /// A film curve installed between two imports: the first import's look is then the default preset's, which the
+    /// variant's settings never had, so the second puts none of it on the photo.
+    #[test]
+    fn a_curve_installed_since_the_first_import_brings_no_default_preset_values() {
+        let _library = crate::base_curves::LIBRARY_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::base_curves::install_once();
+        let (curve, hash) = synthetic_curve();
+        lcc_develop::base_curve::install_library(vec![("base:Example-Auto".to_string(), curve.clone(), hash)]);
+        let dir = lcc_testkit::TempDir::new("c1-late-curve");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("Test.cocatalogdb");
+        let settings = json!({"ZBRIGHTNESS": 15, "ZFILMCURVE": "Example-Later.fcrv"});
+        std::fs::write(
+            &db,
+            curve_catalog(
+                vec![layer(1, 18, 7, settings)],
+                &["a.NEF"],
+                json!({"Z_PK": 1, "ZWINROOT": "Q:\\", "ZMACROOT": "/Volumes/Gone", "ZRELATIVEPATH": "Photos"}),
+            ),
+        )
+        .unwrap();
+        let mut s = crate::Session::new();
+        s.presets.push(lcc_develop::Preset {
+            id: "user.punch".into(),
+            name: "punch".into(),
+            group: "User".into(),
+            settings: json!({"light": {"shadows": 40.0}}),
+            favorite: false,
+            builtin: false,
+        });
+        s.import_defaults.raw_preset = Some("user.punch".into());
+        let only = |s: &crate::Session| s.catalog.photos().next().unwrap().clone();
+        crate::lightroom_catalog::import(&mut s, &db, false).unwrap();
+        assert_eq!((only(&s).develop.light.shadows, only(&s).develop.profile.base_curve.as_str()), (0.0, ""));
+        lcc_develop::base_curve::install_library(vec![
+            ("base:Example-Auto".to_string(), curve.clone(), hash),
+            ("base:Example-Later".to_string(), curve, hash),
+        ]);
+        crate::lightroom_catalog::import(&mut s, &db, true).unwrap();
+        let a = only(&s);
+        assert_eq!(a.develop.profile.base_curve, "base:Example-Later");
+        assert_eq!((a.develop.light.shadows, a.develop.light.brightness), (0.0, 30.0));
+    }
+
+    /// An edit made on another device arrives without History, so in a library that syncs nothing is taken back.
+    #[test]
+    fn update_existing_takes_nothing_back_in_a_library_that_syncs() {
+        let dir = lcc_testkit::TempDir::new("c1-synced");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("Test.cocatalogdb");
+        std::fs::write(&db, develop_catalog(vec![layer(1, 18, 7, json!({})), layer(2, 17, 7, json!({"ZBRIGHTNESS": 15}))])).unwrap();
+        let mut s = crate::Session::new().with_fs();
+        s.open_library(dir.join("library"), false).unwrap();
+        crate::lightroom_catalog::import(&mut s, &db, false).unwrap();
+        let a = |s: &crate::Session| s.catalog.photos().find(|p| p.file_name == "a.NEF").unwrap().clone();
+        assert_eq!(a(&s).develop.light.brightness, 30.0);
+        let mut replica = lcc_sync::Replica::new("here");
+        replica.start_group("group", lcc_sync::Mode::Catalogue, None, "here", 1).unwrap();
+        let path = dir.join("library").join(lcc_catalog::library_files::DEVICE_SYNC_DIR);
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("replica.json"), serde_json::to_vec(&replica).unwrap()).unwrap();
+        std::fs::write(&db, develop_catalog(vec![layer(1, 18, 7, json!({})), layer(2, 17, 7, json!({}))])).unwrap();
+        let report = crate::lightroom_catalog::import(&mut s, &db, true).unwrap();
+        assert_eq!(a(&s).develop.light.brightness, 30.0);
+        assert!(report["warnings"].to_string().contains("1 photo(s) may have edits of their own"), "{report}");
     }
 
     /// Which program a catalog is from is kept with what was read from it: the drive going away before the commit

@@ -2515,6 +2515,10 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
     let mut promoted = HashSet::new();
     let mut unmapped = BTreeMap::new();
     let mut tally = CaptureOneTally::default();
+    #[cfg(not(target_arch = "wasm32"))]
+    let synced = crate::device_sync::library_syncs(s);
+    #[cfg(target_arch = "wasm32")]
+    let synced = false;
     let mut records_seen: HashSet<PhotoId> = HashSet::new();
     let mut preserved = 0;
     let mut history_imported = 0usize;
@@ -2594,6 +2598,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             update_existing,
             capture_one: is_capture_one,
             develop_read: data.develop_read,
+            synced,
         };
         let started = start_photo(&ctx, src, from);
         let photo_id = started.photo.id;

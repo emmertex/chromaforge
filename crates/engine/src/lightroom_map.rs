@@ -33,6 +33,8 @@ pub(crate) struct MapContext<'a> {
     pub capture_one: bool,
     /// [`crate::lightroom_catalog::CatalogImport::develop_read`].
     pub develop_read: bool,
+    /// The library is shared with another device, whose edits arrive without History.
+    pub synced: bool,
 }
 
 /// What the catalog's data goes onto.
@@ -149,7 +151,7 @@ pub(crate) struct CaptureOneTally {
     /// Settings found not to apply only while putting them on the photo (the catalog's reader names the others), with
     /// the photos each was left off.
     apply_skipped: BTreeMap<String, usize>,
-    /// Photos with edits made here, which Update Existing did not take back to a default
+    /// Photos that may have edits of their own, which Update Existing did not take back to a default
     kept_edited_here: usize,
     /// Film curves whose base curve file isn't installed, by file stem, with the photos using each
     missing_curves: BTreeMap<String, usize>,
@@ -222,8 +224,8 @@ impl CaptureOneTally {
         }
         if *kept_edited_here > 0 {
             warnings.push(format!(
-                "Capture One Update Existing: {kept_edited_here} photo(s) have edits made here, so a setting they have that the catalog doesn't \
-                 was left as it is"
+                "Capture One Update Existing: {kept_edited_here} photo(s) may have edits of their own (made here, or on a device the library \
+                 syncs with), so a setting they have that the catalog doesn't was left as it is"
             ));
         }
         if !missing_curves.is_empty() {
@@ -843,17 +845,29 @@ fn capture_one_settings(
 ) -> bool {
     let p = &mut m.photo;
     // Update Existing takes the catalog's settings, so one put back to its default in Capture One since the last import
-    // goes back here too: a catalog says nothing of a setting at its default. Only on a photo with no edit made here (no
-    // History): an import records none, and what the person set can't be told from what an earlier import set. Not when
-    // the layers, or a value of this variant's, could not be read: saying nothing then means nothing.
+    // goes back here too: a catalog says nothing of a setting at its default. Only on a photo with no edit of the
+    // person's own, as far as that can be told (no History, and no other device to have made one): an import records no
+    // History, and what the person set can't be told from what an earlier import set. Not when the layers, or a value of
+    // this variant's, could not be read: saying nothing then means nothing.
     let mut reset = false;
     let mut left_here = None;
     if ctx.update_existing && !fresh && ctx.develop_read && !c1.unreadable {
-        // what a first import of the variant as it is now would start from (a film curve's look is set again below)
-        let baseline = if curve.is_none() && !c1.is_empty() { p.camera_defaults_as(p.relative_wb()) } else { p.import_defaults() };
-        let back = crate::capture_one_develop::reset_to_baseline(&p.develop, &baseline);
+        use crate::capture_one_develop::reset_to_baseline;
+        let look = p.import_defaults();
+        let relative = if curve.is_some() || look.profile.camera == "lc" {
+            lcc_catalog::relative_wb_camera_as(p.colour_format(), &p.meta.camera, "lc")
+        } else {
+            p.relative_wb()
+        };
+        let camera = p.camera_defaults_as(relative);
+        // The import's look stays the baseline where there is nothing to take back from it, and where it is a film
+        // curve's own (the camera's defaults and a profile). Any other holds a default preset's values, which a variant
+        // with settings never had.
+        let untouched = reset_to_baseline(&p.develop, &look) == *p.develop;
+        let curve_look = curve.is_some() && lcc_develop::DevelopSettings { profile: look.profile.clone(), ..camera.clone() } == look;
+        let back = reset_to_baseline(&p.develop, if untouched || curve_look { &look } else { &camera });
         if back != *p.develop {
-            if p.history.is_empty() {
+            if p.history.is_empty() && !ctx.synced {
                 reset = true;
                 p.develop = Arc::new(back);
             } else {

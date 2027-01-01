@@ -450,6 +450,7 @@ impl<'a> One<'a> {
             update_existing: self.ask.update_existing,
             capture_one: false,
             develop_read: false,
+            synced: false,
         };
         let started = start_photo(&ctx, self.src, from);
         // (nothing of a Lightroom image is tallied there)
