@@ -2721,6 +2721,7 @@
   "HDR Preview": "Anteprima HDR",
   "HDR Preview is off: turn it on under View ▸ Loupe Info ▸ HDR Preview.": "L'anteprima HDR è disattivata: attivala in Visualizza > Info lente > Anteprima HDR.",
   "HDR TIFF needs 32-bit float.": "Il TIFF HDR richiede virgola mobile a 32 bit.",
+  "HDR could not be shown": "Impossibile mostrare l’HDR",
   "HDR curve": "Curva HDR",
   "HDR display is off: turn it on under Settings ▸ Display (it applies at the next launch).": "Il display HDR è disattivato: attivalo in Impostazioni > Schermo (ha effetto al prossimo avvio).",
   "HDR display where the screen supports it (applies at next launch)": "Visualizzazione HDR dove lo schermo la supporta (si applica al prossimo avvio)",

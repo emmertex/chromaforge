@@ -2721,6 +2721,7 @@
   "HDR Preview": "Попередній перегляд HDR",
   "HDR Preview is off: turn it on under View ▸ Loupe Info ▸ HDR Preview.": "Попередній перегляд HDR вимкнено: увімкніть його в Вигляд > Відомості в лупі > Попередній перегляд HDR.",
   "HDR TIFF needs 32-bit float.": "Для HDR TIFF потрібен 32-бітний формат із рухомою комою.",
+  "HDR could not be shown": "Не вдалося показати HDR",
   "HDR curve": "Крива HDR",
   "HDR display is off: turn it on under Settings ▸ Display (it applies at the next launch).": "HDR-дисплей вимкнено: увімкніть його в Налаштування > Дисплей (діє з наступного запуску).",
   "HDR display where the screen supports it (applies at next launch)": "HDR-відображення, де його підтримує екран (застосується під час наступного запуску)",

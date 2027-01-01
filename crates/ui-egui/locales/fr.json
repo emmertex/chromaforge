@@ -2721,6 +2721,7 @@
   "HDR Preview": "Aperçu HDR",
   "HDR Preview is off: turn it on under View ▸ Loupe Info ▸ HDR Preview.": "L'aperçu HDR est désactivé : activez-le dans Affichage > Infos de la loupe > Aperçu HDR.",
   "HDR TIFF needs 32-bit float.": "Le TIFF HDR exige du 32 bits flottant.",
+  "HDR could not be shown": "Impossible d’afficher le HDR",
   "HDR curve": "Courbe HDR",
   "HDR display is off: turn it on under Settings ▸ Display (it applies at the next launch).": "L'affichage HDR est désactivé : activez-le dans Réglages > Écran (appliqué au prochain lancement).",
   "HDR display where the screen supports it (applies at next launch)": "Affichage HDR lorsque l’écran le prend en charge (appliqué au prochain lancement)",

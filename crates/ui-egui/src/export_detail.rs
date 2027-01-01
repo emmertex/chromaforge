@@ -14,7 +14,7 @@ use lcc_raster::Rgba8;
 
 use crate::LccApp;
 use crate::export_fit::Placed;
-use crate::export_hdr::{self, Hdr, Part, Rendered, Screen};
+use crate::export_hdr::{self, Hdr, Made, Part, Rendered, Screen};
 
 /// Screen pixels uploaded beyond the visible part, on each side, so that a small pan shows sharp pixels at once.
 const MARGIN_PX: f32 = 256.0;
@@ -64,14 +64,23 @@ pub(crate) struct Window {
     from: usize,
 }
 
+impl Window {
+    /// Take the HDR texture, and the screen the part is lit for ([`export_hdr::light`]).
+    pub(crate) fn light(&mut self, hdr: Option<TextureId>, lit_for: Option<u32>) {
+        (self.hdr, self.lit_for) = (hdr, lit_for);
+    }
+}
+
 struct Cut {
     of: u64,
     screen: Option<u32>,
+    /// What its HDR is a try at ([`export_hdr::what`]).
+    what: u64,
     covers: Rect,
     scale: f32,
     from: usize,
     nearest: bool,
-    done: Arc<Mutex<Option<(Rgba8, Option<Part>)>>>,
+    done: Arc<Mutex<Option<(Rgba8, Option<Result<Part, String>>)>>>,
 }
 
 #[derive(Default)]
@@ -131,7 +140,7 @@ impl Detail {
     /// Every frame on the tab, zoomed or not: take finished work over, and cancel and free what is of other settings or
     /// another photo.
     /// Returns the HDR part to put up with the window just taken over.
-    pub(crate) fn tend(&mut self, ctx: &egui::Context, of: u64) -> Option<Part> {
+    pub(crate) fn tend(&mut self, ctx: &egui::Context, of: u64) -> Option<Made> {
         // the full version of other settings is memory held for nothing
         if self.full.as_ref().is_some_and(|s| s.of != of) {
             self.full = None;
@@ -164,8 +173,8 @@ impl Detail {
             }
             None => ctx.load_texture("export-tab-window", color, options),
         };
-        self.window = Some(Window { of: c.of, tex, hdr: None, lit_for: c.screen, covers: c.covers, scale: c.scale, from: c.from });
-        hdr
+        self.window = Some(Window { of: c.of, tex, hdr: None, lit_for: None, covers: c.covers, scale: c.scale, from: c.from });
+        Some(Made { hdr, screen: c.screen, what: c.what })
     }
 }
 
@@ -283,20 +292,29 @@ fn visible(at: Placed, area: Rect) -> Rect {
 
 /// Upload the part of `source` on screen, unless what is up covers it.
 fn cut(app: &mut LccApp, ctx: &egui::Context, wish: &Wish, source: Source, at: Placed, area: Rect) {
-    let detail = &mut app.export_picture.detail;
-    if detail.cut.is_some() {
+    if app.export_picture.detail.cut.is_some() {
         return;
     }
+    let screen = wish.screen.filter(|_| source.pic.hdr.is_some());
+    let what = export_hdr::what(app, source.of, screen);
+    let [_, tries] = app.export_picture.tries;
+    let now = ctx.input(|i| i.time);
+    if screen.is_some()
+        && let Some(wait) = tries.wait(what, now)
+    {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait.max(0.0)));
+    }
+    let screen = screen.map(|s| s.after(&tries, what));
+    let detail = &mut app.export_picture.detail;
     let seen = visible(at, area);
     let from = source.pic.sdr.width.max(source.pic.sdr.height);
-    let screen = wish.screen.filter(|_| source.pic.hdr.is_some());
     let covered = detail.window.as_ref().is_some_and(|w| {
         // (a pixel of slack: the part is cut at whole source pixels)
         w.of == source.of
             && w.from == from
             && w.scale == at.scale
             && w.covers.expand(1e-4).contains_rect(seen)
-            && (screen.is_none() || w.lit_for == Screen::key(screen))
+            && (screen.is_none() || w.lit_for == Screen::key(screen) || !tries.due(what, now))
     });
     if covered {
         return;
@@ -336,7 +354,7 @@ fn cut(app: &mut LccApp, ctx: &egui::Context, wish: &Wish, source: Source, at: P
     match started {
         Ok(()) => {
             detail.cut =
-                Some(Cut { of: source.of, screen: Screen::key(screen), covers, scale: at.scale, from, nearest: real && at.scale >= 1.0, done })
+                Some(Cut { of: source.of, screen: Screen::key(screen), what, covers, scale: at.scale, from, nearest: real && at.scale >= 1.0, done })
         }
         Err(e) => log::warn!("export preview: the zoomed view could not be started: {e}"),
     }

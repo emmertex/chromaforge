@@ -2721,6 +2721,7 @@
   "HDR Preview": "Предпросмотр HDR",
   "HDR Preview is off: turn it on under View ▸ Loupe Info ▸ HDR Preview.": "Предпросмотр HDR выключен: включите его в Вид > Сведения в лупе > Предпросмотр HDR.",
   "HDR TIFF needs 32-bit float.": "Для HDR TIFF нужен 32-битный формат с плавающей точкой.",
+  "HDR could not be shown": "Не удалось показать HDR",
   "HDR curve": "Кривая HDR",
   "HDR display is off: turn it on under Settings ▸ Display (it applies at the next launch).": "HDR-дисплей выключен: включите его в Настройки > Дисплей (вступит при следующем запуске).",
   "HDR display where the screen supports it (applies at next launch)": "HDR-отображение там, где его поддерживает экран (применится при следующем запуске)",

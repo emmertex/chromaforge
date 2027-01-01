@@ -2721,6 +2721,7 @@
   "HDR Preview": "HDR გადახედვა",
   "HDR Preview is off: turn it on under View ▸ Loupe Info ▸ HDR Preview.": "HDR წინასწარი ნახვა გამორთულია: ჩართეთ ხედი > ლუპის ინფორმაცია > HDR გადახედვა.",
   "HDR TIFF needs 32-bit float.": "HDR TIFF-ს 32-ბიტიანი float სჭირდება.",
+  "HDR could not be shown": "HDR-ის ჩვენება ვერ მოხერხდა",
   "HDR curve": "HDR მრუდი",
   "HDR display is off: turn it on under Settings ▸ Display (it applies at the next launch).": "HDR დისპლეი გამორთულია: ჩართეთ პარამეტრები > ეკრანი (მოქმედებს შემდეგი გაშვებისას).",
   "HDR display where the screen supports it (applies at next launch)": "HDR ჩვენება, სადაც ეკრანი მხარს უჭერს (ძალაში შედის შემდეგ გაშვებაზე)",

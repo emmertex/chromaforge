@@ -426,10 +426,10 @@ fn draw_photo(ui: &mut egui::Ui, p: &egui::Painter, app: &mut LccApp, id: lcc_ca
     let paused = matches!(app.ui.dialog, Some(Dialog::Export { .. })) || app.session.activity.list().iter().any(|a| a.batch && a.kind == "export");
     let (opts, screen) = (wish.opts.clone(), wish.screen);
     let (of, ready) = export_picture::update(app, &ctx, wish, paused);
-    if let Some(part) = app.export_picture.detail.tend(&ctx, of) {
-        let shows = export_hdr::upload(app, export_hdr::ZOOM_SLOT, part);
+    if let Some(made) = app.export_picture.detail.tend(&ctx, of) {
+        let (shows, lit_for) = export_hdr::light(app, export_hdr::ZOOM_SLOT, made, ctx.input(|i| i.time));
         if let Some(w) = &mut app.export_picture.detail.window {
-            w.hdr = shows;
+            w.light(shows, lit_for);
         }
     }
     let zoomed = app.export_zoom.placed().filter(|_| app.export_zoom.zoomed());
@@ -470,6 +470,12 @@ fn draw_photo(ui: &mut egui::Ui, p: &egui::Painter, app: &mut LccApp, id: lcc_ca
             (app.renderer.thumb(id).map(|t| t.id()).filter(|_| failed.is_none()), file, None)
         }
     };
+    // HDR is chosen, and what is on screen has none because its upload failed
+    let what = export_hdr::what(app, of, screen);
+    let [fit_tries, zoom_tries] = app.export_picture.tries;
+    let lost = lit
+        && (app.export_picture.shown.as_ref().is_some_and(|s| s.hdr.is_none()) && fit_tries.failed(what)
+            || zoomed.is_some() && app.export_picture.detail.window.as_ref().is_some_and(|w| w.hdr.is_none()) && zoom_tries.failed(what));
     let at = zoomed.unwrap_or_else(|| export_fit::place(file.picture, room, ppp));
     let full = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
     let inside = p.with_clip_rect(room.intersect(p.clip_rect()));
@@ -494,7 +500,9 @@ fn draw_photo(ui: &mut egui::Ui, p: &egui::Painter, app: &mut LccApp, id: lcc_ca
     let mut under = if failed.is_some() { room.bottom() } else { at.rect.bottom().min(room.bottom()) } + 4.0;
     if failed.is_none() {
         let mut line = export_fit::label(file.kind, file.size, at.scale);
-        let more = if shown_of.is_none() || app.export_picture.waiting() {
+        let more = if lost {
+            Some(crate::i18n::tr("HDR could not be shown").to_string())
+        } else if shown_of.is_none() || app.export_picture.waiting() {
             Some(crate::i18n::tr("Loading preview…").to_string())
         } else if let Some(e) = failed_full {
             Some(e)
@@ -534,13 +542,15 @@ fn draw_photo(ui: &mut egui::Ui, p: &egui::Painter, app: &mut LccApp, id: lcc_ca
             let at = Rect::from_min_size(pos2(r.center().x - width / 2.0, under), vec2(width, SWITCH_H));
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(at).id_salt("export-tab-hdr"));
             if let Some(i) = crate::widgets::segments(&mut child, "exportTabHdr", &labels, Some(usize::from(!app.export_tab_sdr))) {
-                app.export_tab_sdr = i == 0;
+                if let Err(e) = app.run("export.previewMode", json!({"target": "tab", "hdr": i == 1})) {
+                    log::warn!("export preview: {e}");
+                }
                 ctx.request_repaint();
             }
             under += SWITCH_H;
         }
     }
-    if approximate && !lit {
+    if approximate && (!lit || lost) {
         say(crate::i18n::tr(export_hdr::APPROXIMATE).to_string(), t.text_dim, under, "label:export:approximate");
         under += NOTE_H;
     }
@@ -983,9 +993,16 @@ mod tests {
         }
     }
 
-    /// The window's HDR output, standing in: the screen's headroom as the test sets it, and the slots uploaded.
+    /// The window's HDR output, standing in: the screen's headroom as the test sets it, the slots uploaded, the slots
+    /// whose upload fails, the slots freed, and whether it offers to take texels it then refuses.
     #[derive(Clone, Default)]
-    struct Hdr(std::rc::Rc<std::cell::Cell<Option<f32>>>, std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
+    struct Hdr(
+        std::rc::Rc<std::cell::Cell<Option<f32>>>,
+        std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
+        std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
+        std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
+        std::rc::Rc<std::cell::Cell<bool>>,
+    );
 
     impl crate::HdrOutput for Hdr {
         fn headroom(&mut self) -> Option<f32> {
@@ -994,8 +1011,109 @@ mod tests {
         fn upload(&mut self, slot: u8, width: usize, height: usize, rgb: &[f32]) -> Result<egui::TextureId, String> {
             assert_eq!(rgb.len(), width * height * 3);
             self.1.borrow_mut().push(slot);
+            if self.2.borrow().contains(&slot) {
+                return Err("no texture".to_owned());
+            }
             Ok(egui::TextureId::User(900 + u64::from(slot)))
         }
+        fn release(&mut self, slot: u8) {
+            self.3.borrow_mut().push(slot);
+        }
+        fn texel_headroom(&self) -> Option<f32> {
+            self.4.get().then_some(4.0)
+        }
+    }
+
+    /// `seconds` of the app's time pass, and what that starts finishes.
+    fn pass(h: &mut Headless, seconds: f64) {
+        let until = h.time() + seconds;
+        while h.time() < until {
+            h.step();
+        }
+        rest(h);
+    }
+
+    #[test]
+    fn a_failed_hdr_upload_shows_sdr_with_a_line_and_is_tried_again_a_few_times() {
+        let lost = |h: &Headless| h.painted_text().iter().any(|t| t.contains("HDR could not be shown"));
+        for (slot, zoomed) in [(4u8, false), (5, true)] {
+            let tex = egui::TextureId::User(900 + u64::from(slot));
+            let (mut h, hdr) = hdr_module(hdr_file(2600));
+            if zoomed {
+                request(&mut h, "ui.key", json!({"key": "Z"}));
+                rest(&mut h);
+            }
+            assert!(draws(&h, tex) && !lost(&h), "slot {slot}");
+            let tries = |hdr: &Hdr| hdr.1.borrow().iter().filter(|s| **s == slot).count();
+            let renders = |h: &Headless| (h.app.export_picture.renders, h.app.export_picture.detail.renders);
+
+            // it fails (another headroom makes the texture again): the SDR picture, a line, the choice kept
+            hdr.2.borrow_mut().push(slot);
+            let (before, rendered) = (tries(&hdr), renders(&h));
+            hdr.0.set(Some(3.0));
+            rest(&mut h);
+            assert_eq!(tries(&hdr), before + 1, "slot {slot}");
+            assert!(!draws(&h, tex) && lost(&h) && !h.app.export_tab_sdr, "slot {slot}: {:?}", h.painted_text());
+            assert!(hdr.3.borrow().contains(&slot), "slot {slot}: the texture is freed");
+            for _ in 0..10 {
+                h.step();
+            }
+            assert_eq!(tries(&hdr), before + 1, "slot {slot}: not at every frame");
+
+            // a second later it is tried again and works: HDR, no line, nothing rendered again
+            hdr.2.borrow_mut().clear();
+            pass(&mut h, 1.2);
+            assert!(draws(&h, tex) && !lost(&h), "slot {slot}: {:?}", h.painted_text());
+            assert_eq!((tries(&hdr), renders(&h)), (before + 2, rendered), "slot {slot}");
+
+            // a lasting failure: the first try and three more, then no more
+            hdr.2.borrow_mut().push(slot);
+            let before = tries(&hdr);
+            hdr.0.set(Some(2.0));
+            rest(&mut h);
+            for _ in 0..6 {
+                pass(&mut h, 1.2);
+            }
+            assert_eq!(tries(&hdr), before + 4, "slot {slot}");
+            assert!(!draws(&h, tex) && lost(&h), "slot {slot}");
+
+            // HDR clicked again: tried again
+            hdr.2.borrow_mut().clear();
+            request(&mut h, "ui.clickWidget", json!({"id": "button:exportTabHdr-1"}));
+            rest(&mut h);
+            assert!(draws(&h, tex) && !lost(&h), "slot {slot}: {:?}", h.painted_text());
+            assert_eq!(renders(&h), rendered, "slot {slot}");
+        }
+    }
+
+    #[test]
+    fn texels_the_output_refuses_go_up_as_floats() {
+        let (mut h, hdr) = hdr_module(hdr_file(204));
+        hdr.4.set(true);
+        hdr.0.set(Some(3.0));
+        rest(&mut h);
+        assert!(draws(&h, egui::TextureId::User(904)), "HDR, not SDR without a word");
+    }
+
+    #[test]
+    fn the_preview_mode_command_changes_only_its_target() {
+        let (mut h, _) = hdr_module(hdr_file(204));
+        // (the dialog's HDR, the tab's HDR)
+        let state = |h: &Headless| (h.app.ui.export_preview_hdr, !h.app.export_tab_sdr);
+        let run = |h: &mut Headless, p: serde_json::Value| h.app.run("export.previewMode", p);
+        assert_eq!(state(&h), (false, true), "the dialog starts with SDR, the tab with HDR");
+        for (params, after) in [
+            (json!({"target": "tab", "hdr": false}), (false, false)),
+            (json!({"target": "tab"}), (false, true)),
+            (json!({}), (true, true)),
+            (json!({"target": "dialog", "hdr": false}), (false, true)),
+            (json!({"hdr": true}), (true, true)),
+        ] {
+            run(&mut h, params.clone()).unwrap();
+            assert_eq!(state(&h), after, "{params}");
+        }
+        assert!(run(&mut h, json!({"target": "web"})).is_err());
+        assert_eq!(state(&h), (true, true));
     }
 
     /// The Export module with an HDR screen, on a demo photo edited in HDR.

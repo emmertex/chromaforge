@@ -2,6 +2,7 @@
 //! and the two textures the HDR one goes to. The picture itself is rendered by `export_picture` and `export_detail`,
 //! drawn by `export_module`.
 
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use egui::TextureId;
@@ -19,6 +20,55 @@ pub(crate) const ZOOM_SLOT: u8 = 5;
 
 const RESTART: &str = "To see HDR here, start the app on the HDR screen with HDR turned on in the system settings.";
 pub(crate) const APPROXIMATE: &str = "SDR is approximate: this file holds only HDR, and each viewer makes its own SDR version.";
+
+/// How often a failed HDR upload is tried again, and how many seconds after the last try.
+const RETRIES: u8 = 3;
+const RETRY_AFTER: f64 = 1.0;
+
+/// The failed tries at one of the two HDR textures.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Tries {
+    /// What they were at ([`what`]).
+    what: u64,
+    failed: u8,
+    at: f64,
+}
+
+impl Tries {
+    /// Whether the last try at `what` failed.
+    pub(crate) fn failed(&self, what: u64) -> bool {
+        self.what == what && self.failed > 0
+    }
+
+    /// `what` was tried as often as it will be.
+    fn given_up(&self, what: u64) -> bool {
+        self.what == what && self.failed > RETRIES
+    }
+
+    /// Whether `what` may be tried at time `now`.
+    pub(crate) fn due(&self, what: u64, now: f64) -> bool {
+        !self.failed(what) || (!self.given_up(what) && now >= self.at + RETRY_AFTER)
+    }
+
+    /// The seconds until `what` is tried again, while it waits for that.
+    pub(crate) fn wait(&self, what: u64, now: f64) -> Option<f64> {
+        (self.failed(what) && !self.given_up(what) && !self.due(what, now)).then(|| self.at + RETRY_AFTER - now)
+    }
+
+    fn note(&mut self, what: u64, now: f64) {
+        let before = if self.what == what { self.failed } else { 0 };
+        *self = Tries { what, failed: before.saturating_add(1), at: now };
+    }
+}
+
+/// What a try at an HDR texture is for: the photo and settings (`of`), the zoom and the screen. Another of these starts
+/// the count again.
+pub(crate) fn what(app: &LccApp, of: u64, screen: Option<Screen>) -> u64 {
+    let scale = app.export_zoom.placed().filter(|_| app.export_zoom.zoomed()).map_or(0, |p| p.scale.to_bits());
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (of, scale, Screen::key(screen)).hash(&mut h);
+    h.finish()
+}
 
 /// What the tab offers for the settings it shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,6 +126,8 @@ pub(crate) struct Rendered {
 pub(crate) struct Screen {
     pub headroom: f32,
     texels: Option<f32>,
+    /// HDR was given up for what is about to be made: none is prepared.
+    given_up: bool,
 }
 
 impl Screen {
@@ -88,19 +140,30 @@ impl Screen {
     pub(crate) fn of(app: &LccApp, offer: Offer) -> Option<Screen> {
         let headroom = app.hdr_headroom.filter(|_| offer == Offer::Switch)?;
         let texels = app.services.hdr_output.as_ref().and_then(|o| o.texel_headroom());
-        Some(Screen { headroom, texels })
+        Some(Screen { headroom, texels, given_up: false })
     }
-}
 
-enum Pixels {
-    Texels(Vec<u16>, f32),
-    Floats(Vec<f32>),
+    /// This screen for making `what`, knowing how `tries` went.
+    pub(crate) fn after(self, tries: &Tries, what: u64) -> Screen {
+        Screen { given_up: tries.given_up(what), ..self }
+    }
 }
 
 /// The HDR part of a picture, ready for its texture.
 pub(crate) struct Part {
     size: [usize; 2],
-    pixels: Pixels,
+    floats: Vec<f32>,
+    /// The same, encoded for the headroom beside them, when the output takes that.
+    texels: Option<(Vec<u16>, f32)>,
+}
+
+/// The HDR side of a part made on a worker.
+pub(crate) struct Made {
+    /// `None` when there is no HDR to show.
+    pub hdr: Option<Result<Part, String>>,
+    /// The screen it was made for ([`Screen::key`]).
+    pub screen: Option<u32>,
+    pub what: u64,
 }
 
 /// Part `from` (`[x0, y0, x1, y1]` in pixels of `img`) at `size` pixels (no more than it has).
@@ -136,7 +199,7 @@ pub(crate) fn part(
     size: [usize; 2],
     screen: Option<Screen>,
     display: Option<&lcc_engine::display::Display>,
-) -> (Rgba8, Option<Part>) {
+) -> (Rgba8, Option<Result<Part, String>>) {
     let from = pixels(region, of.sdr.width, of.sdr.height);
     let size = [size[0].min(from[2] - from[0]).max(1), size[1].min(from[3] - from[1]).max(1)];
     let mut sdr = cut(&of.sdr, from, size);
@@ -146,18 +209,15 @@ pub(crate) fn part(
             cut(&hdr.base, from, [size[0].min(from[2] - from[0]).max(1), size[1].min(from[3] - from[1]).max(1)])
         });
         let base = base.as_ref().unwrap_or(&sdr);
-        let floats = hdr.layer.screen_part(base, region, of.space, screen.headroom);
-        let made = floats.and_then(|f| match screen.texels {
-            Some(h) => lcc_engine::hdr_texture::encode_rgba16f(&f, base.width, base.height, h).map(|t| Pixels::Texels(t, h)),
-            None => Ok(Pixels::Floats(f)),
-        });
-        match made {
-            Ok(pixels) => Some(Part { size: [base.width, base.height], pixels }),
-            Err(e) => {
-                log::warn!("export preview HDR: {e}");
-                None
-            }
+        if screen.given_up {
+            return Some(Err("given up".to_owned()));
         }
+        let made = hdr.layer.screen_part(base, region, of.space, screen.headroom).and_then(|floats| {
+            let texels =
+                screen.texels.map(|h| lcc_engine::hdr_texture::encode_rgba16f(&floats, base.width, base.height, h).map(|t| (t, h))).transpose()?;
+            Ok(Part { size: [base.width, base.height], floats, texels })
+        });
+        Some(made)
     });
     lcc_engine::export::to_srgb8(&mut sdr, of.space);
     if let Some(d) = display
@@ -168,18 +228,42 @@ pub(crate) fn part(
     (sdr, hdr)
 }
 
-/// Put `part` into the texture of `slot` ([`FIT_SLOT`] or [`ZOOM_SLOT`]).
-pub(crate) fn upload(app: &mut LccApp, slot: u8, part: Part) -> Option<TextureId> {
-    let out = app.services.hdr_output.as_mut()?;
+/// Put what was made into the texture of `slot` ([`FIT_SLOT`] or [`ZOOM_SLOT`]). Returns the texture, and the screen the
+/// picture is now lit for: one only after a successful upload, or when there was nothing to upload. A failure is counted,
+/// to be tried again ([`Tries`]).
+pub(crate) fn light(app: &mut LccApp, slot: u8, made: Made, now: f64) -> (Option<TextureId>, Option<u32>) {
+    let n = usize::from(slot == ZOOM_SLOT);
+    let Some(hdr) = made.hdr else { return (None, made.screen) };
+    let result = hdr.and_then(|part| upload(app, slot, part));
+    let Some(tries) = app.export_picture.tries.get_mut(n) else { return (None, None) };
+    match result {
+        Ok(tex) => {
+            *tries = Tries::default();
+            (Some(tex), made.screen)
+        }
+        Err(e) => {
+            if !tries.given_up(made.what) {
+                log::warn!("export preview HDR: {e}");
+                tries.note(made.what, now);
+            }
+            (None, None)
+        }
+    }
+}
+
+fn upload(app: &mut LccApp, slot: u8, part: Part) -> Result<TextureId, String> {
+    let Some(out) = app.services.hdr_output.as_mut() else { return Err("there is no HDR output".to_owned()) };
     let [w, h] = part.size;
-    let tex = match part.pixels {
-        Pixels::Texels(t, headroom) => out.upload_texels(slot, w, h, &t, headroom)?,
-        Pixels::Floats(f) => out.upload(slot, w, h, &f),
+    let taken = part.texels.and_then(|(texels, headroom)| out.upload_texels(slot, w, h, &texels, headroom));
+    // (texels refused, as when the headroom has just changed: the floats go up, as the output's contract says)
+    let tex = match taken {
+        Some(tex) => tex,
+        None => out.upload(slot, w, h, &part.floats),
     };
     if let Some(uploaded) = app.export_picture.uploaded.get_mut(usize::from(slot == ZOOM_SLOT)) {
         *uploaded = true;
     }
-    tex.map_err(|e| log::warn!("export preview HDR texture: {e}")).ok()
+    tex
 }
 
 /// Free the HDR textures nothing shows any more.

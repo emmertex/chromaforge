@@ -2721,6 +2721,7 @@
   "HDR Preview": "HDR-Vorschau",
   "HDR Preview is off: turn it on under View ▸ Loupe Info ▸ HDR Preview.": "HDR-Vorschau ist aus: schalten Sie sie unter Ansicht > Lupeninformationen > HDR-Vorschau ein.",
   "HDR TIFF needs 32-bit float.": "HDR-TIFF braucht 32-Bit-Gleitkomma.",
+  "HDR could not be shown": "HDR konnte nicht angezeigt werden",
   "HDR curve": "HDR-Kurve",
   "HDR display is off: turn it on under Settings ▸ Display (it applies at the next launch).": "HDR-Anzeige ist aus: schalten Sie sie unter Einstellungen > Bildschirm ein (greift beim nächsten Start).",
   "HDR display where the screen supports it (applies at next launch)": "HDR-Anzeige, wo der Bildschirm sie unterstützt (gilt ab dem nächsten Start)",

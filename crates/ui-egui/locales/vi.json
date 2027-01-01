@@ -2721,6 +2721,7 @@
   "HDR Preview": "Xem trước HDR",
   "HDR Preview is off: turn it on under View ▸ Loupe Info ▸ HDR Preview.": "Xem trước HDR đang tắt: bật nó trong Xem > Thông tin kính lúp > Xem trước HDR.",
   "HDR TIFF needs 32-bit float.": "TIFF HDR cần số thực 32-bit.",
+  "HDR could not be shown": "Không thể hiển thị HDR",
   "HDR curve": "Đường cong HDR",
   "HDR display is off: turn it on under Settings ▸ Display (it applies at the next launch).": "Màn hình HDR đang tắt: bật nó trong Cài đặt > Màn hình (có hiệu lực ở lần mở sau).",
   "HDR display where the screen supports it (applies at next launch)": "Hiển thị HDR nơi màn hình hỗ trợ (áp dụng ở lần mở tiếp theo)",

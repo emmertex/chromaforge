@@ -2721,6 +2721,7 @@
   "HDR Preview": "HDR-esikatselu",
   "HDR Preview is off: turn it on under View ▸ Loupe Info ▸ HDR Preview.": "HDR-esikatselu on pois päältä: kytke se päälle kohdassa Näytä > Suurennuslasin tiedot > HDR-esikatselu.",
   "HDR TIFF needs 32-bit float.": "HDR-TIFF vaatii 32-bittisen liukuluvun.",
+  "HDR could not be shown": "HDR:ää ei voitu näyttää",
   "HDR curve": "HDR-käyrä",
   "HDR display is off: turn it on under Settings ▸ Display (it applies at the next launch).": "HDR-näyttö on pois päältä: kytke se päälle kohdassa Asetukset > Näyttö (voimaan seuraavalla käynnistyksellä).",
   "HDR display where the screen supports it (applies at next launch)": "HDR-näyttö, kun näyttö tukee sitä (otetaan käyttöön seuraavalla käynnistyksellä)",

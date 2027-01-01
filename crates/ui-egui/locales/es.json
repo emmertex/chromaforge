@@ -2721,6 +2721,7 @@
   "HDR Preview": "Vista previa HDR",
   "HDR Preview is off: turn it on under View ▸ Loupe Info ▸ HDR Preview.": "Vista previa HDR está desactivada: actívala en Vista > Información de lupa > Vista previa HDR.",
   "HDR TIFF needs 32-bit float.": "El TIFF HDR necesita coma flotante de 32 bits.",
+  "HDR could not be shown": "No se ha podido mostrar el HDR",
   "HDR curve": "Curva HDR",
   "HDR display is off: turn it on under Settings ▸ Display (it applies at the next launch).": "La pantalla HDR está desactivada: actívala en Ajustes > Pantalla (se aplica en el próximo inicio).",
   "HDR display where the screen supports it (applies at next launch)": "Pantalla HDR donde el monitor lo admita (se aplica en el próximo inicio)",

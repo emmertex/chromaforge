@@ -2721,6 +2721,7 @@
   "HDR Preview": "Náhled HDR",
   "HDR Preview is off: turn it on under View ▸ Loupe Info ▸ HDR Preview.": "Náhled HDR je vypnutý: zapněte ho v nabídce Zobrazení > Informace v lupě > Náhled HDR.",
   "HDR TIFF needs 32-bit float.": "HDR TIFF vyžaduje 32bitové hodnoty s plovoucí řádovou čárkou.",
+  "HDR could not be shown": "HDR se nepodařilo zobrazit",
   "HDR curve": "Křivka HDR",
   "HDR display is off: turn it on under Settings ▸ Display (it applies at the next launch).": "HDR displej je vypnutý: zapněte ho v části Nastavení > Zobrazení (platí od příštího spuštění).",
   "HDR display where the screen supports it (applies at next launch)": "Zobrazení HDR, kde ho obrazovka podporuje (použije se při příštím spuštění)",

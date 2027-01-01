@@ -2721,6 +2721,7 @@
   "HDR Preview": "HDR 預覽",
   "HDR Preview is off: turn it on under View ▸ Loupe Info ▸ HDR Preview.": "HDR 預覽已關閉：請在「檢視 > 放大檢視資訊 > HDR 預覽」中開啟。",
   "HDR TIFF needs 32-bit float.": "HDR TIFF 需要 32 位元浮點數。",
+  "HDR could not be shown": "無法顯示 HDR",
   "HDR curve": "HDR 曲線",
   "HDR display is off: turn it on under Settings ▸ Display (it applies at the next launch).": "HDR 顯示已關閉：請在「設定 > 顯示器」中開啟（下次啟動時生效）。",
   "HDR display where the screen supports it (applies at next launch)": "在螢幕支援時使用 HDR 顯示（下次啟動時生效）",

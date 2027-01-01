@@ -2721,6 +2721,7 @@
   "HDR Preview": "Pré-visualização HDR",
   "HDR Preview is off: turn it on under View ▸ Loupe Info ▸ HDR Preview.": "A prévia HDR está desligada: ligue-a em Exibir > Informações da lupa > Pré-visualização HDR.",
   "HDR TIFF needs 32-bit float.": "TIFF HDR requer ponto flutuante de 32 bits.",
+  "HDR could not be shown": "Não foi possível mostrar o HDR",
   "HDR curve": "Curva HDR",
   "HDR display is off: turn it on under Settings ▸ Display (it applies at the next launch).": "A exibição HDR está desligada: ligue-a em Configurações > Tela (vale a partir do próximo lançamento).",
   "HDR display where the screen supports it (applies at next launch)": "Exibição HDR onde a tela oferecer suporte (aplicada na próxima abertura)",

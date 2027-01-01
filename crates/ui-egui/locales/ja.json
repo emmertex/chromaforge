@@ -2721,6 +2721,7 @@
   "HDR Preview": "HDR プレビュー",
   "HDR Preview is off: turn it on under View ▸ Loupe Info ▸ HDR Preview.": "HDRプレビューはオフです。表示 > ルーペ情報 > HDR プレビューでオンにしてください。",
   "HDR TIFF needs 32-bit float.": "HDR TIFF には 32 ビット浮動小数点が必要です。",
+  "HDR could not be shown": "HDR を表示できませんでした",
   "HDR curve": "HDR カーブ",
   "HDR display is off: turn it on under Settings ▸ Display (it applies at the next launch).": "HDRディスプレイはオフです。設定 > ディスプレイでオンにしてください（次回起動時に適用）。",
   "HDR display where the screen supports it (applies at next launch)": "対応する画面で HDR 表示（次回の起動時に反映）",

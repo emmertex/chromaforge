@@ -2721,6 +2721,7 @@
   "HDR Preview": "Podgląd HDR",
   "HDR Preview is off: turn it on under View ▸ Loupe Info ▸ HDR Preview.": "Podgląd HDR jest wyłączony: włącz go w Widok > Informacje w lupie > Podgląd HDR.",
   "HDR TIFF needs 32-bit float.": "HDR w TIFF wymaga 32-bitowej liczby zmiennoprzecinkowej.",
+  "HDR could not be shown": "Nie udało się wyświetlić HDR",
   "HDR curve": "Krzywa HDR",
   "HDR display is off: turn it on under Settings ▸ Display (it applies at the next launch).": "Wyświetlanie HDR jest wyłączone: włącz je w Ustawienia > Ekran (zadziała przy następnym uruchomieniu).",
   "HDR display where the screen supports it (applies at next launch)": "Wyświetlanie HDR tam, gdzie ekran je obsługuje (od następnego uruchomienia)",
