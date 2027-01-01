@@ -5744,6 +5744,7 @@ dependencies = [
 name = "lcc-sync"
 version = "26.53.0"
 dependencies = [
+ "crc32fast",
  "proptest",
  "serde",
  "serde_json",

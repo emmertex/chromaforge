@@ -375,6 +375,23 @@ fn record_bodies(op: &Op, out: &mut dyn FnMut(&str) -> Result<()>) -> Result<()>
     out(&body)
 }
 
+/// How many records, and so sequence numbers, [`Journal::append`] writes `op` as: one, but for a batch it cuts
+/// ([`record_bodies`]).
+pub fn record_count(op: &Op) -> u64 {
+    if !matches!(op, Op::Batch { ops } if ops.len() > 1) {
+        return 1;
+    }
+    let mut n = 0u64;
+    match record_bodies(op, &mut |_| {
+        n = n.saturating_add(1);
+        Ok(())
+    }) {
+        Ok(()) => n,
+        // (an op that can't be written: the append refuses it)
+        Err(_) => 1,
+    }
+}
+
 /// Parse one log line (without the newline). `None` if it's malformed, the CRC doesn't match, or
 /// the op is one this version doesn't know (see [`Journal::open`]).
 pub fn decode_record(line: &str) -> Option<(u64, Op)> {

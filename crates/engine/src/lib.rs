@@ -797,6 +797,9 @@ pub struct Session {
     pub workflow: cmd::actions::Workflow,
     /// Ops applied since the last `drain_log` (for persistence).
     pending_log: Vec<Op>,
+    /// While a batch from another device is applied: the inverses of its changes ([`device_sync::store::receive`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    sync_undo: Option<Vec<Op>>,
     /// Ops handed to the catalog log so far (a running count): a command that saved its own changes while it ran
     /// (an import commits in batches) still waits for them to reach the disk before it reports success (#1359).
     logged_ops: u64,
@@ -1270,6 +1273,8 @@ impl Session {
             journal: Vec::new(),
             workflow: Default::default(),
             pending_log: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            sync_undo: None,
             logged_ops: 0,
             media: media::MediaCache::default(),
             clock: Box::new(|| "2026-09-30T12:00:00".to_string()),
@@ -1905,8 +1910,14 @@ impl Session {
     pub(crate) fn apply_system(&mut self, op: Op) -> Result<()> {
         op.check_recordable()?;
         let fwd = op.clone();
-        self.catalog.apply(op)?;
+        let inverse = self.catalog.apply(op)?;
         self.pending_log.push(fwd);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(undo) = &mut self.sync_undo {
+            undo.push(inverse);
+        }
+        #[cfg(target_arch = "wasm32")]
+        drop(inverse);
         Ok(())
     }
 
