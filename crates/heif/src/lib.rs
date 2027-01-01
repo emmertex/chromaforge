@@ -87,8 +87,8 @@ impl std::error::Error for Error {}
 
 const SEQUENCE: &str = "this file holds an image sequence; only HEIF still images can be opened";
 
-/// `heic-rs 0.1.1` only reconstructs 4:2:0 and monochrome.
-const CHROMA_422_444: &str = "4:2:2 and 4:4:4 HEIF images (as some Canon and Sony cameras write) can't be decoded yet";
+/// `heic-rs 0.2.1` decodes 4:2:2 and 4:4:4; this only rewords a failure to decode such a picture.
+const CHROMA_422_444: &str = "this 4:2:2 or 4:4:4 HEIF image could not be decoded; it may be damaged or use an unsupported HEVC feature";
 
 pub(crate) fn err(e: heic_rs::Error) -> Error {
     match e {
@@ -99,7 +99,7 @@ pub(crate) fn err(e: heic_rs::Error) -> Error {
     }
 }
 
-/// Turns `heic-rs` panics (e.g. `boxes.rs:130`, `recon.rs:70` in 0.1.1) into `Error::Malformed`.
+/// Turns `heic-rs` panics into `Error::Malformed`.
 fn guarded<T>(f: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| Err(Error::Malformed("the HEIF decoder failed on this file".into())))
 }
@@ -118,7 +118,7 @@ fn probe_unguarded(bytes: &[u8]) -> Result<Info, Error> {
     };
     let ctx = Context::open(bytes).map_err(open_error)?;
     let id = ctx.meta.primary;
-    // `heic-rs 0.1.4` rebuilds `iloc` method-2 items per extent; count visits before reconstructing.
+    // `heic-rs 0.2.1` rebuilds `iloc` method-2 items per extent; count visits before reconstructing.
     let mut visits = 0_usize;
     item_visits(&ctx, id, 0, &mut visits)?;
     // `heic_rs::probe` reads an item without `ispe` from its parameter sets
@@ -142,7 +142,7 @@ fn probe_unguarded(bytes: &[u8]) -> Result<Info, Error> {
         item_visits(&ctx, item, 0, &mut visits)?;
     }
     // A `dimg` listing may name the same tile more than once, and reconstructable items are
-    // moreover rebuilt for every extent that references them in heic-rs 0.1.4. For the size
+    // moreover rebuilt for every extent that references them in heic-rs 0.2.1. For the size
     // check each unique item counts once: the total reconstruction (all of it assembled from
     // `bytes` by heic-rs) is held below one copy of the file, above which a repeat or chain
     // wants more bytes than exist. Order doesn't matter here: this only checks that every
@@ -363,11 +363,11 @@ const GRID_BUDGET: u64 = 2;
 /// most one of each, so anything approaching this is a reordered or hostile association list.
 const MAX_TRANSFORMS: usize = 12;
 
-/// H.265 max parameter sets per id (16 VPS, 16 SPS, 64 PPS); `heic-rs 0.1.4` scans linearly on replace.
+/// H.265 max parameter sets per id (16 VPS, 16 SPS, 64 PPS); `heic-rs 0.2.1` scans linearly on replace.
 const MAX_PARAMETER_SETS: usize = 16 + 16 + 64;
 /// Highest `pps_pic_parameter_set_id` H.265 allows (7.4.3.3.1).
 const MAX_PPS_ID: u32 = 63;
-/// H.265 Table A.8 level 6–6.2 tile limits; `heic-rs 0.1.4` builds tile tables in O(blocks * tiles).
+/// H.265 Table A.8 level 6 to 6.2 tile limits; `heic-rs 0.2.1` builds tile tables in O(blocks * tiles).
 const MAX_TILE_COLS: u32 = 20;
 const MAX_TILE_ROWS: u32 = 22;
 
@@ -513,7 +513,7 @@ mod tests_synthetic;
 mod tests {
     use super::*;
 
-    /// Regression: malformed box caused OOB slice in `heic-rs 0.1.1` (`boxes.rs:130`).
+    /// Regression: a malformed box that once caused an out-of-bounds slice in `heic-rs`.
     const HEIC_RS_BOX_PANIC: [u8; 72] = [
         0x00, 0x00, 0x00, 0x24, 0x66, 0x74, 0x79, 0x70, 0x68, 0x65, 0x69, 0x63, 0x00, 0x00, 0x00, 0x00, 0x6d, 0x69, 0x66, 0x31, 0x4d, 0x69, 0x50,
         0x72, 0x6d, 0x69, 0x61, 0x66, 0x4d, 0x69, 0x48, 0x42, 0x72, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x6d, 0x65, 0x74, 0x61, 0x00, 0x00,
