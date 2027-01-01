@@ -1198,6 +1198,7 @@ fn everything(saturation: f64, flip: i64) -> CaptureOneDevelop {
         film_curve_own: true,
         film_curve_default: Some("Example-Other".into()),
         not_imported: vec!["LCC".into()],
+        unreadable: false,
     }
 }
 

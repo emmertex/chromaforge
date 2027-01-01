@@ -259,9 +259,10 @@ fn develop_read_says_whether_the_layers_were_read_whole() {
     let bad_variant = read_whole(&layers(vec![ok.clone(), merged(layer(2, 17, 7, json!({})), json!({"ZVARIANT": "seven"}))]));
     assert!(!bad_variant.develop_read);
 
-    // Levels that can't be read are not Levels at rest
+    // Levels that can't be read are not Levels at rest: that variant says so, the others were read whole
     let unreadable = read_whole(&layers(vec![ok.clone(), layer(2, 17, 7, json!({"ZLEVELSSHADOW": "dark"}))]));
-    assert!(!unreadable.develop_read);
+    assert!(unreadable.develop_read);
+    assert!(unreadable.photos.iter().any(|p| p.capture_one.as_deref().is_some_and(|d| d.unreadable)));
     assert!(says(&unreadable.warnings, "Capture One Levels: values could not be read"), "{:?}", unreadable.warnings);
 
     // a column by another name reads as unset

@@ -835,9 +835,9 @@ fn capture_one_settings(
     let p = &mut m.photo;
     // Update Existing takes the catalog's settings, so one put back to its default in Capture One since the last import
     // goes back here too: a catalog says nothing of a setting at its default. What only the app has (masks, retouching)
-    // stays. Not when the settings could not all be read, where saying nothing means nothing.
+    // stays. Not when the layers, or a value of this variant's, could not be read: saying nothing then means nothing.
     let mut reset = false;
-    if ctx.update_existing && !fresh && ctx.develop_read {
+    if ctx.update_existing && !fresh && ctx.develop_read && !c1.unreadable {
         let back = crate::capture_one_develop::reset_to_baseline(&p.develop, &p.import_defaults());
         reset = back != *p.develop;
         p.develop = Arc::new(back);

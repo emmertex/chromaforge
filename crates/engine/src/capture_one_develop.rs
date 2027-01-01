@@ -123,6 +123,10 @@ pub struct CaptureOneDevelop {
     /// The settings the variant uses that this import doesn't bring across (names as Capture One shows them).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub not_imported: Vec<String>,
+    /// Whether a setting this import writes holds a value it couldn't read or place. Such a setting is not one at its
+    /// default, so Update Existing takes nothing back on this variant.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unreadable: bool,
 }
 
 /// A white balance as Kelvin and tint, with the as-shot white it is measured against, both through the
@@ -612,6 +616,7 @@ pub(crate) fn develop_of(layers: &Layers, size: [f64; 2], camera: (&str, &str)) 
             Some(ev) => d.exposure = Some(ev).filter(|e| exposure_is_set(*e)),
             None => {
                 not_imported.insert("Exposure (unreadable values)", ());
+                d.unreadable = true;
             }
         }
     }
@@ -625,6 +630,7 @@ pub(crate) fn develop_of(layers: &Layers, size: [f64; 2], camera: (&str, &str)) 
     let turn_unreadable = camera_turn == Some(None) || own_turn == Some(None);
     if turn_unreadable {
         not_imported.insert("Rotation (unreadable values)", ());
+        d.unreadable = true;
     }
     if let Some(v) = layers.changed("ZFLIP") {
         match number_of(v) {
@@ -633,19 +639,22 @@ pub(crate) fn develop_of(layers: &Layers, size: [f64; 2], camera: (&str, &str)) 
             Some(2.0) => d.flip = Some(2),
             _ => {
                 not_imported.insert("Flip (unreadable values)", ());
+                d.unreadable = true;
             }
         }
     }
     // (an empty text is no crop)
     if let Some(v) = layers.own("ZCROP").filter(|v| v.as_str().is_none_or(|s| !s.trim().is_empty())) {
         d.crop = crop_of(v);
+        let sized = size.iter().all(|x| x.is_finite() && *x > 0.0);
+        d.unreadable |= d.crop.is_none() || turn_unreadable || !sized;
         if d.crop.is_none() {
             not_imported.insert("Crop (unreadable values)", ());
         } else if turn_unreadable {
             // the crop is placed on the turned picture: without the turn it would land somewhere else
             d.crop = None;
             not_imported.insert("Crop (rotation unreadable)", ());
-        } else if !size.iter().all(|x| x.is_finite() && *x > 0.0) {
+        } else if !sized {
             // the crop is in pixels of the stored image: without its size there is no rectangle
             not_imported.insert("Crop (image size unknown)", ());
         }
@@ -668,12 +677,14 @@ pub(crate) fn develop_of(layers: &Layers, size: [f64; 2], camera: (&str, &str)) 
             }
             None => {
                 not_imported.insert("White Balance (unreadable values)", ());
+                d.unreadable = true;
             }
         }
     }
     // the columns brought across: never reported
     let mut handled: HashSet<&str> = HashSet::new();
     for s in SLIDERS {
+        d.unreadable |= layers.effective(s.column).is_some_and(|v| number_of(v).is_none());
         if let Some(v) = layers.effective(s.column).and_then(number_of) {
             if slider_is_set(v) {
                 match (v < 0.0, s.positive) {
@@ -692,6 +703,7 @@ pub(crate) fn develop_of(layers: &Layers, size: [f64; 2], camera: (&str, &str)) 
         }
     }
     // Saturation: what it becomes depends on the file ([`partial_for`]), so the value is kept as stored
+    d.unreadable |= layers.effective("ZSATURATION").is_some_and(|v| number_of(v).is_none());
     if let Some(v) = layers.effective("ZSATURATION").and_then(number_of) {
         d.saturation = Some(v.clamp(-100.0, 100.0)).filter(|v| slider_is_set(*v));
         handled.insert("ZSATURATION");
@@ -714,6 +726,9 @@ pub(crate) fn develop_of(layers: &Layers, size: [f64; 2], camera: (&str, &str)) 
         handled.insert("ZFILMCURVE");
     }
     for (column, channel) in CURVES {
+        // (an empty text is no curve)
+        let stored = layers.changed(column).filter(|v| v.as_str().is_none_or(|s| !s.trim().is_empty()));
+        d.unreadable |= stored.is_some_and(|v| curve_of(v).is_none());
         if let Some(points) = layers.changed(column).and_then(curve_of) {
             if !points.is_empty() {
                 d.curves.insert((*channel).to_string(), points);
@@ -728,6 +743,8 @@ pub(crate) fn develop_of(layers: &Layers, size: [f64; 2], camera: (&str, &str)) 
         None => d.levels_unreadable = true,
     }
     handled.extend(LEVELS);
+    // (which of two adjustment layers counts isn't known, so what one leaves at its default says nothing)
+    d.unreadable |= d.levels_unreadable || d.film_curve_unreadable || layers.extra_adjustment;
     d.levels_too_close = d.levels.values().any(|[black, _, white, ..]| (white - black).abs() < lcc_develop::LEVELS_MIN_GAP);
     let columns: HashSet<&String> = layers.adjustment.keys().chain(layers.styles.iter().flat_map(|(_, s)| s.keys())).collect();
     for column in columns {

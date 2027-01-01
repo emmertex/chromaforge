@@ -618,8 +618,8 @@ fn read_opened(db_path: &Path, reader: &Reader, guard: &SourceGuard, cancel: &At
     let layers_unread = !layer_notes.is_empty();
     notes.extend(layer_notes);
     let layer_columns = missing_columns(LAYERS, &layer_table.columns.iter().map(String::as_str).collect());
-    // (also turned off below by a variant with a value that couldn't be read)
-    let mut develop_read =
+    // (a single variant with a value that couldn't be read says so itself: `CaptureOneDevelop::unreadable`)
+    let develop_read =
         layer_table.rows && layers_named && !layers_unread && !entities_unread && layer_table.unreadable == 0 && layer_columns.is_empty();
     absent_columns.extend(layer_columns);
     done.fetch_add(1, Ordering::Relaxed);
@@ -848,9 +848,7 @@ fn read_opened(db_path: &Path, reader: &Reader, guard: &SourceGuard, cancel: &At
             let develop = layers
                 .get(&variant_pk)
                 .map(|l| crate::capture_one_develop::develop_of(l, [width as f64, height as f64], (camera_make, camera_model)))
-                .filter(|d| !d.is_empty() || !d.not_imported.is_empty() || d.levels_unreadable || d.film_curve_unreadable);
-            // a setting left out because its value couldn't be read is not a setting at its default
-            develop_read &= !develop.as_ref().is_some_and(|d| d.levels_unreadable || d.film_curve_unreadable);
+                .filter(|d| !d.is_empty() || !d.not_imported.is_empty() || d.unreadable);
             for tool in develop.iter().flat_map(|d| &d.not_imported) {
                 let count = not_imported.entry(tool.clone()).or_default();
                 *count = count.saturating_add(1);
@@ -1471,6 +1469,109 @@ mod tests {
             l.extend(v.clone());
         }
         l
+    }
+
+    /// Update Existing takes back a setting put to its default in Capture One since the last import, but not one whose
+    /// value merely can't be read, and not what only the app has.
+    #[test]
+    fn update_existing_takes_back_settings_reset_in_capture_one() {
+        let dir = lcc_testkit::TempDir::new("c1-update-reset");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("Test.cocatalogdb");
+        let defaults = json!({"ZEXPOSURE": 0, "ZBRIGHTNESS": 0, "ZFLIP": 0});
+        let catalog = |seven: Value, eight: Value| {
+            develop_catalog(vec![
+                layer(1, 18, 7, defaults.clone()),
+                layer(2, 17, 7, seven),
+                layer(5, 18, 8, defaults.clone()),
+                layer(6, 17, 8, eight),
+            ])
+        };
+        let edited = json!({"ZEXPOSURE": 1.0, "ZBRIGHTNESS": 10, "ZCROP": "3000;2000;2000;3000"});
+        std::fs::write(&db, catalog(edited.clone(), edited)).unwrap();
+        let mut s = crate::Session::new();
+        crate::lightroom_catalog::import(&mut s, &db, false).unwrap();
+        let find = |s: &crate::Session, name: &str| s.catalog.photos().find(|p| p.file_name == name).unwrap().clone();
+        // something only the app has
+        let a = find(&s, "a.NEF");
+        let mut mine = (*a.develop).clone();
+        mine.light.contrast = 11.0;
+        let edit = lcc_catalog::Op::SetDevelop { id: a.id, settings: std::sync::Arc::new(mine), label: "Edit".into(), edited: None };
+        s.commit("Edit", edit).unwrap();
+        // in Capture One since: a's exposure and crop reset and its brightness changed; b's exposure can't be read
+        std::fs::write(&db, catalog(json!({"ZBRIGHTNESS": 15}), json!({"ZEXPOSURE": "bright"}))).unwrap();
+        crate::lightroom_catalog::import(&mut s, &db, true).unwrap();
+        let (a, b) = (find(&s, "a.NEF"), find(&s, "b.NEF"));
+        assert_eq!((a.develop.light.exposure, a.develop.light.brightness), (0.0, 30.0));
+        assert_eq!(a.develop.crop.geometry, a.import_defaults().crop.geometry);
+        assert_eq!(a.develop.light.contrast, 11.0, "an edit made here stays");
+        assert_eq!((b.develop.light.exposure, b.develop.light.brightness), (1.0, 20.0), "nothing is taken back where a value can't be read");
+        // reset altogether
+        std::fs::write(&db, catalog(json!({}), json!({}))).unwrap();
+        crate::lightroom_catalog::import(&mut s, &db, true).unwrap();
+        let (a, b) = (find(&s, "a.NEF"), find(&s, "b.NEF"));
+        assert_eq!((a.develop.light.brightness, a.develop.light.contrast), (0.0, 11.0));
+        assert_eq!(*b.develop, b.import_defaults(), "a variant with no settings left goes back whole");
+    }
+
+    /// The app asks to read originals later; a Capture One import reads them with the import all the same, so the
+    /// desktop and the command line end up with the same photos.
+    #[test]
+    fn asking_to_read_originals_later_imports_a_capture_one_catalog_the_same() {
+        let dir = lcc_testkit::TempDir::new("c1-read-later");
+        std::fs::create_dir_all(dir.join("Originals")).unwrap();
+        std::fs::write(dir.join("Originals/a.NEF"), b"raw").unwrap();
+        let db = dir.join("Test.cocatalogdb");
+        std::fs::write(
+            &db,
+            sqlite(&[
+                ("ZPATHLOCATION", vec![json!({"Z_PK": 1, "ZISRELATIVE": 1, "ZRELATIVEPATH": "./Originals"})]),
+                ("ZIMAGE", vec![json!({"Z_PK": 1, "ZIMAGEFILENAME": "a.NEF", "ZIMAGELOCATION": 1, "ZWIDTH": 6000, "ZHEIGHT": 4000})]),
+                (
+                    "ZVARIANT",
+                    vec![json!({"Z_PK": 7, "ZIMAGE": 1, "ZVARIANTUUID": "a"}), json!({"Z_PK": 8, "ZIMAGE": 1, "ZINDEX": 1, "ZVARIANTUUID": "a2"})],
+                ),
+                ("ZENTITIES", vec![json!({"Z_ENT": 17, "ZNAME": "VariantAdjustmentLayer"}), json!({"Z_ENT": 18, "ZNAME": "VariantDefaultLayer"})]),
+                (
+                    "ZVARIANTLAYER",
+                    vec![
+                        layer(1, 18, 7, json!({"ZWHITEBALANCE": "2.000;1.000;1.500"})),
+                        layer(2, 17, 7, json!({"ZWHITEBALANCE": "2.300;1.000;1.300"})),
+                        layer(3, 18, 8, json!({})),
+                    ],
+                ),
+            ]),
+        )
+        .unwrap();
+        let run = |later: bool| {
+            let mut s = crate::Session::new().with_fs();
+            s.media.file_probe = Some(std::sync::Arc::new(|_: &str| {
+                Ok(crate::media::ProbeInfo {
+                    format: "NEF".into(),
+                    kind: lcc_catalog::MediaKind::Raw,
+                    width: 6000,
+                    height: 4000,
+                    file_size: 3,
+                    content_hash: Some("a".into()),
+                    captured: Some("2001-02-03T04:05:06".into()),
+                    as_shot_wb: Some((4200.0, 20.0)),
+                    meta: lcc_catalog::Meta { aperture: Some(2.8), focal_mm: Some(50.0), ..Default::default() },
+                    ..Default::default()
+                })
+            }));
+            crate::lightroom_catalog::import_with(&mut s, &db, false, later).unwrap();
+            let mut photos: Vec<_> = s
+                .catalog
+                .photos()
+                .map(|p| (p.copy_of.is_some(), p.captured.clone(), p.meta.aperture, p.as_shot_wb, serde_json::to_string(&p.develop.wb).unwrap()))
+                .collect();
+            photos.sort_by_key(|p| p.0);
+            photos
+        };
+        let (command, desktop) = (run(false), run(true));
+        assert_eq!(command.len(), 2);
+        assert_eq!(desktop, command);
+        assert!(desktop.iter().all(|p| p.1.as_deref() == Some("2001-02-03T04:05:06") && p.2 == Some(2.8) && p.3 == Some((4200.0, 20.0))), "{desktop:?}");
     }
 
     /// End to end through the import job: a variant's exposure, crop and quarter turn land in its settings, dated at
