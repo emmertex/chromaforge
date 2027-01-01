@@ -1330,14 +1330,9 @@ pub(crate) fn read_settings(dir: &Path) -> Settings {
     read_capped(&dir.join("settings.json"), 4096).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
 
-/// Write a file next to its final name and rename it into place.
+/// Replace a settings or record file: the catalog's atomic, synced write, with the path in the error.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let part = path.with_extension("part");
-    std::fs::write(&part, bytes).map_err(|e| format!("could not write {}: {e}", path.display()))?;
-    std::fs::rename(&part, path).map_err(|e| {
-        let _ = std::fs::remove_file(&part);
-        format!("could not write {}: {e}", path.display())
-    })
+    lcc_catalog::safe_file::write_atomic(path, bytes).map_err(|e| format!("could not write {}: {e}", path.display()))
 }
 
 pub(crate) fn write_settings(dir: &Path, st: &Settings) -> Result<(), String> {
@@ -3630,6 +3625,21 @@ mod finite_input_tests {
 #[cfg(test)]
 mod tests_hostile_reads {
     use super::*;
+
+    /// The write goes through a temporary file of its own name, and a file at `<name>.part` is left as it is.
+    #[cfg(unix)]
+    #[test]
+    fn a_settings_write_leaves_what_is_at_the_part_name_alone() {
+        let dir = lcc_testkit::TempDir::new("lc-denoise-write");
+        let (file, other) = (dir.join("settings.json"), dir.join("other"));
+        std::fs::write(&file, b"old").unwrap();
+        std::fs::write(&other, b"not ours").unwrap();
+        std::os::unix::fs::symlink(&other, dir.join("settings.part")).unwrap();
+        write_atomic(&file, b"new").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"new");
+        assert_eq!(std::fs::read(&other).unwrap(), b"not ours");
+        assert!(write_atomic(&dir.join("no-folder").join("f.json"), b"x").unwrap_err().contains("could not write"));
+    }
 
     #[test]
     fn a_denoise_settings_or_manifest_file_is_read_to_its_cap_and_a_fifo_is_not_opened() {
