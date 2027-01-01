@@ -3926,6 +3926,64 @@ fn a_photo_pointed_at_its_file_from_before_a_write_still_knows_the_written_one()
     assert_eq!(s.catalog.photo(id).unwrap().content_hash, Some(bytes_hash(&written)));
 }
 
+/// Taking back Locate after the other file was written: the photo's record is that of the file it points at again, so what
+/// that one says is not the newer side, and the change it does not have waits.
+#[test]
+fn undoing_locate_after_a_write_takes_no_value_of_the_first_file_for_newer() {
+    for other in [false, true] {
+        for first_is_there in [true, false] {
+            let tag = format!("undo-locate-{other}-{first_is_there}");
+            let (src, first, mut s, id) = imported(&tag, Some(&packet(2, "Before")), None);
+            assert_eq!(state(&check(&mut s)), "inSync");
+            edit(&mut s, id, |m| m.title = "After, and longer".into());
+            let there = src.join("there.jpg");
+            if other {
+                jpeg(&there, Some(&packet(2, "Somebody else's")), None);
+            } else {
+                std::fs::write(&there, with_segment(&std::fs::read(&first).unwrap(), 0xfe, b"a copy")).unwrap();
+            }
+            s.execute("photo.relink", &json!({"id": id.0, "path": there.to_string_lossy()})).unwrap();
+            let r = write(&mut s, json!({"confirm": true, "overwrite": true}));
+            assert_eq!(r["written"].as_u64(), Some(1), "{tag}: {r}");
+            let away = src.join("away.jpg");
+            if !first_is_there {
+                std::fs::rename(&first, &away).unwrap();
+            }
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(path_of(&s, id), first, "{tag}");
+            if !first_is_there {
+                std::fs::rename(&away, &first).unwrap();
+            }
+            let (stands, pending) = status(&mut s, id);
+            assert_eq!((stands.as_str(), pending), ("catalogNewer", true), "{tag}");
+            assert_eq!(title_after_a_sync(&mut s, id), "After, and longer", "{tag}");
+            assert_eq!(stated(&first).title.as_deref(), Some("After, and longer"), "{tag}");
+            // and once more through Redo: the other file has what was written into it
+            s.execute("edit.redo", &json!({})).unwrap();
+            assert_eq!(path_of(&s, id), there, "{tag}");
+            assert_eq!(state(&check(&mut s)), "inSync", "{tag}");
+        }
+    }
+}
+
+/// A record made after the photo was pointed at another file goes when that is taken back and the first file is not there.
+#[test]
+fn undoing_locate_keeps_nothing_of_the_other_file_for_a_first_one_that_is_gone() {
+    let (src, first, mut s, id) = imported("undo-locate-unrecorded", Some(&packet(2, "Before")), None);
+    edit(&mut s, id, |m| m.title = "There".into());
+    let there = src.join("there.jpg");
+    jpeg(&there, Some(&packet(2, "There")), None);
+    s.execute("photo.relink", &json!({"id": id.0, "path": there.to_string_lossy()})).unwrap();
+    // the record is made now, of the file there, which the catalog agrees with
+    assert_eq!(state(&check(&mut s)), "inSync");
+    let away = src.join("away.jpg");
+    std::fs::rename(&first, &away).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    std::fs::rename(&away, &first).unwrap();
+    let r = check(&mut s);
+    assert_ne!(state(&r), "fileNewer", "{r}");
+}
+
 /// Two records of one file: a write touches the file once, says why not for the other, and both records describe the new
 /// file.
 #[test]

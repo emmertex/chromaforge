@@ -67,7 +67,7 @@ pub(crate) fn repoint_ops(cat: &Catalog, id: PhotoId, path: &str, hash: Option<&
     if let Some(hash) = hash.map(crate::sync::base_hash) {
         // (the same file in another place)
         if p.content_hash.as_deref().map(crate::sync::base_hash) == Some(hash) {
-            return ops;
+            return crate::embedded_sync::keep_record_op(p).into_iter().collect();
         }
         ops.extend(crate::import::other_content_op(cat, id, path, hash));
     }
@@ -416,7 +416,8 @@ pub fn plan_find_missing_until(candidates: &[FindCandidate], folder: &str, stopp
             match pass {
                 // 1. same name and size, confirmed by the content hash
                 Pass::SameName => {
-                    hit = hash.and_then(|h| named(&owners).into_iter().find(|f| hash_of(f).as_deref() == Some(h))).map(|f| (f.clone(), MatchBy::Name));
+                    hit =
+                        hash.and_then(|h| named(&owners).into_iter().find(|f| hash_of(f).as_deref() == Some(h))).map(|f| (f.clone(), MatchBy::Name));
                 }
                 // 2. renamed: same content, and same size when one is on record
                 Pass::Renamed => {
@@ -452,7 +453,8 @@ pub fn plan_find_missing_until(candidates: &[FindCandidate], folder: &str, stopp
                         .map(|f| (f.clone(), MatchBy::Name));
                     if hit.is_none() {
                         let near = |f: &&String| size == 0 || size_of(f).is_some_and(|n| n.abs_diff(size) <= lcc_meta::MAX_LENGTH_CHANGE);
-                        hit = files.iter().filter(free).filter(near).find(|f| hash_of(f).as_deref() == Some(h)).map(|f| (f.clone(), MatchBy::Content));
+                        hit =
+                            files.iter().filter(free).filter(near).find(|f| hash_of(f).as_deref() == Some(h)).map(|f| (f.clone(), MatchBy::Content));
                     }
                 }
                 // 4. same name and size only (no hash, or the file was edited in place): one candidate

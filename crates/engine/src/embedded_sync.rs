@@ -488,7 +488,9 @@ fn colour_named(labels: &LabelNames, file: &EmbeddedSnapshot) -> Option<String> 
 
 /// The op that brings photo `p`'s record of how its metadata stood to its file's along when the photo is pointed at the
 /// file at `path`, which may be another one: an older copy, a backup ([`EmbeddedStamp::repointed`]). Only the header is
-/// read, and only where the record has a half of the file's to check. `None` when the record stays as it is.
+/// read, and only where the record has a half of the file's to check. `None` for a photo without a record. The op is
+/// there also when the record stays as it is: the step that points the photo elsewhere then holds the record, and taking
+/// it back brings that back, whatever the other file was found or made to say meanwhile.
 pub(crate) fn repoint_op(cat: &Catalog, p: &Photo, path: &str) -> Option<Op> {
     let old = p.embedded.as_ref()?;
     let labels = cat.label_names();
@@ -502,7 +504,13 @@ pub(crate) fn repoint_op(cat: &Catalog, p: &Photo, path: &str) -> Option<Op> {
         .map(|file| file.snapshot);
     let named = file.as_ref().and_then(|file| colour_named(&labels, file));
     let stamp = old.repointed(&cat.embedded_snapshot(p), file.as_ref(), named.as_deref());
-    (stamp != *old).then_some(Op::SetEmbeddedStamp { id: p.id, stamp: Some(stamp) })
+    Some(Op::SetEmbeddedStamp { id: p.id, stamp: Some(stamp) })
+}
+
+/// The op that puts photo `p`'s record into a step that points it at the file it has already, by content: see
+/// [`repoint_op`].
+pub(crate) fn keep_record_op(p: &Photo) -> Option<Op> {
+    p.embedded.as_ref().map(|stamp| Op::SetEmbeddedStamp { id: p.id, stamp: Some(stamp.clone()) })
 }
 
 /// Whether `name` is the label text the photo's file held at its baseline, or where only the catalog's half of one is
@@ -1347,8 +1355,28 @@ fn record(s: &mut Session, p: &Photo, stamp: EmbeddedStamp) {
 /// newer side after an Undo, where it is the catalog that moved. The steps keep their values.
 fn forget_older_stamps(s: &mut Session, id: PhotoId) {
     for step in s.undo.iter_mut().chain(s.redo.iter_mut()) {
-        drop_stamps(&mut step.op, id, 0);
+        // (a step that points the photo at another file holds that file's record, which was not written: taking the
+        // step brings it back, and it is checked against the file then, `Session::recheck_repointed`)
+        if !relinked(&step.op).contains(&id) {
+            drop_stamps(&mut step.op, id, 0);
+        }
     }
+}
+
+/// The photos the step `op` points at a file.
+fn relinked(op: &Op) -> std::collections::BTreeSet<PhotoId> {
+    let mut ids = std::collections::BTreeSet::new();
+    let mut pending = vec![op];
+    while let Some(op) = pending.pop() {
+        match op {
+            Op::Relink { id, .. } => {
+                ids.insert(*id);
+            }
+            Op::Batch { ops } => pending.extend(ops),
+            _ => {}
+        }
+    }
+    ids
 }
 
 /// The stamps of photo `id` in the batch `op` (`depth` bounds nested batches; a step holds one only in a batch, with
@@ -2704,6 +2732,41 @@ impl Session {
             && let Some(rest) = job.park()
         {
             self.embedded_run.late.push(rest);
+        }
+    }
+
+    /// After an undo or redo, `applied`, that pointed photos at other files: each one's record of how its metadata stood is
+    /// checked against the file it names now ([`repoint_op`]). The step may hold a record from before the file was written,
+    /// or none, while the photo has one of the other file. A file that is not there leaves a record the step brought back.
+    pub(crate) fn recheck_repointed(&mut self, applied: &Op) {
+        let ids = relinked(applied);
+        if ids.is_empty() {
+            return;
+        }
+        let mut restored = std::collections::HashSet::new();
+        let mut pending = vec![applied];
+        while let Some(op) = pending.pop() {
+            match op {
+                Op::SetEmbeddedStamp { id, .. } => {
+                    restored.insert(*id);
+                }
+                Op::Batch { ops } => pending.extend(ops),
+                _ => {}
+            }
+        }
+        for id in ids {
+            let Some(photo) = self.catalog.photo(id).cloned() else { continue };
+            let Some(path) = crate::sidecar::file_path(&photo) else { continue };
+            if restored.contains(&id) && !Path::new(path).exists() {
+                continue;
+            }
+            let Some(op) = repoint_op(&self.catalog, &photo, path) else { continue };
+            if matches!(&op, Op::SetEmbeddedStamp { stamp, .. } if *stamp == photo.embedded) {
+                continue;
+            }
+            if let Err(e) = self.apply_system(op) {
+                log::warn!("photo {}: the record of its image file's metadata was not checked again: {e}", id.0);
+            }
         }
     }
 

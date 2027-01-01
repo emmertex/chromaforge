@@ -2110,6 +2110,9 @@ impl Session {
         // AI masks still computing for what was undone stop
         self.segmenter.cancel_recompute(single_photo(&e.op, 0));
         self.pending_log.push(e.op);
+        if e.folder.is_none() {
+            self.recheck_repointed(&applied);
+        }
         self.redo.push(UndoEntry {
             label: e.label.clone(),
             op: redo,
@@ -2168,6 +2171,9 @@ impl Session {
             self.want_missing_masks(id);
         }
         self.pending_log.push(e.op);
+        if e.folder.is_none() {
+            self.recheck_repointed(&applied);
+        }
         self.undo.push(UndoEntry {
             label: e.label.clone(),
             op: undo,
