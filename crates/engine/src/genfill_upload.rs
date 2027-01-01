@@ -434,7 +434,7 @@ mod tests {
                 let turned = if orientation.swaps_axes() { (p.tile.send.1, p.tile.send.0) } else { p.tile.send };
                 assert_eq!(up.size, turned);
                 if lim.sizes.is_empty() {
-                    assert!(up.size.0 % 16 == 0 && up.size.1 % 16 == 0, "{:?}", up.size);
+                    assert!(up.size.0.is_multiple_of(16) && up.size.1.is_multiple_of(16), "{:?}", up.size);
                 }
                 let echo = lcc_genfill::cloud::Image { width: up.size.0, height: up.size.1, rgb: up.rgb.clone() };
                 let back = receive(&echo, up.neutral, &p.tile, scrub.turn()).unwrap();
@@ -509,7 +509,7 @@ mod tests {
                     assert_eq!(area, rect);
                     assert_eq!(sent_red(&up.rgb), 0, "object at {object:?}");
                 }
-                assert!(up.send.0 % 16 == 0 && up.send.1 % 16 == 0, "{:?}", up.send);
+                assert!(up.send.0.is_multiple_of(16) && up.send.1.is_multiple_of(16), "{:?}", up.send);
                 let echo = lcc_genfill::cloud::Image { width: up.send.0, height: up.send.1, rgb: up.rgb.clone() };
                 crate::expand::edge_finish(&up, &echo, "bfl").unwrap();
             }
