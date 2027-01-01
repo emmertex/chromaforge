@@ -1548,7 +1548,9 @@ impl Work {
         };
         let catalog = self.catalog.clone();
         let prints = catalog.prints();
-        let stamp = EmbeddedStamp::observed(p.embedded.as_ref(), &catalog, &file.snapshot);
+        // (a colour's own name and the label set's name for it say the same)
+        let named = self.labels.label(&file.snapshot.label).map(|colour| self.labels.name(colour));
+        let stamp = EmbeddedStamp::observed_named(p.embedded.as_ref(), &catalog, &file.snapshot, named.as_deref());
         let state = stamp.state(&prints, how.mask);
         let differing = prints
             .iter()

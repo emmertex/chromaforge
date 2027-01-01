@@ -582,3 +582,32 @@ fn the_prints_are_the_stored_ones() {
     // what a refusal is kept by, for all categories and for the default choice of them
     assert_eq!((embedded_fold(&full, EMBEDDED_ALL), embedded_fold(&full, 0x01fb)), (1491180123756790876, 5016481009936145779));
 }
+
+/// A file that says "Red" where the label set calls red "Urgent" agrees with a catalog that says "urgent".
+#[test]
+fn a_colours_own_name_and_the_label_sets_name_for_it_agree() {
+    let label = |name: &str| EmbeddedSnapshot { label: name.into(), ..Default::default() }.canonical();
+    let state = |stamp: &EmbeddedStamp, now: &str| stamp.category(LABEL, label(now).prints()[LABEL]);
+    let observed =
+        |old: Option<&EmbeddedStamp>, catalog: &str, named: Option<&str>| EmbeddedStamp::observed_named(old, &label(catalog), &label("Red"), named);
+    // no baseline yet: the two names are one value, and each side keeps its own spelling
+    let agreed = observed(None, "urgent", Some("Urgent"));
+    assert_eq!(state(&agreed, "urgent"), EmbeddedCategoryState::Same);
+    assert_eq!(state(&agreed, "green"), EmbeddedCategoryState::CatalogNewer);
+    assert_eq!(observed(Some(&agreed), "urgent", Some("Urgent")), agreed, "a second look changes nothing");
+    // another colour in the catalog, or a text that stands for none: nothing to go by
+    for (catalog, named) in [("green", Some("Urgent")), ("urgent", None), ("", Some("Urgent"))] {
+        assert_eq!(state(&observed(None, catalog, named), catalog), EmbeddedCategoryState::Unknown, "{catalog:?} {named:?}");
+    }
+    // the catalog had that name at its provisional baseline and has moved since: the catalog's change
+    let imported = EmbeddedStamp::provisional(&label("urgent").prints());
+    let relabelled = observed(Some(&imported), "green", Some("Urgent"));
+    assert_eq!(state(&relabelled, "green"), EmbeddedCategoryState::CatalogNewer);
+    // it had another name then: nothing to go by
+    let other = EmbeddedStamp::provisional(&label("green").prints());
+    assert_eq!(state(&observed(Some(&other), "urgent", Some("Urgent")), "urgent"), EmbeddedCategoryState::Unknown);
+    // a baseline of both halves is not moved by it
+    let real = EmbeddedStamp { catalog: label("later").prints().to_vec(), file: label("red").prints().to_vec(), ..Default::default() };
+    let kept = observed(Some(&real), "urgent", Some("Urgent"));
+    assert_eq!((&kept.catalog, &kept.file), (&real.catalog, &real.file));
+}

@@ -337,17 +337,37 @@ impl EmbeddedStamp {
     /// baselines stay. `seen` = the file's prints (stored empty when equal to `file`). `problem` is cleared, `refused`
     /// kept.
     pub fn observed(old: Option<&EmbeddedStamp>, catalog: &EmbeddedSnapshot, file: &EmbeddedSnapshot) -> EmbeddedStamp {
+        EmbeddedStamp::observed_named(old, catalog, file, None)
+    }
+
+    /// [`EmbeddedStamp::observed`] where the file's label text stands for a colour the catalog calls `label_name` (a
+    /// file saying "Red" under a label set that names red "Urgent"): a catalog that has that name, or had it at its
+    /// provisional baseline, agreed with the file, whose text stays its half of the baseline. A category with both
+    /// halves is not touched by this.
+    pub fn observed_named(
+        old: Option<&EmbeddedStamp>,
+        catalog: &EmbeddedSnapshot,
+        file: &EmbeddedSnapshot,
+        label_name: Option<&str>,
+    ) -> EmbeddedStamp {
         let (catalog_now, file_now) = (catalog.prints(), file.prints());
+        let named = label_name.map(|name| {
+            let snapshot = EmbeddedSnapshot { label: name.to_string(), ..Default::default() }.canonical();
+            at(&snapshot.prints(), LABEL)
+        });
         let none: &[u64] = &[];
         let (old_catalog, old_file) = old.map_or((none, none), |o| (o.catalog.as_slice(), o.file.as_slice()));
         let mut base_catalog = Vec::with_capacity(catalog_now.len());
         let mut base_file = Vec::with_capacity(file_now.len());
         for (c, (now, seen)) in catalog_now.iter().zip(file_now.iter()).enumerate() {
             let (was_catalog, was_file) = (at(old_catalog, c), at(old_file, c));
+            let alias = named.filter(|_| c == LABEL);
             let (bc, bf) = if catalog.same(file, c) {
                 (*now, *seen)
-            } else if was_catalog != 0 && was_file == 0 && was_catalog == *seen {
+            } else if was_catalog != 0 && was_file == 0 && (was_catalog == *seen || alias == Some(was_catalog)) {
                 (was_catalog, *seen)
+            } else if was_catalog == 0 && was_file == 0 && alias == Some(*now) {
+                (*now, *seen)
             } else {
                 (was_catalog, was_file)
             };

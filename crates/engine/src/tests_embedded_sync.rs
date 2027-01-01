@@ -4036,3 +4036,68 @@ fn a_write_preview_says_what_the_write_would_refuse() {
         assert_eq!(listing(file.parent().unwrap()), ["photo.jpg"]);
     }
 }
+
+// ---- a label under its colour's name ----
+
+/// Names red "Urgent" in the catalog's label set.
+fn red_is_urgent(s: &mut Session) {
+    s.execute("label.setNames", &json!({"names": {"red": "Urgent"}})).unwrap();
+}
+
+/// A JPEG whose packet says `xmp:Label` `name`.
+fn labelled(name: &str) -> String {
+    lcc_meta::write_xmp(&lcc_meta::Metadata { label: Some(name.into()), title: Some("L".into()), ..Default::default() }, None)
+}
+
+/// A session whose label set names red "Urgent", with a JPEG labelled "Red" imported afterwards.
+fn urgent_photo(tag: &str, lazy: bool) -> (lcc_testkit::TempDir, PathBuf, Session, PhotoId) {
+    let src = temp_dir(&format!("emb-{tag}"));
+    let file = src.join("photo.jpg");
+    jpeg(&file, Some(&labelled("Red")), None);
+    let mut s = Session::new().with_fs();
+    red_is_urgent(&mut s);
+    if lazy {
+        turn_on(&mut s);
+    }
+    s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().label, Some(ColorLabel::Red), "the import reads the colour's name");
+    (src, file, s, id)
+}
+
+fn relabel(s: &mut Session, id: PhotoId, label: ColorLabel) {
+    s.commit("Label", Op::SetLabel { id, label: Some(label) }).unwrap();
+}
+
+#[test]
+fn a_label_under_its_colours_name_agrees_and_a_later_change_is_written() {
+    let (_src, file, mut s, id) = urgent_photo("alias", false);
+    let bytes = std::fs::read(&file).unwrap();
+    let r = check(&mut s);
+    assert_eq!((state(&r), &r["photos"][0]["changed"]), ("inSync", &json!([])), "{r}");
+    assert_eq!((status(&mut s, id), std::fs::read(&file).unwrap()), (("inSync".to_string(), false), bytes));
+    relabel(&mut s, id, ColorLabel::Green);
+    assert_eq!(status(&mut s, id), ("catalogNewer".to_string(), true));
+    let r = write_selected(&mut s);
+    assert_eq!((r["written"].as_u64(), stated(&file).label.as_deref()), (Some(1), Some("Green")), "{r}");
+}
+
+#[test]
+fn a_label_changed_before_the_first_look_is_written() {
+    let (_src, file, mut s, id) = urgent_photo("alias-lazy", true);
+    relabel(&mut s, id, ColorLabel::Green);
+    let r = flush(&mut s, json!({"confirm": true}));
+    assert_eq!((r["written"].as_u64(), stated(&file).label.as_deref()), (Some(1), Some("Green")), "{r}");
+}
+
+/// Renaming the label set after the two agreed is still the catalog's change.
+#[test]
+fn a_renamed_label_set_is_still_written_over_the_colours_name() {
+    let (_src, file, mut s, id) = urgent_photo("alias-rename", false);
+    assert_eq!(state(&check(&mut s)), "inSync");
+    s.execute("label.setNames", &json!({"names": {"red": "Hot"}})).unwrap();
+    assert_eq!(status(&mut s, id), ("catalogNewer".to_string(), true));
+    let r = write_selected(&mut s);
+    assert_eq!((r["written"].as_u64(), stated(&file).label.as_deref()), (Some(1), Some("Hot")), "{r}");
+}
