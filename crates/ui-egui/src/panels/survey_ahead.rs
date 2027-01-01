@@ -136,7 +136,8 @@ pub(crate) fn step(app: &mut LccApp, ctx: &egui::Context, photos: &[PhotoId]) {
         }
     }
     let free = app.survey_zoom.free_memory.map_or_else(lcc_engine::memory::free_memory, |read| read());
-    if lcc_engine::memory::under_pressure() || !spare(free, original_bytes(app, next), lcc_engine::memory::reserve_for_others()) {
+    let pressed = app.survey_zoom.under_pressure.map_or_else(lcc_engine::memory::under_pressure, |read| read());
+    if pressed || !spare(free, original_bytes(app, next), lcc_engine::memory::reserve_for_others()) {
         app.survey_zoom.ahead.halted = true;
         return;
     }
