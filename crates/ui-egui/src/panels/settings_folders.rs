@@ -19,7 +19,7 @@ pub fn folders(app: &mut LccApp) -> Value {
     let library = app.session.library.as_ref().map(|l| l.dir.display().to_string());
     out.push(entry("library", "Library", library, true, can_pick, false, lcc_brand::msgid("The open catalog: its records, previews and settings.")));
     let last = last_export_dir(app);
-    let export = last.clone().or_else(|| Some(crate::control::default_export_dir()).filter(|d| !d.is_empty()));
+    let export = last.clone().or_else(|| Some(crate::computer::export_dir(app)).filter(|d| !d.is_empty()));
     out.push(entry(
         "export",
         "Export",
@@ -100,7 +100,7 @@ pub fn folders(app: &mut LccApp) -> Value {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let dir = lcc_engine::config::config_dir().map(|d| d.display().to_string());
+        let dir = crate::computer::config_dir(app);
         let note = lcc_brand::env_var("CONFIG_DIR");
         out.push(entry(
             "settings",
@@ -150,7 +150,7 @@ pub fn export_folder(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     };
     app.session.last_export = Some(Value::Object(last));
     app.session.save_prefs().map_err(|e| format!("export folder not saved: {e}"))?;
-    let effective = dir.unwrap_or_else(crate::control::default_export_dir);
+    let effective = dir.unwrap_or_else(|| crate::computer::export_dir(app));
     // the Export module keeps its settings while the app runs: its Folder row follows (#1881)
     app.ui.export_module_folder = Some(effective.clone());
     Ok(json!({"dir": effective}))
