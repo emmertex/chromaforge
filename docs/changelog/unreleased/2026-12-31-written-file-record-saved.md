@@ -2,4 +2,4 @@
 
 - **Writing metadata into image files records each file as it goes:** an interrupted write no longer leaves files that the catalog does not know it wrote. (#2258)
   - Each file's new size, content hash and comparison record are saved before the next file is replaced. If the catalog cannot be saved, no more files are written.
-  - Closing or switching the library, quitting, and renaming or deleting files first take in the result of a file that is being replaced, waiting a few seconds for a slow drive.
+  - Closing or switching the library, quitting, renaming or deleting files, and removing or relocating a photo first take in the result of a file that is being replaced, waiting a few seconds for a slow drive.

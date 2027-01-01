@@ -2081,6 +2081,10 @@ impl Session {
         if e.view.is_some() {
             return Ok(self.take_view_step(e, true));
         }
+        if let Err(err) = self.record_embedded_write_before(&e.op) {
+            self.undo.push(e);
+            return Err(err);
+        }
         // a replaced camera profile's file goes back first (nothing else changes when that fails)
         let swapped = match e.profile.as_ref().map(|sw| chart_profiling::apply_swap(self, sw)) {
             Some(Err(err)) => {
@@ -2139,6 +2143,10 @@ impl Session {
         let mut e = self.redo.pop().ok_or_else(|| EngineError::Other("nothing to redo".into()))?;
         if e.view.is_some() {
             return Ok(self.take_view_step(e, false));
+        }
+        if let Err(err) = self.record_embedded_write_before(&e.op) {
+            self.redo.push(e);
+            return Err(err);
         }
         // a replaced camera profile's file goes back first (nothing else changes when that fails)
         let swapped = match e.profile.as_ref().map(|sw| chart_profiling::apply_swap(self, sw)) {

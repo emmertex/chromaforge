@@ -3984,6 +3984,78 @@ fn undoing_locate_keeps_nothing_of_the_other_file_for_a_first_one_that_is_gone()
     assert_ne!(state(&r), "fileNewer", "{r}");
 }
 
+/// Starts a write of a changed title in the background and holds it where the file is being replaced.
+fn held_at_replace(tag: &str) -> (lcc_testkit::TempDir, PathBuf, Session, PhotoId) {
+    let (src, file, mut s, id) = imported(tag, Some(&packet(2, "Before")), None);
+    assert_eq!(state(&check(&mut s)), "inSync");
+    edit(&mut s, id, |m| m.title = "After".into());
+    write(&mut s, json!({"confirm": true, "background": true}));
+    hang(&mut s, Stage::Replace);
+    (src, file, s, id)
+}
+
+/// The record of photo `id` is that of the file at `file` as it was written.
+fn assert_records_the_written_file(s: &Session, id: PhotoId, file: &Path) {
+    let bytes = std::fs::read(file).unwrap();
+    assert_eq!(stated(file).title.as_deref(), Some("After"));
+    let p = s.catalog.photo(id).unwrap();
+    assert_eq!((p.content_hash.clone(), p.file_size), (Some(bytes_hash(&bytes)), bytes.len() as u64));
+    assert_eq!(p.rewritten.as_ref().map(|r| r.to.clone()), Some(bytes_hash(&bytes)));
+}
+
+/// A photo put into Recently Deleted while its file is replaced is recorded all the same, and restoring it brings back the
+/// photo of that file.
+#[test]
+fn a_photo_deleted_while_its_file_is_replaced_records_the_file() {
+    let (_src, file, mut s, id) = held_at_replace("gone-deleted");
+    s.execute("photo.delete", &json!({"ids": [id.0]})).unwrap();
+    s.hold_embedded_work(None);
+    let r = pump_out(&mut s);
+    assert_eq!(r["result"]["written"].as_u64(), Some(1), "{r}");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(!s.catalog.photo(id).unwrap().deleted);
+    assert_records_the_written_file(&s, id, &file);
+}
+
+/// A photo taken out of the library, or pointed at another file, before the word on its replaced file was taken in: the
+/// record is made first, so that Undo brings back the photo of the written file.
+#[test]
+fn a_photo_removed_or_relinked_while_its_file_is_replaced_records_the_file_first() {
+    for how in ["photo.deletePermanently", "photo.removeFromCatalog", "library.emptyRecentlyDeleted", "photo.relink"] {
+        let (src, file, mut s, id) = held_at_replace(&format!("gone-{}", how.replace('.', "-")));
+        let there = src.join("there.jpg");
+        jpeg(&there, Some(&packet(2, "There")), None);
+        if how == "library.emptyRecentlyDeleted" {
+            s.execute("photo.delete", &json!({"ids": [id.0]})).unwrap();
+        }
+        s.hold_embedded_work(None);
+        s.execute(how, &json!({"ids": [id.0], "id": id.0, "path": there.to_string_lossy()})).unwrap();
+        pump_out(&mut s);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(path_of(&s, id), file, "{how}");
+        assert_records_the_written_file(&s, id, &file);
+    }
+}
+
+/// Undoing Locate while the file located is being replaced records that file first.
+#[test]
+fn undoing_locate_while_the_file_is_replaced_records_it_first() {
+    let (src, _file, mut s, id) = imported("gone-undo", Some(&packet(2, "Before")), None);
+    assert_eq!(state(&check(&mut s)), "inSync");
+    let there = src.join("there.jpg");
+    jpeg(&there, Some(&packet(2, "Before")), None);
+    edit(&mut s, id, |m| m.title = "After".into());
+    s.execute("photo.relink", &json!({"id": id.0, "path": there.to_string_lossy()})).unwrap();
+    write(&mut s, json!({"confirm": true, "overwrite": true, "background": true}));
+    hang(&mut s, Stage::Replace);
+    s.hold_embedded_work(None);
+    s.execute("edit.undo", &json!({})).unwrap();
+    pump_out(&mut s);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(path_of(&s, id), there);
+    assert_records_the_written_file(&s, id, &there);
+}
+
 /// Two records of one file: a write touches the file once, says why not for the other, and both records describe the new
 /// file.
 #[test]

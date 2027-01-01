@@ -1943,6 +1943,13 @@ impl EmbeddedJob {
         }
     }
 
+    /// Whether the file in hand is being replaced for one of the photos `of` says yes to, or has been.
+    fn replaces_for(&self, of: &impl Fn(PhotoId) -> bool) -> bool {
+        self.hand.as_ref().is_some_and(|hand| {
+            !hand.permit.is_withdrawn() && (of(hand.id) || self.twins.get(&hand.id).is_some_and(|twins| twins.iter().any(|id| of(*id))))
+        })
+    }
+
     /// Photo `id` is in `state`.
     fn stands(&mut self, id: PhotoId, state: EmbeddedState) {
         for (photos, s) in self.states.iter_mut().zip(STATES) {
@@ -2111,7 +2118,10 @@ impl EmbeddedJob {
         if work.permit.is_withdrawn() && !replaced {
             return false;
         }
-        let Some(now) = s.catalog.photo(id).filter(|p| is_of(p, &work.path)).cloned() else {
+        // (a file that was replaced is recorded also for a photo put into Recently Deleted meanwhile: restoring it must
+        // bring back the photo of the written file)
+        let its = |p: &Photo| if replaced { crate::sidecar::file_path(p) == Some(work.path.as_str()) } else { is_of(p, &work.path) };
+        let Some(now) = s.catalog.photo(id).filter(|p| its(p)).cloned() else {
             // (a file that was replaced agrees with the values it was given, which the next check finds)
             self.lost(id);
             return true;
@@ -2807,6 +2817,34 @@ impl Session {
             self.embedded_run.job = Some(job);
         }
         self.take_late_words(patience.saturating_sub(began.elapsed())) && heard
+    }
+
+    /// Before the photos `of` says yes to are taken out of the library or pointed at other files: what came of a file of
+    /// theirs whose replace has begun is recorded, while their records are as it found them. One that has not begun is
+    /// called off. An error, with nothing to be done to them, when the drive does not answer.
+    pub(crate) fn record_embedded_write_of(&mut self, of: impl Fn(PhotoId) -> bool) -> Result<()> {
+        let holds = |s: &Session| s.embedded_run.job.iter().chain(&s.embedded_run.late).any(|job| job.replaces_for(&of));
+        if !holds(self) {
+            return Ok(());
+        }
+        self.record_replaced_files(PATIENCE);
+        if holds(self) { Err(still_writing()) } else { Ok(()) }
+    }
+
+    /// [`Session::record_embedded_write_of`] for the photos an undo or redo step `op` takes away or points at a file.
+    pub(crate) fn record_embedded_write_before(&mut self, op: &Op) -> Result<()> {
+        let mut ids = relinked(op);
+        let mut pending = vec![op];
+        while let Some(op) = pending.pop() {
+            match op {
+                Op::RemovePhoto { id } => {
+                    ids.insert(*id);
+                }
+                Op::Batch { ops } => pending.extend(ops),
+                _ => {}
+            }
+        }
+        if ids.is_empty() { Ok(()) } else { self.record_embedded_write_of(|id| ids.contains(&id)) }
     }
 
     /// Before files are moved, renamed or deleted: the file the background job has in hand is not replaced any more, so

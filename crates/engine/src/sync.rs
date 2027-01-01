@@ -1189,6 +1189,10 @@ impl SyncCommit {
                 Err(e) => report.failed.push((String::new(), e.to_string())),
             },
             SyncStep::Relink(moved) => {
+                if let Err(e) = s.record_embedded_write_of(|id| moved.iter().any(|(other, ..)| *other == id)) {
+                    report.failed.push((String::new(), e.to_string()));
+                    return;
+                }
                 let there = moved.iter().filter(|(id, ..)| s.catalog.photo(*id).is_some());
                 let n = there.clone().count();
                 let ops: Vec<Op> = there

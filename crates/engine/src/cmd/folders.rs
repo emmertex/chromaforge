@@ -125,6 +125,9 @@ fn relocate(s: &mut Session, p: &Value) -> Result<Value> {
     if n == 0 {
         return Err(bad(c, format!("no library photo is in {from}")));
     }
+    let moving: std::collections::HashSet<PhotoId> =
+        ops.iter().filter_map(|op| if let Op::Relink { id, .. } = op { Some(*id) } else { None }).collect();
+    s.record_embedded_write_of(|id| moving.contains(&id))?;
     let (mut found, mut repointed) = (0usize, Vec::new());
     for op in &ops {
         let Op::Relink { id, source: Source::File { path }, .. } = op else { continue };

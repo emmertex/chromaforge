@@ -2502,6 +2502,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 if ids.is_empty() {
                     return Ok(json!({"deleted": 0}));
                 }
+                s.record_embedded_write_of(|id| ids.contains(&id))?;
                 let op = s.catalog.delete_photos_permanently_ops(&ids);
                 s.commit("Empty Recently Deleted", op)?;
                 s.selection = Selection::default();
@@ -2520,6 +2521,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let t = not_browsed(s, s.targets(p)?, "photo.deletePermanently")?;
                 // before the inverse ops are taken, so undo brings the photo back with its edit
                 s.end_interaction()?;
+                s.record_embedded_write_of(|id| t.contains(&id))?;
                 let op = s.catalog.delete_photos_permanently_ops(&t);
                 s.commit("Delete Permanently", op)?;
                 select_after_deletion(s, &before);
@@ -2539,6 +2541,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let t = not_browsed(s, s.targets(p)?, "photo.removeFromCatalog")?;
                 let held = crate::source_rules::holders(s, &t);
                 s.end_interaction()?;
+                s.record_embedded_write_of(|id| t.contains(&id))?;
                 let op = s.catalog.delete_photos_permanently_ops(&t);
                 s.commit("Remove from Catalog", op)?;
                 select_after_deletion(s, &before);

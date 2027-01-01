@@ -87,6 +87,8 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "only photos from files can be relinked"));
     }
     let abs = abs.to_string_lossy().to_string();
+    // (the record of a file being replaced goes to the photo before it points elsewhere)
+    s.record_embedded_write_of(|other| other == id)?;
     let (mut changed, mut hashed) = (Vec::new(), Vec::new());
     let mut ops = relink_ops(s, id, &abs, &mut changed, &mut hashed);
     // (the whole file is read only to tell whether it is the photo's in its other form)
@@ -499,6 +501,7 @@ pub fn plan_find_missing_until(candidates: &[FindCandidate], folder: &str, stopp
 /// share one. `missing` is the plan's count, corrected for what changed
 /// among the photos the plan names.
 fn commit_find(s: &mut Session, plan: FindPlan) -> Result<Value> {
+    s.record_embedded_write_of(|id| plan.found.iter().any(|f| f.id == id))?;
     let still_at = |cat: &Catalog, id: PhotoId, from: &str| cat.photo(id).and_then(|p| checked_path(p)) == Some(from);
     let mut owners = file_owners(&find_candidates(&s.catalog));
     let mut found = Vec::new();
