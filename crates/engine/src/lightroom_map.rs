@@ -149,6 +149,8 @@ pub(crate) struct CaptureOneTally {
     /// Settings found not to apply only while putting them on the photo (the catalog's reader names the others), with
     /// the photos each was left off.
     apply_skipped: BTreeMap<String, usize>,
+    /// Photos with edits made here, which Update Existing did not take back to a default
+    kept_edited_here: usize,
     /// Film curves whose base curve file isn't installed, by file stem, with the photos using each
     missing_curves: BTreeMap<String, usize>,
     /// (the curve folder is scanned again once per import, when a curve is missing but its file is in the folder)
@@ -172,6 +174,7 @@ impl CaptureOneTally {
             saturation_rendered,
             saturation_unimported,
             apply_skipped,
+            kept_edited_here,
             missing_curves,
             rescanned: _,
             not_raw,
@@ -216,6 +219,12 @@ impl CaptureOneTally {
         }
         for (setting, photos) in apply_skipped {
             warnings.push(format!("Capture One {setting}: not applied to {photos} photo(s); they keep the rest of their settings"));
+        }
+        if *kept_edited_here > 0 {
+            warnings.push(format!(
+                "Capture One Update Existing: {kept_edited_here} photo(s) have edits made here, so a setting they have that the catalog doesn't \
+                 was left as it is"
+            ));
         }
         if !missing_curves.is_empty() {
             let photos = missing_curves.values().fold(0usize, |a, n| a.saturating_add(*n));
@@ -834,13 +843,23 @@ fn capture_one_settings(
 ) -> bool {
     let p = &mut m.photo;
     // Update Existing takes the catalog's settings, so one put back to its default in Capture One since the last import
-    // goes back here too: a catalog says nothing of a setting at its default. What only the app has (masks, retouching)
-    // stays. Not when the layers, or a value of this variant's, could not be read: saying nothing then means nothing.
+    // goes back here too: a catalog says nothing of a setting at its default. Only on a photo with no edit made here (no
+    // History): an import records none, and what the person set can't be told from what an earlier import set. Not when
+    // the layers, or a value of this variant's, could not be read: saying nothing then means nothing.
     let mut reset = false;
+    let mut left_here = None;
     if ctx.update_existing && !fresh && ctx.develop_read && !c1.unreadable {
-        let back = crate::capture_one_develop::reset_to_baseline(&p.develop, &p.import_defaults());
-        reset = back != *p.develop;
-        p.develop = Arc::new(back);
+        // what a first import of the variant as it is now would start from (a film curve's look is set again below)
+        let baseline = if curve.is_none() && !c1.is_empty() { p.camera_defaults_as(p.relative_wb()) } else { p.import_defaults() };
+        let back = crate::capture_one_develop::reset_to_baseline(&p.develop, &baseline);
+        if back != *p.develop {
+            if p.history.is_empty() {
+                reset = true;
+                p.develop = Arc::new(back);
+            } else {
+                left_here = Some(back);
+            }
+        }
     }
     // what the variant uses that isn't imported is reported for it, settings applied or not
     let target = if curve.is_some() { crate::crs::Target::for_photo_as(p, "lc") } else { crate::crs::Target::for_photo(p) };
@@ -907,6 +926,10 @@ fn capture_one_settings(
     let applies = partial.as_object().is_some_and(|o| !o.is_empty());
     if applies {
         p.develop = Arc::new(lcc_develop::apply_partial(&p.develop, &partial, 1.0));
+    }
+    // (counted only where taking them back would have made a difference)
+    if left_here.is_some_and(|back| lcc_develop::apply_partial(&back, &partial, 1.0) != *p.develop) {
+        add_one(&mut tally.kept_edited_here);
     }
     let dated = applies || reset;
     if dated {

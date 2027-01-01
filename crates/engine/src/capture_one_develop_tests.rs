@@ -943,7 +943,7 @@ fn every_style_layer_counts_and_the_lowest_index_wins() {
     }
 }
 
-/// A variant keeps 64 style layers; the 65th row of the table is left out (without a line in the report).
+/// A variant keeps 64 style layers; the 65th row of the table is left out, and reported.
 #[test]
 fn a_variant_keeps_64_style_layers() {
     // (few columns: the test catalog holds one page of rows. The cap counts rows as the table has them.)
@@ -954,7 +954,9 @@ fn a_variant_keeps_64_style_layers() {
     };
     assert_eq!(read_variant(&styles(64)).sliders.get("light.brightness"), Some(&10.0), "the 64th counts");
     let d = read_variant(&styles(65));
-    assert!(d.sliders.is_empty() && d.not_imported.is_empty(), "{d:?}");
+    assert!(d.sliders.is_empty(), "{d:?}");
+    // what it set isn't known, so nothing is taken back on the strength of the catalog saying nothing
+    assert!(d.unreadable && d.not_imported.iter().any(|n| n == "Style layers past the 64th"), "{d:?}");
 }
 
 #[test]

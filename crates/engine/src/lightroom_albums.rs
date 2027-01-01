@@ -292,7 +292,7 @@ fn leads_to(cat: &Catalog, queued: &HashMap<AlbumId, Vec<AlbumId>>, from: Vec<Al
 
 /// The most conditions all the smart albums of one import may come to together: each is capped on its own
 /// ([`crate::lightroom_smart::MAX_CONDITIONS`]), and a catalog can hold any number of them.
-const MAX_IMPORT_CONDITIONS: usize = 100_000;
+pub(crate) const MAX_IMPORT_CONDITIONS: usize = 100_000;
 
 /// The smart albums an import is adding: what each tests, which the library doesn't know yet, and how many conditions
 /// they come to together.

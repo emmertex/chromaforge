@@ -350,10 +350,15 @@ fn is_set(v: Option<&Value>) -> Option<&Value> {
 /// One variant's layers: the adjustment layer's and the styles' set columns (the adjustment layer first, then
 /// the styles in their order), the default layer's values for those columns, and how many local adjustment
 /// layers it has.
+/// The most style layers read for one variant.
+const MAX_STYLE_LAYERS: usize = 64;
+
 #[derive(Debug, Default)]
 pub(crate) struct Layers {
     adjustment: Row,
     styles: Vec<(i64, Row)>,
+    /// Whether the variant has more style layers than are read ([`MAX_STYLE_LAYERS`]).
+    styles_left_out: bool,
     default: Row,
     local: usize,
     /// How many of the local adjustment layers have Levels set to something other than neutral.
@@ -419,10 +424,12 @@ pub(crate) fn read_layers(reader: &Reader, entities: &HashMap<i64, String>, canc
             let index = key(&row, "ZINDEX").unwrap_or(0);
             variant_of(&out, variant)?;
             let styles = &mut out.entry(variant).or_default().styles;
-            if styles.len() < 64 {
+            if styles.len() < MAX_STYLE_LAYERS {
                 let row = set(row);
                 keep(&row)?;
                 styles.push((index, row));
+            } else {
+                out.entry(variant).or_default().styles_left_out = true;
             }
         } else if local.contains(&ent) && row.get("ZENABLED").and_then(number_of) != Some(0.0) {
             variant_of(&out, variant)?;
@@ -471,12 +478,11 @@ fn slider_is_set(v: f64) -> bool {
 
 /// Whether a camera default layer sets an exposure, a slider or Levels that apply to every photo that keeps them.
 fn default_applies(row: &Row) -> bool {
-    let number = |column: &str| row.get(column).and_then(number_of);
     row.get("ZFILMCURVE").is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty()))
         // (an exposure that can't be read counts: the variant is read so that it is reported)
         || row.get("ZEXPOSURE").is_some_and(|v| !v.is_null() && number_of(v).is_none_or(exposure_is_set))
-        || SLIDERS.iter().any(|s| number(s.column).is_some_and(slider_is_set))
-        || number("ZSATURATION").is_some_and(slider_is_set)
+        // (one that can't be read counts here too)
+        || SLIDERS.iter().map(|s| s.column).chain(["ZSATURATION"]).any(|c| row.get(c).is_some_and(|v| !v.is_null() && number_of(v).is_none_or(slider_is_set)))
         || uses_levels(row)
 }
 
@@ -517,7 +523,7 @@ pub(crate) fn kelvin(camera: Option<&lcc_camdb::Entry>, gains: [f32; 3]) -> Opti
 }
 
 /// A stored number: a JSON number, or a string holding one.
-fn number_of(v: &Value) -> Option<f64> {
+pub(crate) fn number_of(v: &Value) -> Option<f64> {
     match v {
         Value::String(s) => s.trim().parse::<f64>().ok(),
         _ => v.as_f64(),
@@ -757,6 +763,10 @@ pub(crate) fn develop_of(layers: &Layers, size: [f64; 2], camera: (&str, &str)) 
     }
     if layers.extra_adjustment {
         not_imported.insert("Second adjustment layer", ());
+    }
+    if layers.styles_left_out {
+        not_imported.insert("Style layers past the 64th", ());
+        d.unreadable = true;
     }
     if layers.local > 0 {
         not_imported.insert("Local adjustment layers", ());

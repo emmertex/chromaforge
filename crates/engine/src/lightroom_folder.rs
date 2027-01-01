@@ -108,16 +108,6 @@ pub(crate) fn find_lrcat_among(dir: &Path, limit: usize) -> Option<PathBuf> {
     chosen
 }
 
-/// The Capture One database in the folder `dir`: the one named after the folder, else the first by name.
-fn find_capture_one(dir: &Path) -> Option<PathBuf> {
-    let named = dir.file_stem().map(|stem| {
-        let mut name = stem.to_os_string();
-        name.push(".cocatalogdb");
-        dir.join(name)
-    });
-    named.filter(|p| p.is_file()).or_else(|| files_with_extension(dir, "cocatalogdb", SCAN_LIMIT).into_iter().next())
-}
-
 /// `path` is named as a Capture One package (`*.cocatalog`).
 fn is_package_name(path: &Path) -> bool {
     path.extension().is_some_and(|e| e.eq_ignore_ascii_case("cocatalog"))
@@ -134,14 +124,22 @@ fn capture_one_at(path: &Path, is_dir: bool) -> Option<LightroomPlace> {
         return Some(LightroomPlace { catalog: path.is_file().then(|| path.to_path_buf()) });
     }
     if is_dir {
-        let database = find_capture_one(path);
+        let database = crate::capture_one_catalog::database_file(path);
         if database.is_some() || is_package_name(path) {
             return Some(LightroomPlace { catalog: database });
         }
     }
-    // a folder inside a package, one that is to be made there too
-    let package = path.ancestors().skip(1).find(|a| is_package_name(a) && a.is_dir())?;
-    find_capture_one(package).map(|database| LightroomPlace { catalog: Some(database) })
+    // a folder inside a package, one that is to be made there too (looked for from the full path: a relative one,
+    // given from inside the package, doesn't name it)
+    let full = std::path::absolute(path).ok()?;
+    let package = full.ancestors().skip(1).find(|a| is_package_name(a) && a.is_dir())?;
+    crate::capture_one_catalog::database_file(package).map(|database| LightroomPlace { catalog: Some(database) })
+}
+
+/// Whether what was refused as a library at `path`, with the `catalog` found, is Capture One's. By the names alone, so
+/// that it reads the same when the drive has gone.
+pub fn is_capture_one_refusal(path: &Path, catalog: Option<&Path>) -> bool {
+    is_package_name(path) || is_database_name(path) || catalog.is_some_and(is_database_name)
 }
 
 /// What [`EngineError::LightroomCatalog`] says of `path`, refused as a library: which program's catalog it is, and how to
@@ -149,8 +147,7 @@ fn capture_one_at(path: &Path, is_dir: bool) -> Option<LightroomPlace> {
 ///
 /// [`EngineError::LightroomCatalog`]: crate::EngineError::LightroomCatalog
 pub(crate) fn refusal(path: &Path, catalog: Option<&Path>) -> String {
-    let capture_one = is_package_name(path) || is_database_name(path) || catalog.is_some_and(is_database_name);
-    let (program, menu) = if capture_one {
+    let (program, menu) = if is_capture_one_refusal(path, catalog) {
         ("Capture One", "Import Lightroom or Capture One Catalog…")
     } else {
         ("Lightroom Classic", "Import Lightroom Catalog…")

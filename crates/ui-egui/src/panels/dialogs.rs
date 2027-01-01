@@ -6640,7 +6640,7 @@ pub(crate) fn job_refusal_lines(refusal: &lcc_engine::refusal::Refusal) -> Vec<S
 
 /// Whether what Open Catalog refused ([`Dialog::LightroomCatalog`]) is Capture One's rather than Lightroom's.
 fn refused_capture_one(folder: &str, catalog: Option<&str>) -> bool {
-    crate::lightroom_import::is_capture_one(std::path::Path::new(catalog.unwrap_or(folder)))
+    lcc_engine::lightroom_folder::is_capture_one_refusal(std::path::Path::new(folder), catalog.map(std::path::Path::new))
 }
 
 fn job_refusal_body(ui: &mut egui::Ui, refusal: &lcc_engine::refusal::Refusal) {

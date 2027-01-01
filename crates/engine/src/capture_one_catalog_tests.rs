@@ -611,14 +611,19 @@ fn a_damaged_link_attaches_nothing_and_is_reported() {
 
 #[test]
 fn a_file_or_folder_that_names_a_drive_is_not_opened() {
+    assert!(has_drive_form("C:a.NEF") && has_drive_form("b:W"));
+    assert!(has_drive_form("a:"), "a lone drive is one too");
+    assert!(!has_drive_form("ab:c") && !has_drive_form("1:c") && !has_drive_form("C") && !has_drive_form(""));
     let mac = |relative: &str| json!({"Z_PK": 1, "ZWINROOT": "Q:\\", "ZMACROOT": "/Volumes/Gone", "ZRELATIVEPATH": relative});
     let inside = |relative: &str| json!({"Z_PK": 1, "ZISRELATIVE": 1, "ZRELATIVEPATH": relative});
     for (what, location, name) in
-        [("file", mac("Photos"), "C:a.NEF"), ("folder", mac("C:Photos"), "a.NEF"), ("folder in the catalog", inside("./C:Photos"), "a.NEF")]
+        [("file", mac("Photos"), "C:a.NEF"), ("folder", mac("C:Photos"), "a.NEF"), ("folder in the catalog", inside("./B:W"), "a.NEF")]
     {
         let read = read(&Catalog::new().with("ZPATHLOCATION", vec![location]).with("ZIMAGE", vec![image(1, name)]));
-        assert!(matches!(read.photos[0].original, Original::Refused(_)), "{what}: {:?}", read.photos[0].original);
-        assert!(says(&read.warnings, "is not opened"), "{what}: {:?}", read.warnings);
+        // only Windows has drives: elsewhere these are ordinary names (the Finder stores "B/W" as "B:W")
+        let refused = matches!(read.photos[0].original, Original::Refused(_));
+        assert_eq!(refused, cfg!(windows), "{what}: {:?}", read.photos[0].original);
+        assert_eq!(says(&read.warnings, "are not opened"), cfg!(windows), "{what}: {:?}", read.warnings);
     }
 }
 
@@ -835,4 +840,14 @@ fn extreme_numbers_and_shapes_do_not_panic() {
         let read = try_read(&catalog.bytes());
         assert!(read.is_ok(), "{number} {degrees}: {read:?}");
     }
+}
+
+#[test]
+fn an_appledouble_file_is_not_another_database() {
+    let dir = Dir::new("appledouble");
+    let db = dir.database(&two_images().bytes());
+    std::fs::write(dir.0.join("._Test.cocatalogdb"), b"resource fork").unwrap();
+    std::fs::write(dir.0.join("._Another.cocatalogdb"), b"resource fork").unwrap();
+    assert_eq!(database_file(&dir.0).as_deref(), Some(db.as_path()));
+    assert_eq!(other_databases_line(&dir.0, &db, 100), None);
 }

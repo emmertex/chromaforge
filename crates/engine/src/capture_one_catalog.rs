@@ -66,8 +66,14 @@ fn databases_in(dir: &Path, limit: usize) -> (Vec<PathBuf>, bool) {
     if listing.unreadable > 0 {
         log::warn!("Capture One: {} entries of {} could not be read while looking for a catalog", listing.unreadable, dir.display());
     }
-    let mut found: Vec<PathBuf> =
-        listing.entries.into_iter().map(|entry| entry.path()).filter(|p| has_extension(p, "cocatalogdb") && p.is_file()).collect();
+    let mut found: Vec<PathBuf> = listing
+        .entries
+        .into_iter()
+        // (not the AppleDouble files, `._name`, that macOS leaves beside a file on some drives)
+        .filter(|entry| !entry.file_name().to_string_lossy().starts_with("._"))
+        .map(|entry| entry.path())
+        .filter(|p| has_extension(p, "cocatalogdb") && p.is_file())
+        .collect();
     found.sort();
     if listing.truncated {
         log::warn!("Capture One: {} holds more than {limit} entries; only the first of them were looked at for a catalog", dir.display());
@@ -222,16 +228,30 @@ fn only_a_volume_name(loc: &Row) -> bool {
     number(loc, "ZISRELATIVE") == 0 && root_of(loc).is_some_and(|root| !is_absolute_part(root))
 }
 
-/// Whether a part of the location's folder names a drive (`C:…`), which would replace what it is put under.
+/// `part` is written as a drive (`C:…`).
+fn has_drive_form(part: &str) -> bool {
+    part.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) && part.as_bytes().get(1) == Some(&b':')
+}
+
+/// Whether joining `part` to a folder would put a drive in the folder's place. Only Windows has drives: elsewhere `B:W`
+/// is an ordinary name (what the Finder stores for "B/W").
+fn names_a_drive(part: &str) -> bool {
+    cfg!(windows) && has_drive_form(part)
+}
+
+/// Whether a part of the location's folder names a drive.
 fn folder_names_a_drive(loc: &Row) -> bool {
-    let drive = |part: &str| part.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) && part.as_bytes().get(1) == Some(&b':');
     let relative = text(loc, "ZRELATIVEPATH");
-    if number(loc, "ZISRELATIVE") != 0 { relative.split(['/', '\\']).any(drive) } else { drive(relative.trim_start_matches(['/', '\\'])) }
+    if number(loc, "ZISRELATIVE") != 0 {
+        relative.split(['/', '\\']).any(names_a_drive)
+    } else {
+        names_a_drive(relative.trim_start_matches(['/', '\\']))
+    }
 }
 
 /// A file name the catalog can't have meant as a name in its folder.
 fn is_not_a_plain_name(name: &str) -> bool {
-    name.contains(['/', '\\']) || is_absolute_part(name)
+    name.contains(['/', '\\']) || names_a_drive(name)
 }
 
 fn xml_escape(s: &str) -> String {
@@ -497,9 +517,11 @@ fn read_layer_table(reader: &Reader, default: &HashSet<i64>, cancel: &AtomicBool
         if unreadable("Z_ENT") || unreadable("ZVARIANT") {
             add(&mut out.unreadable);
         }
-        if let (Some(ent), Some(variant), Some(degrees)) =
-            (row.get("Z_ENT").and_then(Value::as_i64), row.get("ZVARIANT").and_then(Value::as_i64), row.get("ZROTATION").and_then(Value::as_f64))
-            && default.contains(&ent)
+        if let (Some(ent), Some(variant), Some(degrees)) = (
+            row.get("Z_ENT").and_then(Value::as_i64),
+            row.get("ZVARIANT").and_then(Value::as_i64),
+            row.get("ZROTATION").and_then(crate::capture_one_develop::number_of),
+        ) && default.contains(&ent)
             && degrees.is_finite()
         {
             let turns = ((crate::capture_one_develop::ROTATION_SIGN * degrees / 90.0).round() as i64).rem_euclid(4);
@@ -673,6 +695,9 @@ fn read_opened(db_path: &Path, reader: &Reader, guard: &SourceGuard, cancel: &At
     let mut skipped = Vec::new();
     let mut trashed = 0usize;
     let mut volume_only = 0usize;
+    // (one line for them all: a hostile catalog can name one location from any number of images)
+    let mut drive_named = 0usize;
+    let mut drive_examples: Vec<String> = Vec::new();
     let mut unlabelled: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut without_field: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut without_field_photos = 0usize;
@@ -705,8 +730,11 @@ fn read_opened(db_path: &Path, reader: &Reader, guard: &SourceGuard, cancel: &At
         }
         let stored = Path::new(&folder).join(file_name).to_string_lossy().to_string();
         let (path, original) = if is_not_a_plain_name(file_name) || folder_names_a_drive(location) {
-            let why = "its folder or file name is an absolute path";
-            warnings.push(format!("image {image_pk}: {stored} is not opened: {why}; listed as missing and not added"));
+            let why = "its folder or file name names a drive";
+            add(&mut drive_named);
+            if drive_examples.len() < 3 {
+                drive_examples.push(stored.clone());
+            }
             (stored, Original::Refused(why.to_string()))
         } else if only_a_volume_name(location) {
             add(&mut volume_only);
@@ -890,6 +918,13 @@ fn read_opened(db_path: &Path, reader: &Reader, guard: &SourceGuard, cancel: &At
     }
     if trashed > 0 {
         warnings.push(format!("{trashed} image(s) in Capture One's catalog trash were left out"));
+    }
+    if drive_named > 0 {
+        warnings.push(format!(
+            "Capture One: {drive_named} image(s) have a folder or file name that names a drive; they are not opened, and are listed as \
+             missing and not added, e.g. {}",
+            drive_examples.join(", ")
+        ));
     }
     if volume_only > 0 {
         warnings.push(format!(
@@ -1492,26 +1527,75 @@ mod tests {
         let mut s = crate::Session::new();
         crate::lightroom_catalog::import(&mut s, &db, false).unwrap();
         let find = |s: &crate::Session, name: &str| s.catalog.photos().find(|p| p.file_name == name).unwrap().clone();
-        // something only the app has
-        let a = find(&s, "a.NEF");
-        let mut mine = (*a.develop).clone();
-        mine.light.contrast = 11.0;
-        let edit = lcc_catalog::Op::SetDevelop { id: a.id, settings: std::sync::Arc::new(mine), label: "Edit".into(), edited: None };
-        s.commit("Edit", edit).unwrap();
+        // importing the same catalog again changes nothing
+        let first: Vec<_> = s.catalog.photos().map(|p| p.develop.clone()).collect();
+        crate::lightroom_catalog::import(&mut s, &db, true).unwrap();
+        assert_eq!(s.catalog.photos().map(|p| p.develop.clone()).collect::<Vec<_>>(), first);
+        // a catalog whose layers can't be read says nothing of the settings
+        std::fs::write(&db, develop_catalog(vec![])).unwrap();
+        crate::lightroom_catalog::import(&mut s, &db, true).unwrap();
+        assert_eq!(s.catalog.photos().map(|p| p.develop.clone()).collect::<Vec<_>>(), first);
         // in Capture One since: a's exposure and crop reset and its brightness changed; b's exposure can't be read
         std::fs::write(&db, catalog(json!({"ZBRIGHTNESS": 15}), json!({"ZEXPOSURE": "bright"}))).unwrap();
         crate::lightroom_catalog::import(&mut s, &db, true).unwrap();
         let (a, b) = (find(&s, "a.NEF"), find(&s, "b.NEF"));
         assert_eq!((a.develop.light.exposure, a.develop.light.brightness), (0.0, 30.0));
         assert_eq!(a.develop.crop.geometry, a.import_defaults().crop.geometry);
-        assert_eq!(a.develop.light.contrast, 11.0, "an edit made here stays");
         assert_eq!((b.develop.light.exposure, b.develop.light.brightness), (1.0, 20.0), "nothing is taken back where a value can't be read");
-        // reset altogether
+        // an edit made here, then reset altogether in Capture One: the edited photo keeps what it has and is counted
+        let mut mine = (*a.develop).clone();
+        mine.light.contrast = 11.0;
+        s.set_develop(a.id, mine, "Contrast").unwrap();
         std::fs::write(&db, catalog(json!({}), json!({}))).unwrap();
-        crate::lightroom_catalog::import(&mut s, &db, true).unwrap();
+        let report = crate::lightroom_catalog::import(&mut s, &db, true).unwrap();
         let (a, b) = (find(&s, "a.NEF"), find(&s, "b.NEF"));
-        assert_eq!((a.develop.light.brightness, a.develop.light.contrast), (0.0, 11.0));
+        assert_eq!((a.develop.light.brightness, a.develop.light.contrast), (30.0, 11.0), "what was edited here is not taken back");
+        assert!(report["warnings"].to_string().contains("Update Existing: 1 photo(s) have edits made here"), "{report}");
         assert_eq!(*b.develop, b.import_defaults(), "a variant with no settings left goes back whole");
+    }
+
+    /// The baseline is the first import's: a variant with settings starts from the camera's defaults, not from the
+    /// default preset, so importing the same catalog again puts none of the preset's values on the photo.
+    #[test]
+    fn update_existing_puts_no_default_preset_values_on_a_photo_with_settings() {
+        let dir = lcc_testkit::TempDir::new("c1-update-preset");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("Test.cocatalogdb");
+        std::fs::write(&db, develop_catalog(vec![layer(1, 18, 7, json!({})), layer(2, 17, 7, json!({"ZBRIGHTNESS": 15}))])).unwrap();
+        let mut s = crate::Session::new();
+        s.presets.push(lcc_develop::Preset {
+            id: "user.punch".into(),
+            name: "punch".into(),
+            group: "User".into(),
+            settings: json!({"light": {"contrast": 40.0}}),
+            favorite: false,
+            builtin: false,
+        });
+        s.import_defaults.raw_preset = Some("user.punch".into());
+        let find = |s: &crate::Session, name: &str| s.catalog.photos().find(|p| p.file_name == name).unwrap().clone();
+        crate::lightroom_catalog::import(&mut s, &db, false).unwrap();
+        let (a, b) = (find(&s, "a.NEF"), find(&s, "b.NEF"));
+        assert_eq!((a.develop.light.contrast, a.develop.light.brightness), (0.0, 30.0), "Capture One's settings, not the preset's");
+        assert_eq!(b.develop.light.contrast, 40.0, "a variant with none gets the default preset");
+        let first = (a.develop.clone(), b.develop.clone());
+        crate::lightroom_catalog::import(&mut s, &db, true).unwrap();
+        assert_eq!((find(&s, "a.NEF").develop.clone(), find(&s, "b.NEF").develop.clone()), first);
+    }
+
+    /// Which program a catalog is from is kept with what was read from it: the drive going away before the commit
+    /// doesn't turn a Capture One import into a Lightroom one.
+    #[test]
+    fn a_catalog_taken_away_before_the_commit_is_still_capture_ones() {
+        let dir = lcc_testkit::TempDir::new("c1-gone");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("Test.cocatalogdb");
+        std::fs::write(&db, develop_catalog(vec![layer(1, 18, 7, json!({}))])).unwrap();
+        let mut s = crate::Session::new();
+        let mut job = crate::lightroom_job::LightroomJob::new(&mut s, db.clone(), false).unwrap();
+        let prepared = job.prepare(&std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))).unwrap();
+        std::fs::remove_file(&db).unwrap();
+        crate::lightroom_job::commit_prepared(&mut s, prepared).unwrap();
+        assert_eq!(s.execute("edit.undo", &json!({})).unwrap()["undone"], "Import Capture One Catalog");
     }
 
     /// The app asks to read originals later; a Capture One import reads them with the import all the same, so the

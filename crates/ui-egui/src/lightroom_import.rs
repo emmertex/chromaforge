@@ -229,6 +229,11 @@ pub(crate) fn stop_for_reopen(app: &mut LccApp) -> bool {
     true
 }
 
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn busy(_: &LccApp) -> Result<(), String> {
+    unsupported_wasm().map(|_| ())
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn busy(app: &LccApp) -> Result<(), String> {
     if app.lightroom.is_some() || app.tasks.is_running(crate::lightroom_publish::LABEL) {
@@ -341,8 +346,9 @@ pub(crate) fn terminal(app: &mut LccApp, ctx: &egui::Context, task: &LightroomTa
     }
     // a caller that waits gets a failure as one, as from the command without a window (one already typed is kept)
     if app.lightroom_error.is_none() {
-        let cancelled = || (value.get("cancelled") == Some(&Value::Bool(true))).then_some("cancelled");
-        app.lightroom_error = value.get("error").and_then(Value::as_str).or_else(cancelled).map(|e| CommandError::from(e.to_string()));
+        let cancelled =
+            || (value.get("cancelled") == Some(&Value::Bool(true))).then(|| CommandError::new("cancelled", lcc_engine::ErrorKind::Cancelled));
+        app.lightroom_error = value.get("error").and_then(Value::as_str).map(|e| CommandError::from(e.to_string())).or_else(cancelled);
     }
     app.lightroom_last = Some(value);
     app.lightroom = None;
@@ -535,7 +541,8 @@ pub fn command(app: &mut LccApp, id: &str, p: &Value, ctx: &egui::Context) -> Re
         let flag = |key| p.get(key).and_then(Value::as_bool).unwrap_or(false);
         let path = p.get("path").and_then(Value::as_str).map(PathBuf::from);
         let (wait, names) = (flag("wait"), path.is_some() || matches!(id, START_OVER | FORGET));
-        if !names && !(flag("status") || flag("cancel") || wait) {
+        // (`wait` alone doesn't ask for the status: a misspelled `path` beside it must not read as a finished import)
+        if !names && !(flag("status") || flag("cancel")) {
             return Err("missing `path`".into());
         }
         if flag("status") || !names {
@@ -830,9 +837,15 @@ mod tests {
                 assert!(refused.as_ref().is_err_and(|e| e.to_string().contains("missing `path`")), "{id} {p}: {refused:?}");
             }
         }
-        for p in [json!({"status": true}), json!({"cancel": true}), json!({"wait": true})] {
+        let refused = command(&mut h.app, "library.importLightroom", &json!({"paht": "fixture.lrcat", "wait": true}), &ctx);
+        assert!(refused.is_err(), "{refused:?}");
+        for p in [json!({"status": true}), json!({"cancel": true}), json!({"status": true, "wait": true})] {
             assert_eq!(command(&mut h.app, "library.importLightroom", &p, &ctx).unwrap(), Value::Null, "{p}");
         }
+    }
+
+    fn app_forget_error(h: &mut crate::headless::Headless) {
+        h.app.lightroom_error = None;
     }
 
     #[test]
@@ -844,6 +857,14 @@ mod tests {
         tx.send(Message::Prepared(Err("the catalog is damaged".into()))).unwrap();
         let waited = wait_for(&mut h.app, &ctx, std::time::Duration::from_secs(20));
         assert!(waited.as_ref().is_err_and(|e| e.to_string().contains("damaged")), "{waited:?}");
+        // a cancelled one keeps its kind
+        app_forget_error(&mut h);
+        let (task, tx, cancel, _) = fake_import(&h);
+        h.app.lightroom = Some(task);
+        cancel.store(true, Ordering::Relaxed);
+        tx.send(Message::Prepared(Err("stopped".into()))).unwrap();
+        let waited = wait_for(&mut h.app, &ctx, std::time::Duration::from_secs(20));
+        assert!(waited.as_ref().is_err_and(|e| e.kind == lcc_engine::ErrorKind::Cancelled), "{waited:?}");
     }
 
     #[test]
