@@ -317,6 +317,32 @@ impl Drop for Checker {
     }
 }
 
+/// Ends the check however its thread ends, a panic included: a review never waits for a check
+/// that is gone. Files it didn't get to stay unmarked (the import compares them itself).
+struct Finish<'a>(&'a Shared);
+
+impl Drop for Finish<'_> {
+    fn drop(&mut self) {
+        self.0.finished.store(true, Ordering::Release);
+    }
+}
+
+/// A claimed small read that is given up (its thumbnail job panicked) counts as done, so the
+/// check doesn't wait for it.
+struct Claim<'a>(&'a Shared, usize);
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        let mut state = lock(self.0);
+        if let Some(h) = state.heads.get_mut(self.1)
+            && *h == Head::Claimed
+        {
+            *h = Head::Done;
+            self.0.heads_done.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 fn lock(shared: &Shared) -> std::sync::MutexGuard<'_, State> {
     shared.state.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -324,29 +350,12 @@ fn lock(shared: &Shared) -> std::sync::MutexGuard<'_, State> {
 impl Checker {
     pub fn start(plan: CheckPlan) -> Checker {
         let CheckPlan { library, skip, probe, companions, files, sources } = plan;
-        let heads: Vec<Head> = files.iter().map(|f| if f.known || f.video { Head::Done } else { Head::Waiting }).collect();
-        let heads_total = heads.iter().filter(|h| **h == Head::Waiting).count();
-        let state = State {
-            facts: files.iter().map(|_| Facts::default()).collect(),
-            hashes: files.iter().map(|f| f.record_hash.clone()).collect(),
-            heads,
-            ..Default::default()
-        };
-        let shared = Arc::new(Shared {
-            files,
-            sources,
-            state: Mutex::new(state),
-            cancel: AtomicBool::new(false),
-            hold: AtomicBool::new(false),
-            heads_done: AtomicUsize::new(0),
-            heads_total,
-            full_done: AtomicUsize::new(0),
-            full_total: AtomicUsize::new(0),
-            finished: AtomicBool::new(false),
-            gone: AtomicBool::new(false),
-        });
+        let shared = new_shared(files, sources);
         let worker = shared.clone();
-        std::thread::spawn(move || run(&worker, &library, skip.as_deref(), probe.as_ref(), companions));
+        std::thread::spawn(move || {
+            let _finish = Finish(&worker);
+            run(&worker, &library, skip.as_deref(), probe.as_ref(), companions);
+        });
         Checker { shared }
     }
 
@@ -392,14 +401,19 @@ impl Checker {
     pub fn thumb_loader(&self, index: usize, whole: PreviewLoader) -> PreviewLoader {
         let shared = self.shared.clone();
         Arc::new(move |path: &str, max_edge: usize| {
-            let claimed = claim(&shared, index);
-            let head = read_head(path);
-            if claimed {
-                head_done(&shared, index, path, head.as_deref().map_err(|e| e.to_string()));
-            }
-            head.ok().and_then(|bytes| head_thumbnail(&bytes, max_edge)).or_else(|| whole(path, max_edge))
+            head_for_thumb(&shared, index, path, read_head).and_then(|bytes| head_thumbnail(&bytes, max_edge)).or_else(|| whole(path, max_edge))
         })
     }
+}
+
+/// A thumbnail job's small read, which also gives the candidate's facts if they are still to come.
+fn head_for_thumb(shared: &Shared, index: usize, path: &str, read: impl FnOnce(&str) -> std::io::Result<Vec<u8>>) -> Option<Vec<u8>> {
+    let claimed = claim(shared, index).then(|| Claim(shared, index));
+    let head = read(path);
+    if claimed.is_some() {
+        head_done(shared, index, path, head.as_deref().map_err(|e| e.to_string()));
+    }
+    head.ok()
 }
 
 /// The grid thumbnail out of a small read: only a picture of the full size asked for, so it is the
@@ -414,6 +428,30 @@ pub fn read_head(path: &str) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::with_capacity(usize::try_from(total.min(HEAD_BYTES)).unwrap_or(0));
     file.take(HEAD_BYTES).read_to_end(&mut bytes)?;
     Ok(bytes)
+}
+
+fn new_shared(files: Vec<File>, sources: Vec<PathBuf>) -> Arc<Shared> {
+    let heads: Vec<Head> = files.iter().map(|f| if f.known || f.video { Head::Done } else { Head::Waiting }).collect();
+    let heads_total = heads.iter().filter(|h| **h == Head::Waiting).count();
+    let state = State {
+        facts: files.iter().map(|_| Facts::default()).collect(),
+        hashes: files.iter().map(|f| f.record_hash.clone()).collect(),
+        heads,
+        ..Default::default()
+    };
+    Arc::new(Shared {
+        files,
+        sources,
+        state: Mutex::new(state),
+        cancel: AtomicBool::new(false),
+        hold: AtomicBool::new(false),
+        heads_done: AtomicUsize::new(0),
+        heads_total,
+        full_done: AtomicUsize::new(0),
+        full_total: AtomicUsize::new(0),
+        finished: AtomicBool::new(false),
+        gone: AtomicBool::new(false),
+    })
 }
 
 fn claim(shared: &Shared, index: usize) -> bool {
@@ -625,7 +663,6 @@ fn run(shared: &Shared, library: &lcc_catalog::Catalog, skip: Option<&Path>, pro
     }
     // (the files' buffers are gone: give their pages back, as after a scan)
     crate::memory::release();
-    shared.finished.store(true, Ordering::Release);
 }
 
 /// Read candidate `i` whole, as the import would, and compare its content.
@@ -746,6 +783,34 @@ mod tests {
         let got: Vec<_> = out.candidates.iter().map(|c| (c.name.as_str(), c.file_size, c.error.is_some(), c.captured.is_some())).collect();
         assert_eq!(got, [("a.nef", 100, false, true), ("b.jpg", 100, false, true)]);
         drop(held);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A thumbnail job that panics after claiming a small read: the check doesn't wait for it.
+    #[test]
+    fn a_panic_in_a_thumbnail_job_does_not_hold_up_the_check() {
+        let dir = std::env::temp_dir().join(format!("lc-check-panic-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["a.nef", "b.nef"] {
+            std::fs::write(dir.join(name), [7u8; 100]).unwrap();
+        }
+        let mut s = crate::Session::new().with_fs();
+        let paths = vec![dir.to_string_lossy().to_string()];
+        let (input, paths) = ScanInput::new(&mut s, &paths);
+        let (_out, plan) = list_with(input, &paths, &ScanProgress::default(), true);
+        let shared = new_shared(plan.files, plan.sources);
+        let job =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| head_for_thumb(&shared, 0, "a.nef", |_| panic!("a job that panics (test)"))));
+        assert!(job.is_err());
+        let (done, ended) = std::sync::mpsc::channel();
+        let worker = shared.clone();
+        std::thread::spawn(move || {
+            run(&worker, &plan.library, None, None, false);
+            done.send(()).unwrap();
+        });
+        ended.recv_timeout(std::time::Duration::from_secs(30)).expect("the check ends");
+        let progress = Checker { shared }.progress();
+        assert_eq!((progress.heads_done, progress.heads_total), (2, 2));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

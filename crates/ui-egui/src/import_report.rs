@@ -317,7 +317,16 @@ pub fn record_import(
     }
     log::info!("import report:\n{}", report.text());
     report.open = true;
-    app.import_report = Some(report);
+    match app.import_report.as_mut() {
+        // an import without warnings keeps the earlier ones in reach: they stay in the report
+        // and it joins them, as a synchronize run's does
+        Some(last) if warnings.is_empty() && last.photos() > 0 => {
+            last.groups.retain(|g| !matches!(g.kind, Kind::Duplicate | Kind::Restored));
+            last.absorb(report);
+            last.open = true;
+        }
+        _ => app.import_report = Some(report),
+    }
     line
 }
 
@@ -593,6 +602,23 @@ mod tests {
                 super::tr("Photos whose saved settings were not fully read")
             )
         );
+    }
+
+    /// An import that only skipped duplicates keeps an earlier import's warnings in the report it
+    /// opens, with this import's files and not those of the skipping import before it.
+    #[test]
+    fn skipped_duplicates_keep_the_earlier_warnings_in_reach() {
+        let mut app = crate::LccApp::new(lcc_engine::Session::new(), crate::Services::default());
+        super::record(&mut app, 2, &[warning("/a/1.nef", ImportWarningCode::UnmappedXmp)], false);
+        for path in ["/card/x.nef", "/card/y.nef"] {
+            super::record_import(&mut app, 0, &[], &[(path.to_string(), None)], &[]);
+        }
+        let r = app.import_report.as_ref().expect("a report");
+        let of = |kind| r.groups.iter().filter(|g| g.kind == kind).flat_map(|g| g.photos.iter().map(|p| p.0.as_str())).collect::<Vec<_>>();
+        assert!(r.open);
+        assert_eq!(of(super::Kind::Xmp), ["/a/1.nef"]);
+        assert_eq!(of(super::Kind::Duplicate), ["/card/y.nef"]);
+        assert!(r.intro().starts_with(&format!("{}: 2", super::tr("Photos imported"))), "{}", r.intro());
     }
 
     #[test]

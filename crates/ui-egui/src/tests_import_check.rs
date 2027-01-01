@@ -172,3 +172,141 @@ fn a_source_that_disappears_during_the_check_sets_no_marks() {
     let painted = h.painted_text().join("\n");
     assert!(painted.contains("The source is no longer available. Not checked: 1 files."), "{painted}");
 }
+
+/// A card with four photos the library knows and one new one (`n.png`). `k1` and `k2` were added
+/// from the card itself, so the review opens knowing they are in Recently Deleted; `u1` and `u2`
+/// were moved there, so only the check (held back by the shut gate) can tell. "Leave them" is
+/// chosen. Returns the ids of `k1`, `k2`, `u1`, `u2`.
+fn deleted_card(dir: &Scratch) -> (Headless, Arc<AtomicBool>, [u64; 4]) {
+    std::fs::create_dir_all(dir.path("old")).unwrap();
+    let from = ["card/k1.png", "card/k2.png", "old/u1.png", "old/u2.png"].map(|p| dir.path(p));
+    let mut session = lcc_engine::Session::new().with_fs();
+    let ids = [0, 1, 2, 3].map(|i| {
+        write_png(&from[i], 24 + 8 * i, i as u8 + 1);
+        let r = session.execute("library.import", &json!({"paths": [from[i]]})).unwrap();
+        r["imported"][0].as_u64().unwrap()
+    });
+    session.execute("photo.delete", &json!({"ids": ids})).unwrap();
+    std::fs::rename(&from[2], dir.path("card/u1.png")).unwrap();
+    std::fs::rename(&from[3], dir.path("card/u2.png")).unwrap();
+    write_png(&dir.path("card/n.png"), 72, 9);
+    let shut = Arc::new(AtomicBool::new(true));
+    let (gate, inner) = (shut.clone(), session.media.file_probe.clone().unwrap());
+    session.media.file_probe = Some(Arc::new(move |path: &str| {
+        while gate.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        inner(path)
+    }));
+    let mut h = Headless::new(LccApp::new(session, Services { png: None, ..Default::default() }), [1300.0, 900.0], 1.0);
+    h.app.run("file.addPhotos", json!({"paths": [dir.path("card")]})).unwrap();
+    assert!(h.step_until(T, |h| review(h).is_some()), "the review opens while the check waits");
+    let d = dialog(&mut h);
+    assert_eq!(names(d), ["k1.png", "k2.png", "n.png", "u1.png", "u2.png"]);
+    assert_eq!(d.trashed, [true, true, false, false, false], "only the card's own records are known yet");
+    d.set_on_deleted("");
+    assert_eq!(d.checked, [false, false, true, true, true]);
+    (h, shut, ids)
+}
+
+fn dialog(h: &mut Headless) -> &mut ImportDialog {
+    match &mut h.app.ui.dialog {
+        Some(Dialog::Import { opts }) => opts,
+        _ => panic!("no import review"),
+    }
+}
+
+fn names(d: &ImportDialog) -> Vec<&str> {
+    d.candidates.iter().map(|c| c.name.as_str()).collect()
+}
+
+/// Press Import, let the reads go, and say which of `ids` are still in Recently Deleted.
+fn import_and_still_deleted(h: &mut Headless, shut: &AtomicBool, ids: [u64; 4]) -> [bool; 4] {
+    let d = dialog(h).clone();
+    crate::import::start(&mut h.app, &d).unwrap();
+    h.app.ui.dialog = None;
+    shut.store(false, Ordering::Relaxed);
+    assert!(h.step_until(T, |h| h.app.import.is_none()));
+    assert!(h.app.session.catalog.photos().any(|p| p.file_name == "n.png" && !p.deleted), "the new photo came in");
+    ids.map(|id| h.app.session.catalog.photo(lcc_catalog::PhotoId(id)).unwrap().deleted)
+}
+
+#[test]
+fn early_import_restores_only_the_deleted_photo_that_was_ticked() {
+    let dir = Scratch::new("restore-one");
+    let (mut h, shut, ids) = deleted_card(&dir);
+    dialog(&mut h).click(0, false);
+    assert_eq!(import_and_still_deleted(&mut h, &shut, ids), [false, true, true, true]);
+}
+
+#[test]
+fn early_import_after_the_type_toggle_restores_nothing() {
+    let dir = Scratch::new("restore-type");
+    let (mut h, shut, ids) = deleted_card(&dir);
+    let d = dialog(&mut h);
+    d.check_type("PNG", false);
+    d.check_type("PNG", true);
+    assert_eq!(d.checked, [false, false, true, true, true]);
+    let changed = d.touched.keys().copied().collect::<Vec<_>>();
+    assert_eq!(import_and_still_deleted(&mut h, &shut, ids), [true, true, true, true]);
+    assert_eq!(changed, [2, 3, 4], "only the boxes it changed");
+}
+
+#[test]
+fn a_tick_set_before_a_photo_was_known_deleted_does_not_restore_it() {
+    for wait_for_check in [false, true] {
+        let dir = Scratch::new(if wait_for_check { "tick-late" } else { "tick-early" });
+        let (mut h, shut, ids) = deleted_card(&dir);
+        let d = dialog(&mut h);
+        d.click(3, false);
+        d.click(3, false);
+        assert!(d.checked[3]);
+        if wait_for_check {
+            shut.store(false, Ordering::Relaxed);
+            assert!(h.step_until(T, |h| !crate::import_check::busy(&h.app)));
+            assert_eq!(dialog(&mut h).checked, [false, false, true, false, false], "found deleted: unticked");
+        }
+        assert_eq!(import_and_still_deleted(&mut h, &shut, ids), [true, true, true, true], "waited: {wait_for_check}");
+    }
+}
+
+/// Check All, Shift-click and changing the choice, on files known to be deleted.
+#[test]
+fn only_ticks_on_known_deleted_files_are_restores() {
+    let candidate = |n: &str| lcc_engine::import::ImportCandidate { path: n.into(), name: n.into(), ..Default::default() };
+    let mut d = ImportDialog::new(["a", "b", "c"].map(candidate).to_vec());
+    d.set_trashed(vec![false, true, false]);
+    d.set_on_deleted("");
+    d.click(0, false);
+    d.click(2, true); // unticks a to c
+    d.click(0, false);
+    d.click(2, true); // ticks a to c: b is picked with the rest, as after a finished scan
+    assert_eq!(d.restore.iter().copied().collect::<Vec<_>>(), [1]);
+    d.check_all();
+    assert!(d.restore.is_empty() && d.checked == [true, false, true]);
+    d.click(1, false);
+    d.set_on_deleted("restore");
+    d.set_on_deleted("");
+    assert!(d.restore.is_empty() && d.checked == [true, false, true]);
+}
+
+/// A panic in the check's reads: the check still ends, with its progress line and activity row.
+#[test]
+fn a_panic_in_the_check_ends_it() {
+    let dir = Scratch::new("panic");
+    write_png(&dir.path("a.png"), 24, 1);
+    std::fs::copy(dir.path("a.png"), dir.path("card/a-copy.png")).unwrap();
+    let mut session = lcc_engine::Session::new().with_fs();
+    session.execute("library.import", &json!({"paths": [dir.path("a.png")]})).unwrap();
+    session.media.file_probe = Some(Arc::new(|_: &str| panic!("a read that panics (test)")));
+    let mut h = Headless::new(LccApp::new(session, Services { png: None, ..Default::default() }), [1300.0, 900.0], 1.0);
+    h.app.run("file.addPhotos", json!({"paths": [dir.path("card")]})).unwrap();
+    assert!(h.step_until(T, |h| review(h).is_some()));
+    assert!(h.step_until(T, |h| !crate::import_check::busy(&h.app)), "the check ends");
+    h.step();
+    assert_eq!(h.app.session.activity.list().iter().filter(|t| t.label == "Scanning folder").count(), 0);
+    let painted = h.painted_text().join("\n");
+    assert!(!painted.contains("Checking for duplicates") && !painted.contains("Duplicates found during import"), "{painted}");
+    let d = review(&h).expect("the review stays open");
+    assert!(d.checked == [true] && d.candidates[0].duplicate.is_none(), "the file is not marked");
+}

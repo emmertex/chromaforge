@@ -155,6 +155,10 @@ pub struct ImportDialog {
     /// them, except that a ticked one found to be a duplicate loses its tick.
     #[serde(skip)]
     pub touched: std::collections::BTreeMap<usize, bool>,
+    /// The files in Recently Deleted the user ticked while the review showed them as such: with
+    /// "Leave them" only these are restored (the `restore` param).
+    #[serde(skip)]
+    pub restore: std::collections::BTreeSet<usize>,
 }
 
 /// A candidate's file type, as the review groups them: its format, or its extension when the
@@ -228,6 +232,7 @@ impl ImportDialog {
                 *c = on;
             }
         }
+        self.restore.clear();
     }
     /// Candidate `i` is a file whose photo is only browsed (Local): the scan offers it (it isn't in the
     /// library). Importing it brings that record into the library where the file is, whatever the
@@ -272,7 +277,8 @@ impl ImportDialog {
     /// review had opened knowing it: a box the user unticked stays unticked, and a ticked one loses
     /// its tick when duplicates are skipped.
     pub fn confirm_duplicate(&mut self, i: usize, existing: Option<u64>, trashed: bool) {
-        let picked = self.touched.get(&i) == Some(&true);
+        // (a tick set before it was known to be deleted is no choice to restore it)
+        let picked = self.restore.contains(&i);
         let Some(c) = self.candidates.get_mut(i) else { return };
         c.duplicate = Some("content".into());
         c.existing = existing;
@@ -304,6 +310,7 @@ impl ImportDialog {
     /// Check All.
     pub fn check_all(&mut self) {
         self.touched.clear();
+        self.restore.clear();
         for i in 0..self.candidates.len() {
             let on = self.checked_by_default(i);
             if let Some(c) = self.checked.get_mut(i) {
@@ -314,6 +321,7 @@ impl ImportDialog {
     /// Uncheck All.
     pub fn uncheck_all(&mut self) {
         self.touched = (0..self.candidates.len()).map(|i| (i, false)).collect();
+        self.restore.clear();
         self.checked.iter_mut().for_each(|c| *c = false);
     }
     /// Candidate `i` is checked by Check All and the file type toggles: with "Leave them", a file in
@@ -338,10 +346,16 @@ impl ImportDialog {
     pub fn check_type(&mut self, ty: &str, on: bool) {
         for i in 0..self.candidates.len() {
             let same = self.candidates.get(i).is_some_and(|c| file_type(c) == ty);
-            let importable = self.checked_by_default(i);
-            if same && let Some(c) = self.checked.get_mut(i) {
-                *c = on && importable;
-                self.touched.insert(i, on);
+            let now = on && self.checked_by_default(i);
+            if same
+                && let Some(c) = self.checked.get_mut(i)
+                && *c != now
+            {
+                *c = now;
+                self.touched.insert(i, now);
+                if !now {
+                    self.restore.remove(&i);
+                }
             }
         }
     }
@@ -355,6 +369,9 @@ impl ImportDialog {
         // switching between restore and fresh keeps the user's per-cell choices
         let changed = self.on_deleted.is_empty() != choice.is_empty();
         self.on_deleted = choice.to_string();
+        if changed {
+            self.restore.clear();
+        }
         for i in (0..self.candidates.len()).filter(|_| changed) {
             if self.is_trashed(i)
                 && let Some(c) = self.checked.get_mut(i)
@@ -378,9 +395,22 @@ impl ImportDialog {
             {
                 *c = on;
                 self.touched.insert(k, on);
+                if on && self.trashed.get(k) == Some(&true) {
+                    self.restore.insert(k);
+                } else {
+                    self.restore.remove(&k);
+                }
             }
         }
         self.last_clicked = Some(i);
+    }
+    /// The checked files in Recently Deleted that were picked by hand.
+    fn restore_paths(&self) -> Vec<String> {
+        self.restore
+            .iter()
+            .filter(|&&i| self.checked.get(i) == Some(&true) && self.is_trashed(i) && self.importable(i))
+            .filter_map(|&i| self.candidates.get(i).map(|c| c.path.clone()))
+            .collect()
     }
     pub fn selected_paths(&self) -> Vec<String> {
         self.candidates
@@ -1089,6 +1119,7 @@ pub fn poll_scan(app: &mut LccApp, ctx: &egui::Context) {
             let mut d = *opts;
             d.candidates = out.candidates;
             d.touched.clear();
+            d.restore.clear();
             d.checked = (0..d.candidates.len()).map(|i| d.checked_by_default(i)).collect();
             d
         }
@@ -1278,12 +1309,12 @@ pub fn start(app: &mut LccApp, d: &ImportDialog) -> Result<Value, String> {
     if !meta_preset.is_empty() {
         *params.field_mut("metadataPreset") = json!(meta_preset);
     }
-    // Pressed while files are still being checked: they go in as they are, and the import compares
-    // every file's content itself. With "Leave them", one that turns out to be in Recently Deleted
-    // stays there (unless the user ticked one there by hand: then those are restored).
-    let checking = crate::import_check::progress(app).is_some_and(|p| !p.finished);
-    if checking && d.on_deleted.is_empty() && !d.touched.iter().any(|(i, on)| *on && d.is_trashed(*i)) {
+    // The import compares every file's content itself, also of files the review's check has not
+    // reached: with "Leave them", whatever turns out to be in Recently Deleted stays there, except
+    // the files the user picked there one by one.
+    if d.on_deleted.is_empty() {
         *params.field_mut("onDeleted") = json!("skip");
+        *params.field_mut("restore") = json!(d.restore_paths());
     }
     crate::import_check::stop(app);
     let total = queue.len();

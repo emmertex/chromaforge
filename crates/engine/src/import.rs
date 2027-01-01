@@ -112,6 +112,9 @@ impl OnDeleted {
 pub struct ImportOptions {
     /// A file that is in Recently Deleted: restore (default), skip, or import afresh.
     pub on_deleted: OnDeleted,
+    /// With [`OnDeleted::Skip`]: the files (by their path in the import) whose trashed photo is
+    /// restored all the same, the ones the person picked one by one.
+    pub restore: std::collections::HashSet<String>,
     pub mode: ImportMode,
     /// Applied to every imported photo (one History entry).
     pub preset: Option<lcc_develop::Preset>,
@@ -3758,7 +3761,10 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
                 let trashed = existing.filter(|id| s.catalog.photo(*id).is_some_and(|p| p.deleted));
                 match trashed {
                     // (browsing a folder in Local only looks: it never restores)
-                    Some(id) if opts.on_deleted == OnDeleted::Restore && !opts.local => {
+                    Some(id)
+                        if !opts.local
+                            && (opts.on_deleted == OnDeleted::Restore || opts.on_deleted == OnDeleted::Skip && opts.restore.contains(&path)) =>
+                    {
                         if !report.restored.contains(&id.0) {
                             ops.push(Op::SetDeleted { id, deleted: false });
                             // matched by content from another path, and the file the record
