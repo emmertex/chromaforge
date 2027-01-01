@@ -61,12 +61,13 @@ const SHARPNESS_POWER: f32 = 16.0;
 const NOISE_MARGIN: f32 = 2.0;
 /// Quantile of the first frame's band energy taken as the band's noise floor.
 const NOISE_QUANTILE: f64 = 0.1;
-/// Largest search radius (full-resolution pixels) refining a frame against its neighbour: the error left by the
-/// chained small-version alignment, relative to an already refined neighbour.
+/// Largest search radius (full-resolution pixels) refining a frame against its neighbour: more than the error of the one
+/// step between the two found on the small versions.
 const REFINE_RADIUS: usize = 8;
-/// Furthest (pixels of the small versions) refining may move a corner from where the small versions put it. They are right
-/// to a fraction of their pixel: on six stacks of 45 MP photos the largest right correction was 0.6. Above that (0.8, 1.0)
-/// it was part of the subject swaying where all the patches were, and the rest of the frame was turned along with it.
+/// Furthest refining may move a corner from where the small versions put it, in pixels of the small versions, because that
+/// is what their error scales with: 4.8 px of a 45 MP photo, 3.5 px of 24 MP. When most patches lie on one thing that
+/// swayed, the fit turns the whole frame along with it. On six stacks of 45 MP photos the largest right correction was 0.6
+/// and the two wrong ones, both in one stack, were 0.8 and 1.0. A sway too small to reach the limit still gets through.
 const MAX_SWING: f64 = 0.7;
 /// How many frames back a frame whose neighbour step fails is tried against.
 pub const BRIDGE: usize = 3;

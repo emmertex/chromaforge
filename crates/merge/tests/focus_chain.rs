@@ -1,7 +1,4 @@
-//! A focus stack whose photos have little in common: each is sharp only in a strip, and only a band of the scene has any
-//! texture. With a coarse grid of patches, and each photo placed by the chain of small versions from the reference where too
-//! few of them matched, the far end was 0.63 px off; on a dense grid, from one refined neighbour to the next, 0.15 px. (On a
-//! real stack of 201 photos the difference was 20 px and doubled edges.)
+//! Focus stacks whose photos are hard to refine against each other, generated so that the right alignment is known.
 
 use lcc_geom::{Homography, Point};
 use lcc_merge::focus::{FocusOptions, Load, stack_focus};
@@ -41,6 +38,9 @@ fn motion(k: usize) -> Homography {
     Homography([c, -n, cx + dx - c * cx + n * cy, n, c, cy + dy - n * cx - c * cy, 0.0, 0.0, 1.0])
 }
 
+/// Each photo is sharp only in a strip, and only a band of the scene has any texture. With a coarse grid of patches, and a
+/// photo placed by the chain of small versions from the reference where too few of them matched, the worst corner was
+/// 0.63 px off. On a dense grid, each photo placed from its refined neighbour, it is 0.15 px.
 #[test]
 fn photos_with_little_to_match_stay_in_line() {
     let (fine, mid, coarse) = (grain(1, 0.8), grain(2, 2.2), grain(3, 7.0));
@@ -122,18 +122,48 @@ fn error_with_a_swaying_object(sway: f64) -> f64 {
     assert!(r.skipped.is_empty(), "{:?}", r.skipped);
     let to_scene = motion(r.reference).inverse().unwrap();
     let errors: Vec<f64> = (0..N).map(|k| corner_error(&r.alignments[k].h, &motion(k).mul(&to_scene), W as f64, H as f64)).collect();
-    eprintln!(
-        "sway {sway} px: reference {}, corner errors {errors:.3?} px, {:?}",
-        r.reference,
-        r.alignments.iter().map(|a| a.inliers).collect::<Vec<_>>()
-    );
+    eprintln!("sway {sway} px: corner errors {errors:.3?} px");
     errors.into_iter().fold(0.0, f64::max)
 }
 
-/// A flower that sways in the wind and holds all the patches must not turn the whole photo along with it (on a real stack
-/// of 75 photos another flower, where nothing had matched, got echoed edges).
+/// A flower that sways in the wind and holds all the patches must not turn the whole photo along with it, which doubles
+/// edges elsewhere in the frame.
 #[test]
 fn a_swaying_object_does_not_turn_the_photo() {
     let e = error_with_a_swaying_object(2.0);
     assert!(e < 1.5, "corner error {e:.2} px");
+}
+
+/// A photo with nothing to match at full size lies beside its refined neighbour, off by the error of the one step between
+/// the two, not by that of every step from the reference. The small versions here are each `DRIFT` px further off.
+#[test]
+fn a_photo_that_cannot_be_refined_stays_beside_its_neighbour() {
+    const N: usize = 5;
+    const DRIFT: f64 = 1.5;
+    let (fine, coarse) = (grain(1, 1.6), grain(3, 7.0));
+    let photo = |k: usize, off: f64| {
+        let back = motion(k).inverse().unwrap();
+        Rgb32f::from_fn(W, H, |x, y| {
+            let q = back.apply(Point::new(x as f64 + 0.5 - off, y as f64 + 0.5));
+            let at = |p: &Plane| lcc_merge::features::bilinear(p, q.x.clamp(0.0, W as f64) as f32, q.y.clamp(0.0, H as f64) as f32);
+            [0.15 * (1.0 + 0.1 * at(&fine) + 0.15 * at(&coarse)).max(0.0); 3]
+        })
+    };
+    let load = |i: usize, what: Load| -> Result<Frame, MergeError> {
+        let small = W * 1200 / 8256;
+        let img = match what {
+            Load::Align => fit(&photo(i, DRIFT * i as f64), small, small, Filter::Box),
+            // the first photo is the furthest from the reference, the most magnified one
+            _ if i == 0 => Rgb32f::from_fn(W, H, |_, _| [0.15; 3]),
+            _ => photo(i, 0.0),
+        };
+        Ok(Frame::from_linear_rec2020(img, None))
+    };
+    let r = stack_focus(N, &load, &FocusOptions::default(), &no_progress).unwrap();
+    assert_eq!((r.reference, r.skipped.len()), (N - 1, 0));
+    let to_scene = motion(r.reference).inverse().unwrap();
+    let errors: Vec<f64> = (0..N).map(|k| corner_error(&r.alignments[k].h, &motion(k).mul(&to_scene), W as f64, H as f64)).collect();
+    eprintln!("corner errors {errors:.3?} px");
+    assert!(errors[1..].iter().all(|e| *e < 0.35), "corner errors {errors:.3?} px");
+    assert!(errors[0] < 2.0 * DRIFT, "corner errors {errors:.3?} px");
 }

@@ -5,10 +5,10 @@
 //! pixel off: merged frames that far apart blur the result. Here the motion is fitted again at
 //! full size:
 //!
-//! 1. **Sites.** The reference is cut into a grid of cells (≈ [`CELLS`] along the long edge, [`DENSE_CELLS`] for a focus stack); in
-//!    each, the [`PATCH`]-pixel square with the most two-dimensional texture (the smaller
-//!    eigenvalue of its gradient structure tensor, so a straight edge, which only fixes one
-//!    direction, doesn't count) is a site.
+//! 1. **Sites.** The reference is cut into a grid of cells (≈ [`CELLS`] along the long edge, four
+//!    times as many for a focus stack: [`dense_sites`]); in each, the [`PATCH`]-pixel square with
+//!    the most two-dimensional texture (the smaller eigenvalue of its gradient structure tensor,
+//!    so a straight edge, which only fixes one direction, doesn't count) is a site.
 //! 2. **Matching.** Each site's patch is compared with the frame resampled through the current
 //!    alignment, by normalised cross-correlation (immune to the frames' different brightness and
 //!    contrast) over integer offsets within a search radius, counting only pixels usable in both
@@ -20,7 +20,8 @@
 //!    one, as [`crate::align::align_pair`] does. A second, narrower pass starts from that fit.
 //!
 //! When too few patches match, or the fit isn't a plausible handheld motion, the alignment found
-//! on the small versions stays. (The refined fit is not scored against that start.)
+//! on the small versions stays. (The refined fit is not scored against that start here; a focus stack
+//! also refuses one that moves a corner too far from it.)
 
 use lcc_geom::{Homography, Point};
 use lcc_raster::{Plane, Rgb32f};
@@ -34,7 +35,7 @@ pub const PATCH: usize = 48;
 /// Cells along the long edge (sites are picked one per cell).
 pub const CELLS: usize = 24;
 /// The same for a focus stack ([`dense_sites`]): two neighbours are sharp together only in a thin slice, and a grid of
-/// [`CELLS`] puts too few patches in it (on a 201-photo macro stack 80 photos were refined with 24 cells, 170 with 96).
+/// [`CELLS`] puts too few patches in it (in a macro stack of about 200 photos, 80 could be refined with 24 cells and 169 with 96).
 const DENSE_CELLS: usize = 96;
 /// RANSAC inlier threshold at full resolution (pixels).
 pub const THRESH: f64 = 0.75;
