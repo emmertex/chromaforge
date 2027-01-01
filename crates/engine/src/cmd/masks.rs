@@ -772,7 +772,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Brush Stroke",
             [],
             None,
-            "{id?: maskId, component?: index, points: [[x,y],…] normalized, size?: the solid core's radius, fraction of long edge (0.03), feather?: 0..100, the soft halo outside the core, flow?, density?, erase?: bool, model?: 1 Lightroom's brush (default) | 0 the brush of strokes saved before it (size = the whole dab, feather inward), autoMask?: bool, autoRange?: -100 (tight) … 0 (default, Lightroom's limits) … 100 (wide), how different a pixel may be from the one under the dab and still take Auto Mask's paint (the limits scale by ½ … 2), kept with the stroke, pressure?: [p,…] pen pressure 0..1 per point (scales each dab's size and flow; omitted: full), runs?: [{points, erase?, size?, feather?, flow?, density?, pressure?}, …] (one gesture in parts painted with different modes, e.g. ⌥ / Alt pressed and let go during it: each run is a stroke, the values left out taken from the top level; instead of `points`), continue?: bool (the stroke being painted, sent again as it grows: it replaces the component's last `replace` strokes, so it shows live), replace?: n (with `continue`: how many strokes the gesture sent last time, 1), connect?: bool (start from the last point of the mask's last stroke (⇧-click), size / feather / flow tapering from that stroke's to these)} → {activeMask, connected}",
+            "{id?: maskId, component?: index, points: [[x,y],…] normalized, name? and values?: the name and the settings (as mask.adjust takes them) of the mask this stroke makes, instead of the next mask's, which stay as they are (both ignored for a stroke into an existing mask), size?: the solid core's radius, fraction of long edge (0.03), feather?: 0..100, the soft halo outside the core, flow?, density?, erase?: bool, model?: 1 Lightroom's brush (default) | 0 the brush of strokes saved before it (size = the whole dab, feather inward), autoMask?: bool, autoRange?: -100 (tight) … 0 (default, Lightroom's limits) … 100 (wide), how different a pixel may be from the one under the dab and still take Auto Mask's paint (the limits scale by ½ … 2), kept with the stroke, pressure?: [p,…] pen pressure 0..1 per point (scales each dab's size and flow; omitted: full), runs?: [{points, erase?, size?, feather?, flow?, density?, pressure?}, …] (one gesture in parts painted with different modes, e.g. ⌥ / Alt pressed and let go during it: each run is a stroke, the values left out taken from the top level; instead of `points`), continue?: bool (the stroke being painted, sent again as it grows: it replaces the component's last `replace` strokes, so it shows live), replace?: n (with `continue`: how many strokes the gesture sent last time, 1), connect?: bool (start from the last point of the mask's last stroke (⇧-click), size / feather / flow tapering from that stroke's to these)} → {activeMask, connected}",
             has_active,
             |s, p| {
                 // one stroke, or one per run of a gesture painted in parts (⌥ / Alt pressed and let go during it)
@@ -789,6 +789,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let connect = bool_or(p, "connect", false) && new.len() == 1 && !again;
                 let mut connected = false;
                 let next = s.next_mask_id_here();
+                let name = super::str_opt(p, "name", "mask.brushStroke")?.map(str::trim).filter(|n| !n.is_empty());
                 let want = mask_id_param(p, "mask.brushStroke")?.or(s.active_mask);
                 // (the next-mask settings are used up only when a new mask is made)
                 let exists = want.is_some_and(|m| s.active().and_then(|id| s.develop_of(id)).is_some_and(|d| d.masks.iter().any(|x| x.id == m)));
@@ -797,7 +798,15 @@ pub fn specs() -> Vec<CommandSpec> {
                 if !exists && s.active().and_then(|id| s.develop_of(id)).is_some_and(|d| d.masks.len() >= MAX_MASKS) {
                     return Err(bad("mask.brushStroke", format!("a photo holds at most {MAX_MASKS} masks")));
                 }
-                let adjust = if exists { LocalAdjustments::default() } else { super::mask_effects::new_mask_adjust(s, "brush") };
+                let adjust = match p.get("values").filter(|v| !v.is_null()) {
+                    _ if exists => LocalAdjustments::default(),
+                    Some(v) => {
+                        let mut a = serde_json::to_value(LocalAdjustments::default()).unwrap_or_default();
+                        lcc_develop::presets::deep_merge(&mut a, v);
+                        clamp_local(serde_json::from_value(a).map_err(|e| bad("mask.brushStroke", e.to_string()))?)
+                    }
+                    None => super::mask_effects::new_mask_adjust(s, "brush"),
+                };
                 // the Brush component armed on the photo: strokes and erasing go into THAT one (its
                 // own Add or Subtract); a component that isn't a Brush, or isn't there, is refused
                 let target_comp = match p.get("component").filter(|v| !v.is_null()) {
@@ -816,7 +825,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     let i = match want.and_then(|m| masks.iter().position(|x| x.id == m)) {
                         Some(i) => i,
                         None => {
-                            masks.push(Mask { id: next, name: format!("Mask {next}"), adjust, ..Default::default() });
+                            let name = name.map_or_else(|| format!("Mask {next}"), str::to_string);
+                            masks.push(Mask { id: next, name, adjust, ..Default::default() });
                             *active = Some(next);
                             masks.len() - 1
                         }

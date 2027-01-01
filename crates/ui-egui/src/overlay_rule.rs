@@ -59,6 +59,9 @@ impl LccApp {
 
     /// Whether the selected mask, or the one a tool is armed to make, is judged by its effect (it has settings).
     fn overlay_judged(&self) -> bool {
+        if crate::panels::masking::own_mask(self).is_some() {
+            return true;
+        }
         match self.session.active_mask {
             Some(_) => self.active_mask_has_settings(),
             None => self.session.mask_next != lcc_develop::LocalAdjustments::default(),
