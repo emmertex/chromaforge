@@ -470,7 +470,7 @@ fn show_group(
     register(ui.ctx(), if favorites { key.clone() } else { format!("presetGroup:{path}") }, r);
 
     let is_drop_target = (app.ui.dragging_preset.is_some()
-        || app.ui.dragging_preset_group.as_ref().is_some_and(|g| g != &path && !path.starts_with(&format!("{g}/"))))
+        || app.ui.dragging_preset_group.as_ref().is_some_and(|g| !crate::preset_order::in_subtree(&path, g)))
         && resp.hovered();
 
     if is_drop_target {
@@ -530,7 +530,7 @@ fn show_group(
                         let _ = app.run("preset.moveGroup", json!({"group": &path, "parent": null}));
                     }
                     for g in all_user_folders {
-                        if g != &path && !g.starts_with(&format!("{path}/")) && ui.button(g).clicked() {
+                        if !crate::preset_order::in_subtree(g, &path) && ui.button(g).clicked() {
                             let _ = app.run("preset.moveGroup", json!({"group": &path, "parent": g}));
                         }
                     }

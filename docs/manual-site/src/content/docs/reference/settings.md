@@ -56,8 +56,9 @@ Its own page (General keeps none of it): every editor Photo ▸ Edit In offers, 
 - **PhotoCraft** and **Other editor**: where each is, and the copy's file type, bit depth and colour space.
 - **The saved editors**: **Add Editor** makes a row; clicking it opens the form (name, application with the photo
   editors found on this machine or Browse…, launch options, and the file it hands over: format, bit level, colour
-  space, or the original with an XMP sidecar). Photo ▸ Edit In lists them all; the Edit In Presets dialog edits the
-  same list. See [Stacks](../../library/stacks/).
+  space, or the original with an XMP sidecar). Click **Save** to apply changes to the open row. **Cancel** or opening
+  another row discards unsaved changes. Photo ▸ Edit In lists them all; the Edit In Presets dialog edits the same list.
+  See [Stacks](../../library/stacks/).
 
 ## Import
 

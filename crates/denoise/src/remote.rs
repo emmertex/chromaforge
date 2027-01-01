@@ -460,7 +460,12 @@ impl Remote {
 
     fn reply(&self, r: &mut BufReader<TcpStream>) -> Result<Value, Error> {
         let line = read_line(r).map_err(|e| self.err(e))?.ok_or_else(|| self.err("the connection closed"))?;
-        let v: Value = serde_json::from_str(&line).map_err(|_| self.err("malformed reply"))?;
+        self.accepted(&line)
+    }
+
+    /// The header line of an answer, when the server says the request succeeded.
+    fn accepted(&self, line: &str) -> Result<Value, Error> {
+        let v: Value = serde_json::from_str(line).map_err(|_| self.err("malformed reply"))?;
         if v.get("ok").and_then(Value::as_bool) != Some(true) {
             return Err(self.err(v.get("error").and_then(Value::as_str).unwrap_or("request failed")));
         }
@@ -515,29 +520,63 @@ impl Remote {
             return Err(Error::Input(format!("a tile of {} samples for {t}-cell tiles", input.len())));
         }
         let pooled = self.pool.lock().unwrap_or_else(PoisonError::into_inner).pop();
-        let (mut r, mut s) = match pooled {
-            Some(c) => c,
-            None => self.connect()?,
-        };
-        let req = json!({"v": PROTOCOL, "token": self.token, "op": "run", "model": self.model_sha256, "tile": t});
-        write_payload(&mut s, req, input).map_err(|e| self.err(e))?;
-        s.flush().map_err(|e| self.err(e))?;
-        let v = self.reply(&mut r)?;
-        if field(&v, "tile") != Some(t) {
-            return Err(self.err("the answer is for another tile size"));
+        if let Some(kept) = pooled {
+            // a connection kept from an earlier tile may have been closed since (the server drops an idle one): that is
+            // not the server failing this tile, which is asked for again on a new connection
+            match self.exchange(kept, input) {
+                Err(Failed::Gone(_)) => {}
+                answer => return answer.map_err(Failed::into_error),
+            }
         }
-        let bytes = field(&v, "bytes").ok_or_else(|| self.err("an answer without its size"))?;
-        let scale = scale_of(&v).map_err(|e| self.err(e))?;
-        let out = read_payload(&mut r, bytes, 3 * 4 * t * t, scale).map_err(|e| self.err(e))?;
+        self.exchange(self.connect()?, input).map_err(Failed::into_error)
+    }
+
+    /// Ask for one tile on `connection`, which is kept for the next one when the answer is good.
+    fn exchange(&self, (mut r, mut s): (BufReader<TcpStream>, TcpStream), input: &[f32]) -> Result<Vec<f32>, Failed> {
+        let t = self.tile;
+        let io = |e: std::io::Error| if connection_gone(&e) { Failed::Gone(self.err(e)) } else { Failed::Other(self.err(e)) };
+        let req = json!({"v": PROTOCOL, "token": self.token, "op": "run", "model": self.model_sha256, "tile": t});
+        write_payload(&mut s, req, input).map_err(io)?;
+        s.flush().map_err(io)?;
+        // (not a byte of an answer: the connection was gone)
+        let line = read_line(&mut r).map_err(io)?.ok_or_else(|| Failed::Gone(self.err("the connection closed")))?;
+        let v = self.accepted(&line).map_err(Failed::Other)?;
+        if field(&v, "tile") != Some(t) {
+            return Err(Failed::Other(self.err("the answer is for another tile size")));
+        }
+        let bytes = field(&v, "bytes").ok_or_else(|| Failed::Other(self.err("an answer without its size")))?;
+        let scale = scale_of(&v).map_err(|e| Failed::Other(self.err(e)))?;
+        let out = read_payload(&mut r, bytes, 3 * 4 * t * t, scale).map_err(|e| Failed::Other(self.err(e)))?;
         self.pool.lock().unwrap_or_else(PoisonError::into_inner).push((r, s));
         // the other computer's numbers go straight into the render. `unpack` already refuses the half-float patterns
         // of infinity and NaN; this is the same check for what they became (a scale cannot make a finite sample
         // infinite, but a failed tile is run here instead by `Shared` if it ever did)
         if !out.iter().all(|v| v.is_finite()) {
-            return Err(self.err("the answer holds values that aren't finite"));
+            return Err(Failed::Other(self.err("the answer holds values that aren't finite")));
         }
         Ok(out)
     }
+}
+
+/// Why an exchange with the server gave no tile.
+enum Failed {
+    /// The connection was no longer there: nothing of an answer came.
+    Gone(Error),
+    Other(Error),
+}
+
+impl Failed {
+    fn into_error(self) -> Error {
+        match self {
+            Failed::Gone(e) | Failed::Other(e) => e,
+        }
+    }
+}
+
+/// Whether an I/O error says the connection is no longer there (a timeout is not: the server may still be at work).
+fn connection_gone(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind as Kind;
+    matches!(e.kind(), Kind::BrokenPipe | Kind::ConnectionReset | Kind::ConnectionAborted | Kind::NotConnected | Kind::UnexpectedEof)
 }
 
 /// Tiles on the server when one of its slots is free, else (and for any tile it fails) on `local`: the server adds
@@ -647,6 +686,41 @@ mod tests {
         let busy = Remote::new(&addr, TOKEN, "aa11", T).with_slots(1);
         busy.busy.store(1, Ordering::SeqCst);
         assert!(busy.try_run(&tile_input(0.0)).is_none());
+    }
+
+    /// The server closes a connection left idle: the next tile is asked for again on a new one and counts no failure,
+    /// so pauses never add up to giving the server up.
+    #[test]
+    fn a_tile_after_the_server_closed_the_idle_connection_is_not_a_failure() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let opts = ServerOptions { token: TOKEN.into(), timeout: Duration::from_millis(500), ..Default::default() };
+        std::thread::spawn(move || serve(l, id("aa11"), T, "x".into(), model(2.0), opts, Arc::new(|_| {})));
+        let remote = Remote::new(&addr, TOKEN, "aa11", T);
+        remote.hello().unwrap();
+        // the kept connection is the greeting's in the first round, the first round's in the second
+        for round in 0..2 {
+            std::thread::sleep(Duration::from_millis(1200));
+            let answer = remote.try_run(&tile_input(0.1)).unwrap();
+            assert!(answer.is_ok(), "{round}: {answer:?}");
+        }
+        assert_eq!((remote.failures(), remote.last_error()), (0, None));
+    }
+
+    /// An error the server answers with is its answer: the tile is not asked for twice.
+    #[test]
+    fn a_tile_the_server_refuses_on_a_kept_connection_is_not_asked_again() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let counted = runs.clone();
+        let refuse = move |_: &[f32]| -> Result<Vec<f32>, Error> {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Err(Error::Runtime("no".into()))
+        };
+        let addr = start("aa11", Arc::new(refuse));
+        let remote = Remote::new(&addr, TOKEN, "aa11", T);
+        remote.hello().unwrap();
+        assert!(remote.try_run(&tile_input(0.0)).unwrap().is_err());
+        assert_eq!((runs.load(Ordering::SeqCst), remote.failures()), (1, 1));
     }
 
     #[test]

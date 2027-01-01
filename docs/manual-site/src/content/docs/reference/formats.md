@@ -15,7 +15,7 @@ sidebar:
 | WebP | yes | yes |
 | JPEG XL | yes | yes (lossy or lossless, native builds) |
 | AVIF | yes (native builds) | yes (8/10-bit, PQ / HLG HDR, gain map HDR) |
-| HEIC / HEIF | yes in release builds, and on Android | no |
+| HEIC / HEIF | yes in release builds, and on Android; 4:2:0, 4:2:2, 4:4:4 and monochrome. Canon and Sony HIF files (`.hif`) are not imported | no |
 | PSD / PSB | merged composite | PSD; also Edit In round trips (TIFF) |
 | GIF, BMP | yes | no |
 | OpenEXR | no | yes (scene-linear half / float, linear Rec. 2020 or ACEScg) |

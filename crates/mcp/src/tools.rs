@@ -284,7 +284,7 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
                     "hdr": {"type": "boolean", "description": "HDR output for photos edited in HDR (develop.hdr): JPEG as an ISO 21496-1 gain map JPEG, AVIF as 10-bit, PNG and JPEG XL as 16-bit Rec. 2020 PQ, 32-bit TIFF with highlights above 1; other formats and SDR edits export as usual"},
                     "hdrTransfer": {"type": "string", "enum": ["pq", "hlg"], "description": "Transfer curve of HDR AVIF output (default pq): pq = SMPTE ST 2084, hlg = ITU-R BT.2100 hybrid log-gamma"},
                     "pluginDestination": {"type": "object", "description": "Send the exported files on to a plug-in export destination: {plugin, destination, args?} (see plugin.exportDestinations)"},
-                    "addToPhotos": {"type": "boolean", "description": "macOS: after writing the files, add them to Apple Photos (Apple Events to Photos' import; the first time, macOS asks the user to allow the app to control Photos). The outcome is `applePhotos` in the result, the import job: {job, running, requested, album, imported?, ids?, warning?, error?}; headless waits for Photos, the desktop app returns the running job (outcome: command export.photosImports {job}). The files are written either way. An error before exporting on other platforms, or while another import is reserved or running"},
+                    "addToPhotos": {"type": "boolean", "description": "macOS: after writing the files, add them to Apple Photos (Apple Events to Photos' import; the first time, macOS asks the user to allow the app to control Photos). The outcome is `applePhotos` in the result, the import job: {job, running, requested, album, imported?, ids?, warning?, error?, filesSent?} (more than 200 files go in batches of 200: when a later one fails, error comes with imported, ids and filesSent, the files of the finished batches; Photos may also have some of the failed one); headless waits for Photos, the desktop app returns the running job (outcome: command export.photosImports {job}). The files are written either way. An error before exporting on other platforms, or while another import is reserved or running"},
                     "photosAlbum": {"type": "string", "description": "With addToPhotos: the album to add them to, a top-level Photos album of exactly this name, made when missing (several of that name: nothing is added); default none"},
                     "watermark": {"description": "Text, or {text, vertical (boolean; defaults to false: upright columns right to left), size (text height as a fraction of the short edge, 0.005..0.5; default 0.035), opacity (0..1; default 0.7), anchor (topLeft|top|topRight|left|center|right|bottomLeft|bottom|bottomRight), insetX (margin from the left or right edge as a fraction of the short edge, 0..0.4; default 0.025), insetY (margin from the top or bottom edge, same units), inset (sets both), rotation (degrees clockwise: 0|90|180|270; default 0; the watermark is sized before it is turned), color [r,g,b] (sRGB 0..255), shadow (boolean), image (path of a graphic drawn instead of the text), imageWidth (fraction of the photo's width, 0.01..1; default 0.2)}. Unknown keys and out-of-range sizes are errors"}
                 });
@@ -645,7 +645,7 @@ fn render_photo(b: &mut dyn Backend, args: &Value) -> ToolResult {
     let format = args.get("format").and_then(Value::as_str).unwrap_or("png");
     // The PNG comes back in the reply: with `--connect` the app may run on another machine, where a temp file path
     // means nothing here (upstream #3312).
-    let mut meta = match b.call("ui.render", json!({"id": id, "size": size, "inline": true})) {
+    let mut meta = match b.call("ui.render", json!({"id": id, "size": size, "inline": true, "written": save_to.is_some()})) {
         Ok(m) => m,
         Err(e) => return ToolResult::error(e),
     };
@@ -662,7 +662,7 @@ fn render_photo(b: &mut dyn Backend, args: &Value) -> ToolResult {
         Err(e) => return ToolResult::error(e),
     };
     let path = tmp.file.to_string_lossy().to_string();
-    let mut meta = match b.call("ui.render", json!({"id": id, "size": size, "path": path})) {
+    let mut meta = match b.call("ui.render", json!({"id": id, "size": size, "path": path, "written": save_to.is_some()})) {
         Ok(m) => m,
         Err(e) => return ToolResult::error(e),
     };

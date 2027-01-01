@@ -735,6 +735,11 @@ fn pairing_box(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, p: &Value) {
 fn catalogue(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, st: &Value) {
     super::settings::heading(ui, t, "This Catalog");
     let cat = st.get("catalogue").filter(|c| !c.is_null()).cloned();
+    if cat.as_ref().is_some_and(|c| c.field("opening") == true) && !crate::settings_search::off_screen(ui.ctx()) {
+        // (whether this catalog syncs, and with what, isn't read yet)
+        ui.label(tr("Opening your catalog"));
+        return;
+    }
     let Some(cat) = cat else {
         super::settings::hint(ui, t, "Open a catalog saved on this computer to sync it.");
         return;
@@ -757,7 +762,11 @@ fn catalogue(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, st: &Value) {
             group_box(app, ui, t, st, &g);
             collections(app, ui, t, &cat, &g);
         }
-        None => start_box(app, ui, t, st, photos),
+        // (set up, perhaps, but the record that says so can't be read just now)
+        None => match cat.get("error").and_then(Value::as_str) {
+            Some(why) => super::settings::hint(ui, t, why),
+            None => start_box(app, ui, t, st, photos),
+        },
     }
 }
 

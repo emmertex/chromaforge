@@ -124,6 +124,21 @@ mod tests {
         assert!(matches!(open(&bad), Err(SftpOpenError::Failed(e)) if e.contains("rejected")));
     }
 
+    // test code, though the lint doesn't see it in an included file's helper
+    #[allow(clippy::unwrap_used)]
+    mod contract {
+        include!("../../../plugins/tests/sftp_contract/mod.rs");
+    }
+
+    /// The real connection keeps the same contract as the fake the host calls are tested against.
+    #[test]
+    fn the_real_connection_keeps_the_contract_of_the_trait() {
+        let srv = sftp_testserver::start(23).unwrap();
+        let mut c = open(&target(srv.port, vec![srv.fingerprint.clone()])).unwrap();
+        c.mkdir("/work").unwrap();
+        contract::conn_contract(c.as_mut(), "/work");
+    }
+
     /// A server the user saved (`web.saveServer` + `web.trustServer`): the host gets its login
     /// (from the keychain) and its pinned key, and logs in with them.
     #[test]

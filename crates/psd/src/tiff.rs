@@ -1436,7 +1436,11 @@ pub mod transcode {
 
         /// One pattern of a `Patt` block (the data after its u32 length).
         fn pattern(t: &mut Tx<'_>) -> Result<()> {
-            t.u32()?;
+            // The versions `patterns.rs` reads: another one may lay its fields out differently.
+            let version = t.u32()?;
+            if version != crate::patterns::PATTERN_VERSION {
+                return Err(PsdError::invalid(format!("pattern version {version}")));
+            }
             let mode = t.u32()?;
             t.u16()?;
             t.u16()?;
@@ -1445,12 +1449,15 @@ pub mod transcode {
             if mode == 2 {
                 t.raw(768)?;
                 // Some writers follow the palette with 4 extra bytes before the array list version.
-                let next_is_version = t.r.clone().u32().is_ok_and(|v| v == 3);
+                let next_is_version = t.r.clone().u32().is_ok_and(|v| v == crate::patterns::ARRAY_LIST_VERSION);
                 if !next_is_version && t.remaining() >= 4 {
                     t.raw(4)?;
                 }
             }
-            t.u32()?;
+            let lists = t.u32()?;
+            if lists != crate::patterns::ARRAY_LIST_VERSION {
+                return Err(PsdError::invalid(format!("virtual memory array list version {lists}")));
+            }
             t.sized_region(false, |v| {
                 v.i32s(4)?;
                 let count = v.u32()?;
@@ -1715,8 +1722,8 @@ pub mod transcode {
         }
     }
 
-    /// The transcoder is a second reader of the structures `descriptor.rs`, `layer.rs` and
-    /// `filter_effects.rs` parse. These tests feed both the same valid and hostile bytes and
+    /// The transcoder is a second reader of the structures `descriptor.rs`, `layer.rs`,
+    /// `filter_effects.rs` and `patterns.rs` parse. These tests feed both the same valid and hostile bytes and
     /// require the same verdict (accepted or refused, and the kind of refusal), so a limit or a
     /// layout fixed in one reader cannot silently stay wrong in the other.
     #[cfg(test)]
@@ -2139,6 +2146,44 @@ pub mod transcode {
             v.extend_from_slice(&(section.len() as u64).to_be_bytes());
             v.extend_from_slice(&section);
             v
+        }
+
+        /// `body` is one pattern record, without the length a `Patt` block puts before it.
+        fn pattern_agrees(what: &str, body: &[u8]) -> bool {
+            let mut block = (body.len() as u32).to_be_bytes().to_vec();
+            block.extend_from_slice(body);
+            agree(what, body, crate::patterns::parse_pattern_block(&block).map(|_| None), Tx::pattern)
+        }
+
+        /// Only pattern version 1 and array list version 3 are read, by both: the transcoder used
+        /// to convert the others without a warning.
+        #[test]
+        fn a_pattern_of_another_version_is_refused_alike() {
+            let plane: Vec<u8> = (0..16u8).collect();
+            let pattern = crate::patterns::PsdPattern {
+                mode: 3,
+                width: 4,
+                height: 4,
+                name: "dots".into(),
+                id: "abc".into(),
+                palette: None,
+                depth: 8,
+                channels: vec![plane.clone(), plane.clone(), plane],
+                alpha: None,
+            };
+            let block = crate::patterns::write_pattern_block(std::slice::from_ref(&pattern)).unwrap();
+            let len = u32::from_be_bytes(block[..4].try_into().unwrap()) as usize;
+            let body = &block[4..4 + len];
+            assert!(pattern_agrees("as written", body));
+            // The image mode (offset 4) is also 3, so the array list version is searched for past the fixed header.
+            let lists = 12 + body[12..].windows(4).position(|w| w == [0, 0, 0, 3]).unwrap();
+            for (at, others) in [(0, [0u32, 2, 3]), (lists, [0u32, 2, 4])] {
+                for version in others {
+                    let mut other = body.to_vec();
+                    other[at..at + 4].copy_from_slice(&version.to_be_bytes());
+                    assert!(!pattern_agrees(&format!("version {version} at {at}"), &other), "{version} at {at} was accepted");
+                }
+            }
         }
 
         fn filter_effects_agrees(what: &str, data: &[u8]) -> bool {

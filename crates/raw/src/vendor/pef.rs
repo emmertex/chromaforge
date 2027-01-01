@@ -18,7 +18,7 @@
 //! The samples are one Bayer plane of 8 to 16 bits (the files seen are 12 or 14); any other depth or sample count is
 //! unsupported.
 
-use super::{EXIF_CFA_PATTERN, active_rows, black_from_columns, cfa_2x2, cfa_from_exif, white_from_data};
+use super::{EXIF_CFA_PATTERN, active_rows, black_from_columns, byte_words, cfa_2x2, cfa_from_exif, maker_note, white_from_data};
 
 use crate::tiffraw::{Packing, read_image_in};
 use crate::{BlackLevel, Cfa, ColorData, Mode, OpcodeLists, RawData, RawError, RawFormat, RawImage, Rect, Result};
@@ -62,7 +62,8 @@ impl Huffman {
     }
 }
 
-/// MSB-first bit reader that yields zeros past the end.
+/// MSB-first bit reader that yields zeros past the end (callers check [`Bits::overrun`]); the one such reader of the
+/// vendor decoders that treat a short stream that way.
 pub(crate) struct Bits<'a> {
     src: &'a [u8],
     pos: usize,
@@ -285,7 +286,7 @@ fn cfa_layout(tiff: &Tiff, ifd0: &Ifd) -> Result<Cfa> {
 fn kelvin_presets(mn: Option<&makernote::MakerNote>) -> Option<crate::kelvin_presets::KelvinPresets> {
     let mn = mn?;
     let lcc_tiff::Value::Undefined(b) = mn.ifd.value(KELVIN_WB)? else { return None };
-    let words: Vec<u16> = b.as_chunks::<2>().0.iter().map(|c| mn.order.u16(*c)).collect();
+    let words: Vec<u16> = byte_words(b, mn.order).collect();
     let points = words
         .get(1..)?
         .as_chunks::<4>()
@@ -312,9 +313,7 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
         return Err(RawError::Unsupported(format!("PEF with {} samples per pixel", info.samples_per_pixel)));
     }
     let cfa = cfa_layout(&tiff, ifd0)?;
-    let make = ifd0.string(t::MAKE).unwrap_or_default();
-    let mn =
-        tiff.exif().and_then(|e| e.get(t::MAKER_NOTE)).and_then(|e| makernote::parse_makernote(bytes, e.offset, e.count() as u64, tiff.order, &make));
+    let mn = maker_note(bytes, &tiff);
     let pair = |tag: u16| mn.as_ref().and_then(|m| m.ifd.u64s(tag)).filter(|v| v.len() == 2).map(|v| (v[0] as usize, v[1] as usize));
     let tagged = match (pair(CROP_ORIGIN), pair(CROP_SIZE)) {
         // checked: the tags are file data; `x + cw` on a hostile value would wrap past the bounds
@@ -872,6 +871,23 @@ mod tests {
             let mut bits = Bits::new(&stream);
             assert_eq!(diff(&mut bits, &h), Some(want));
             assert_eq!(bits.consumed_bits(), 17);
+        }
+    }
+
+    /// What the Pentax and ARW1 decoders rely on: using every bit of the source is not an overrun, one more is,
+    /// however far the reader has looked ahead.
+    #[test]
+    fn overrun_starts_one_bit_past_the_source() {
+        for len in [1usize, 2, 7, 8, 9] {
+            let src = vec![0xffu8; len];
+            let mut bits = Bits::new(&src);
+            for _ in 0..len * 8 {
+                assert_eq!(bits.get(1), 1);
+                bits.peek(15);
+                assert!(!bits.overrun(), "{len} bytes, {} bits read", bits.consumed_bits());
+            }
+            assert_eq!(bits.get(1), 0, "zeros past the end");
+            assert!(bits.overrun(), "{len} bytes");
         }
     }
 

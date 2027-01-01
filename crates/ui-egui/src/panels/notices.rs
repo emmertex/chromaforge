@@ -13,11 +13,15 @@ use crate::{LccApp, QuitPrompt};
 pub fn logic(app: &mut LccApp) {
     let new = app.session.take_library_warnings();
     app.notices.extend(new);
-    let notices = app.session.take_notices();
+    // one spot window at a time: what is left out while it waits stays with the engine, and is told after it
+    let notices = app.session.take_notices_holding_spots(!app.spot_notices.is_empty());
     for n in &notices {
         let text = notice_text(n);
         if matches!(n, lcc_engine::notice::Notice::ModelRefused { .. }) {
             app.model_notices.push(text.clone());
+        }
+        if matches!(n, lcc_engine::notice::Notice::SpotTooLarge { .. }) {
+            app.spot_notices.push(text.clone());
         }
         app.notices.push(text);
     }
@@ -52,6 +56,15 @@ pub fn notice_text(n: &lcc_engine::notice::Notice) -> String {
             minutes = minutes
         ),
         Notice::ModelRefused { model, why, folder } => model_refused(*model, why, folder),
+        Notice::SpotTooLarge { photos } => {
+            let text = crate::i18n::tr(
+                "A healing or fill spot is too large for this computer's memory, so it is left out of the picture on screen, and the picture can't be exported or printed with your edits. Make the spot smaller, or split it into several smaller ones.",
+            );
+            match photos {
+                Some(names) => format!("{names}: {text}"),
+                None => text.to_string(),
+            }
+        }
     }
 }
 
@@ -851,6 +864,8 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         // an upgrade is news, not a problem: don't title it like one
         let title = if app.model_notices.contains(&text) {
             "AI model problem"
+        } else if app.spot_notices.contains(&text) {
+            "Healing spot left out"
         } else if text.starts_with(lcc_engine::library::UPGRADE_NOTICE_START) {
             lcc_brand::msgid("Catalog upgraded")
         } else {
@@ -860,6 +875,9 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         if plain_window(ctx, "settings-notice", title, &shown, None, &buttons).is_some() {
             app.notices.remove(0);
             app.model_notices.retain(|t| *t != text);
+            app.spot_notices.retain(|t| *t != text);
+            // (what was held back behind this window is asked for in the next frame)
+            ctx.request_repaint();
         }
     }
 }
@@ -867,6 +885,40 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::{font_notice, gpu_notice};
+
+    /// Spots left out while their window waits open no second one; another spot is told about after it, and a spot
+    /// told about isn't announced again.
+    #[test]
+    fn spots_left_out_open_one_window_at_a_time() {
+        use lcc_engine::pipeline::spot_memory;
+        let mut app = crate::LccApp::new(lcc_engine::Session::with_demo(), crate::Services { png: None, ..Default::default() });
+        spot_memory::hold_notices_for_test();
+        let waiting = |app: &crate::LccApp| (app.spot_notices.len(), app.notices.iter().filter(|n| app.spot_notices.contains(n)).count());
+        for (photo, spot) in [(1, 10), (2, 10), (3, 11)] {
+            spot_memory::left_out_elsewhere(photo, &[spot]);
+            super::logic(&mut app);
+        }
+        assert_eq!(waiting(&app), (1, 1));
+        // (as dismissing it does)
+        let dismiss = |app: &mut crate::LccApp| {
+            app.notices.clear();
+            app.spot_notices.clear();
+        };
+        dismiss(&mut app);
+        super::logic(&mut app);
+        assert_eq!(waiting(&app), (1, 1), "the spot left out while the first window was up");
+        let name = app.session.catalog.photo(lcc_catalog::PhotoId(3)).map(|p| p.file_name.clone()).unwrap_or_default();
+        assert!(!name.is_empty() && app.spot_notices.iter().all(|n| n.contains(&name)), "{:?}", app.spot_notices);
+        dismiss(&mut app);
+        super::logic(&mut app);
+        assert_eq!(waiting(&app), (0, 0), "told once");
+        spot_memory::left_out_elsewhere(4, &[10]);
+        super::logic(&mut app);
+        assert_eq!(waiting(&app), (0, 0), "the same spot on another photo");
+        spot_memory::left_out_elsewhere(4, &[12]);
+        super::logic(&mut app);
+        assert_eq!(waiting(&app), (1, 1), "another spot");
+    }
 
     /// A font the package lists but couldn't read is named, with what to do; nothing to say when all loaded.
     #[test]
