@@ -72,7 +72,11 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     let status = app.session.updater.status();
     let version = status.field("version").as_str().unwrap_or_default().to_string();
-    let platform = status.field("platform").as_str().unwrap_or_default().to_string();
+    let platform = app
+        .example_machine
+        .as_ref()
+        .and_then(|m| m.platform.clone())
+        .unwrap_or_else(|| status.field("platform").as_str().unwrap_or_default().to_string());
     let supported = status.field("supported").as_bool().unwrap_or(false);
     ui.set_min_width(460.0);
 

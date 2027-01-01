@@ -57,6 +57,7 @@ pub mod comments_ui {
 
     pub fn show(_: &mut crate::LccApp, _: &egui::Context) {}
 }
+mod computer;
 pub mod control;
 pub mod control_channel;
 pub mod creations_ui;
@@ -649,6 +650,8 @@ mod tests_rules_editor;
 #[cfg(test)]
 mod tests_sam_setup;
 #[cfg(test)]
+mod tests_screen_managed;
+#[cfg(test)]
 mod tests_scroll;
 #[cfg(test)]
 mod tests_second_menu;
@@ -794,6 +797,18 @@ const MASK_ADJUST_HIDE_MS: u64 = 250;
 const MASK_SELECT_PEEK_MS: u64 = 2000;
 /// The `path` of a display profile read from the screen rather than chosen as a file.
 pub const SCREEN_PROFILE: &str = "screen";
+
+/// How Windows converts the colours of the window's monitor ([`Services::screen_managed`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScreenManaged {
+    /// The monitor is in HDR (before Windows 11 24H2 also: automatic colour management).
+    Hdr,
+    /// Automatic colour management in SDR.
+    AutoColour,
+}
+
+/// [`Services::screen_managed`]: `None` while the monitor profile is ChromaForge's to apply.
+pub type ScreenManagedFn = Box<dyn FnMut() -> Option<ScreenManaged>>;
 
 pub type PickFiles = Box<dyn FnMut() -> Vec<String>>;
 /// A save dialog: suggested file name → chosen path (`None` = cancelled).
@@ -958,6 +973,9 @@ pub struct Services {
     pub screen_profile: Option<ScreenProfileFn>,
     /// With it, `screen_profile` is read for a new screen only once the window rests there.
     pub screen_monitor: Option<ScreenMonitorFn>,
+    /// Windows only: whether Windows converts the colours of the window's monitor itself (HDR, or automatic colour
+    /// management). No monitor profile is used then, a chosen one neither. `None` on every other platform.
+    pub screen_managed: Option<ScreenManagedFn>,
     /// Whether a click in a background window also acts or only brings the window forward
     /// (Settings ▸ Interface; macOS only, where the choice exists).
     pub background_clicks: Option<BackgroundClicksFn>,
@@ -1293,7 +1311,7 @@ pub(crate) fn json_set(v: &mut Value, key: &str, value: Value) {
 
 pub struct LccApp {
     /// Draw a made-up computer's details instead of this one's ([`example_machine`]).
-    pub example_machine: bool,
+    pub example_machine: Option<Box<example_machine::Machine>>,
     /// Per-catalog-revision caches of library-wide results the panels show every frame
     /// (expensive on big libraries).
     pub caches: Caches,
@@ -1723,6 +1741,10 @@ pub struct LccApp {
     pub(crate) screen_profile_read: Option<f64>,
     /// The screen ([`Services::screen_monitor`]) whose profile is in use.
     pub(crate) screen_monitor: Option<u64>,
+    /// What [`Services::screen_managed`] last answered.
+    pub(crate) screen_managed: Option<ScreenManaged>,
+    /// The chosen display profile, loaded: not in use while [`Self::screen_managed`] is set.
+    pub(crate) chosen_display: Option<std::sync::Arc<lcc_engine::display::Display>>,
     /// A screen the window is on its way to: (screen, where the window is, since when).
     screen_monitor_moving: Option<(u64, Option<egui::Rect>, f64)>,
     /// The background-click choice last passed to `services.background_clicks`.
@@ -1964,7 +1986,7 @@ impl LccApp {
             immich: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             peer_sync: Default::default(),
-            example_machine: false,
+            example_machine: None,
             print: Default::default(),
             map: Default::default(),
             help: Default::default(),
@@ -2164,6 +2186,8 @@ impl LccApp {
             screen_profile: None,
             screen_profile_read: None,
             screen_monitor: None,
+            screen_managed: None,
+            chosen_display: None,
             screen_monitor_moving: None,
             background_clicks_applied: None,
             background_clicks_failed: None,
@@ -4167,12 +4191,12 @@ impl LccApp {
             let path = self.ui.settings.display_profile.clone();
             match lcc_engine::display::Display::load_opt(&path) {
                 Ok(d) => {
-                    self.renderer.set_display(d);
+                    self.set_chosen_display(d);
                     self.display_error = None;
                 }
                 Err(msg) => {
                     // a profile that can't be used: previews are sRGB, the setting is kept
-                    self.renderer.set_display(None);
+                    self.set_chosen_display(None);
                     log::warn!("display profile: {msg}");
                     self.toast_error(ctx, format!("{}: {msg}", crate::i18n::tr("Display profile not used")));
                     self.display_error = Some(msg);
@@ -4184,9 +4208,7 @@ impl LccApp {
             self.screen_profile_read = None;
             self.screen_monitor = None;
         }
-        if self.ui.settings.display_profile.is_empty() {
-            self.follow_screen_profile(ctx);
-        }
+        self.follow_screen_profile(ctx);
         self.apply_background_clicks(ctx);
         if let Some(fs) = ctx.input(|i| i.viewport().fullscreen) {
             self.window_is_fullscreen = fs;
@@ -4218,16 +4240,49 @@ impl LccApp {
     /// While no display profile is chosen, show previews through the profile of the screen the
     /// window is on (`services.screen_profile`), read about once a second so moving the window to
     /// another screen is followed. Without the service (or a profile) the display is sRGB.
+    ///
+    /// Where Windows says it converts a monitor's colours itself (`services.screen_managed`), no profile is used on
+    /// it, and a chosen one comes back on the next monitor where it doesn't. The mode is asked with the profile, about once
+    /// a second, so a switch on the same monitor is followed too.
     fn follow_screen_profile(&mut self, ctx: &egui::Context) {
         let now = ctx.input(|i| i.time);
-        if self.services.screen_profile.is_none() || !self.screen_monitor_rests(ctx, now) {
+        let chosen = !self.ui.settings.display_profile.is_empty();
+        // (a chosen profile depends on the screen only where Windows can take the colours over)
+        let follows = if chosen {
+            self.services.screen_managed.is_some()
+        } else {
+            self.services.screen_profile.is_some() || self.services.screen_managed.is_some()
+        };
+        if !follows || !self.screen_monitor_rests(ctx, now) {
             return;
         }
         if self.screen_profile_read.is_some_and(|t| (0.0..1.0).contains(&(now - t))) {
             return;
         }
         self.screen_profile_read = Some(now);
+        self.read_screen_managed();
         self.apply_screen_profile();
+    }
+
+    /// Ask whether Windows converts the colours of the window's monitor, and put the chosen profile out of use or
+    /// back accordingly.
+    pub(crate) fn read_screen_managed(&mut self) {
+        if self.services.screen_managed.is_none() {
+            return;
+        }
+        self.screen_managed = self.services.screen_managed.as_mut().and_then(|managed| managed());
+        if !self.ui.settings.display_profile.is_empty() {
+            self.set_chosen_display(self.chosen_display.clone());
+        } else if self.screen_managed.is_some() {
+            self.renderer.set_display(None);
+            self.screen_profile = None;
+        }
+    }
+
+    /// Keep `display` as the chosen profile, and show through it unless Windows converts the colours.
+    pub(crate) fn set_chosen_display(&mut self, display: Option<std::sync::Arc<lcc_engine::display::Display>>) {
+        self.renderer.set_display(display.clone().filter(|_| self.screen_managed.is_none()));
+        self.chosen_display = display;
     }
 
     /// Whether the screen's profile may be read now: not while the window is minimised, or on its way to another
@@ -4310,8 +4365,8 @@ impl LccApp {
 
     /// Read the screen's profile now and show previews through it (sRGB without one).
     pub(crate) fn apply_screen_profile(&mut self) {
-        // a chosen profile is never replaced
-        if !self.ui.settings.display_profile.is_empty() {
+        // a chosen profile is never replaced, and none is read where Windows converts the colours
+        if !self.ui.settings.display_profile.is_empty() || self.screen_managed.is_some() {
             return;
         }
         let Some(read) = self.services.screen_profile.as_mut() else { return };

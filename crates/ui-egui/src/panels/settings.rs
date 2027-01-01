@@ -1714,7 +1714,7 @@ fn gpu_backend_row(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
 #[cfg(not(target_arch = "wasm32"))]
 fn gpu_card_rows(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     use lcc_engine::gpu;
-    let cards = gpu::adapters();
+    let cards = crate::computer::cards(app);
     if cards.is_empty() {
         return;
     }
@@ -1750,7 +1750,7 @@ fn gpu_card_rows(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         register(ui.ctx(), "combo:settingsGpuCard", combo.response.rect);
     });
     // (another card than the editing one; Automatic picks one when there is one)
-    let (_, editing, switching) = gpu::card_status();
+    let (editing, switching) = crate::computer::editing_card(app);
     let others: Vec<_> = cards.iter().enumerate().filter(|(_, e)| e.usable && editing.as_deref() != Some(e.key.to_string().as_str())).collect();
     // whether the row shows depends only on the cards listed, not on which one is editing yet: the
     // editing card is known once its device is up, and a row that came and went then would move every
@@ -1762,7 +1762,7 @@ fn gpu_card_rows(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         let off = crate::i18n::tr("Off").to_string();
         // Automatic names the card it uses once that card is set up (short: the hint below says
         // what it does, so the choice fits a small Settings window)
-        let auto_now = match gpu::helper_status() {
+        let auto_now = match crate::computer::second_card(app) {
             ("ready", Some(name)) => format!("{auto} ({name})"),
             _ => auto.clone(),
         };
@@ -1783,7 +1783,7 @@ fn gpu_card_rows(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         });
         register(ui.ctx(), "combo:settingsGpuHelper", combo.response.rect);
     });
-    let status = match gpu::helper_status() {
+    let status = match crate::computer::second_card(app) {
         _ if switching => crate::i18n::tr("Setting up the chosen graphics card…").to_string(),
         ("ready", Some(name)) => crate::i18n::tr_format!("Exports, previews and thumbnails also use {card}.", card = name),
         ("starting", _) => crate::i18n::tr("Second graphics card: starting…").to_string(),
@@ -1801,7 +1801,7 @@ fn gpu_card_rows(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
 #[cfg(not(target_arch = "wasm32"))]
 fn export_cards_row(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     use lcc_engine::export::ExportCards;
-    let two = lcc_engine::gpu::adapters().iter().filter(|e| e.usable).count() >= 2;
+    let two = crate::computer::cards(app).iter().filter(|e| e.usable).count() >= 2;
     let st = &mut app.ui.settings;
     if st.export_cpu_only || (!two && st.export_cards == ExportCards::Both) {
         return;
@@ -1895,7 +1895,6 @@ None => crate::i18n::tr(
 }
 
 fn performance_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
-    use lcc_engine::gpu;
     let mut cards = super::settings_cards::Cards::begin(ui);
     cards.card_help(ui, "Rendering", "rendering", |ui| {
 #[cfg(target_os = "windows")]
@@ -1912,15 +1911,15 @@ crate::panels::ml_models::onnx_runtime_library_row(app, ui, t);
 }
 check(ui, "settings.hdrDisplay", &mut app.ui.settings.hdr_display, "HDR display where the screen supports it (applies at next launch)");
 // `available` waits for a device still being created: say so instead of blocking the frame
-let status = if gpu::enabled() && !gpu::ready() {
+let status = if crate::computer::gpu_starting(app) {
 "GPU: starting…".to_string()
-} else if !gpu::available() {
-match gpu::unavailable_reason() {
+} else if !crate::computer::gpu_available(app) {
+match crate::computer::gpu_unavailable(app).map(|u| u.to_string()) {
 Some(why) => crate::i18n::tr_format!("Rendering on the CPU: {why}", why = why),
 None => "No usable GPU found: rendering on the CPU".to_string(),
 }
 } else {
-format!("GPU: {}", gpu::adapter_name().unwrap_or_else(|| "starting…".into()))
+format!("GPU: {}", crate::computer::adapter_name(app).unwrap_or_else(|| "starting…".into()))
 };
 // One line, the whole text on hover: the reason can be a long driver message (no adapter
 // among the backends …), and the GPU state is process-wide, so it may change between frames;
@@ -1994,8 +1993,12 @@ crate::i18n::tr(
                 // 1 GB on the way
                 let edit_id = pending_gb_id();
                 let mut gb = ui.data(|d| d.get_temp::<u32>(edit_id)).unwrap_or_else(|| cur.div_ceil(1024).clamp(1, MAX_CACHE_GB));
-                let r =
-                    crate::widgets::named(ui.add(egui::DragValue::new(&mut gb).range(1..=MAX_CACHE_GB)), crate::i18n::tr("Custom size limit, in GB"));
+                // an id of its own: egui numbers widgets in the order they are drawn, so a row appearing further up (a
+                // graphics card's, once the cards are listed) would otherwise end the edit and save half a number
+                let field = ui.scope_builder(egui::UiBuilder::new().id(egui::Id::new("settings-cache-custom-field")), |ui| {
+                    ui.add(egui::DragValue::new(&mut gb).range(1..=MAX_CACHE_GB))
+                });
+                let r = crate::widgets::named(field.inner, crate::i18n::tr("Custom size limit, in GB"));
                 register(ui.ctx(), "drag:settingsCacheCustom", r.rect);
                 ui.label(RichText::new("GB").color(t.text));
                 if r.changed() {
@@ -2284,9 +2287,12 @@ fn display_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     cards.card_help(ui, "Monitor profile", "display", |ui| {
 let current = app.renderer.display().cloned();
 let screen = current.as_ref().is_some_and(|d| d.path == crate::SCREEN_PROFILE);
+// Windows converts this monitor's colours itself: no profile is used, and none can be chosen
+let managed = app.screen_managed;
 row(ui, t, crate::i18n::tr("Profile"), |ui| {
 let name = match &current {
 Some(d) => d.profile.description.clone(),
+None if managed == Some(crate::ScreenManaged::Hdr) => crate::i18n::tr("Managed by Windows (HDR)").to_string(),
 None => crate::i18n::tr("None (the display is treated as sRGB)").to_string(),
 };
 let r = ui.add(egui::Label::new(RichText::new(name).color(t.text)).wrap());
@@ -2300,6 +2306,7 @@ let r = ui.scope(|ui| hint(ui, t, crate::i18n::tr("this screen's profile"))).res
 register(ui.ctx(), "label:settingsDisplayScreen", r.rect);
 });
 }
+if managed.is_none() {
 row(ui, t, "", |ui| {
 let can = app.services.pick_display_profile.is_some();
 let r = ui.add_enabled(can, egui::Button::new(crate::i18n::tr("Choose Profile…")));
@@ -2318,6 +2325,7 @@ if !can {
 hint_beside(ui, t, "not available here");
 }
 });
+}
 if let Some(e) = &app.display_error {
 ui.label(RichText::new(e).size(11.0).color(t.reject));
 }
@@ -2348,13 +2356,15 @@ let text = [("red", "R"), ("green", "G"), ("blue", "B")].map(xy).join("   ");
 ui.label(RichText::new(text).size(11.0).color(t.text_dim));
 });
 }
-hint(
-ui,
-t,
-crate::i18n::tr(
-"Photos are shown through your monitor's ICC profile, so colours are right on wide-gamut and calibrated displays, and the Detail view uses the display's whole gamut. The histogram, the preview caches and exports are not affected.",
-),
-);
+let about = match managed {
+Some(crate::ScreenManaged::Hdr) => "Windows manages this monitor's colours while it is in HDR, so no monitor profile is applied. The histogram, the preview caches and exports are not affected.",
+Some(crate::ScreenManaged::AutoColour) => "Windows manages this monitor's colours (automatic colour management), so no monitor profile is applied. The histogram, the preview caches and exports are not affected.",
+None => "Photos are shown through your monitor's ICC profile, so colours are right on wide-gamut and calibrated displays, and the Detail view uses the display's whole gamut. The histogram, the preview caches and exports are not affected.",
+};
+hint(ui, t, crate::i18n::tr(about));
+if managed.is_some() && !app.ui.settings.display_profile.is_empty() {
+hint(ui, t, crate::i18n::tr("The profile you chose is not used while Windows manages the colours. It is used again on a monitor in standard SDR."));
+}
 #[cfg(target_os = "linux")]
 hint(ui, t, crate::i18n::tr("Profiles assigned in your desktop's colour settings are usually in ~/.local/share/icc."));
 });
@@ -3270,7 +3280,9 @@ pub fn forget_library(settings: &mut crate::state::AppSettings, path: &str) -> b
 /// (macOS), else the display is treated as sRGB) and keep it as the setting; no `path`: report
 /// only. A file that can't be used is an error and changes nothing. Returns the profile in use:
 /// `{path, description, kind (matrix|lut), primaries {red, green, blue: [x, y]}}`, with
-/// `path: null, screen: true` for the screen's profile.
+/// `path: null, screen: true` for the screen's profile. Where Windows converts the monitor's colours itself (HDR,
+/// automatic colour management) no profile is in use, a choice is an error, and the report is
+/// `{path: null, description, managedByWindows (hdr|autoColour), savedPath}`.
 pub fn display_profile(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     let path = match p.get("path") {
         None => None,
@@ -3278,9 +3290,16 @@ pub fn display_profile(app: &mut LccApp, p: &Value) -> Result<Value, String> {
         Some(Value::String(s)) => Some(s.trim().to_string()),
         Some(_) => return Err("app.displayProfile: path must be a string or null".into()),
     };
+    // (asked afresh: the answer may be a second old, and a command can come before the first frame's)
+    app.read_screen_managed();
     if let Some(path) = path {
+        if app.screen_managed.is_some() {
+            return Err("app.displayProfile: Windows manages the colours of this monitor, so no profile can be chosen; \
+                        move the window to a monitor in standard SDR"
+                .into());
+        }
         let d = lcc_engine::display::Display::load_opt(&path).map_err(|e| format!("app.displayProfile: {e}"))?;
-        app.renderer.set_display(d);
+        app.set_chosen_display(d);
         app.ui.settings.display_profile = path.clone();
         app.display_applied = Some(path);
         app.display_error = None;
@@ -3290,6 +3309,14 @@ pub fn display_profile(app: &mut LccApp, p: &Value) -> Result<Value, String> {
         if app.ui.settings.display_profile.is_empty() {
             app.apply_screen_profile();
         }
+    }
+    if let Some(managed) = app.screen_managed {
+        let saved = Some(app.ui.settings.display_profile.clone()).filter(|p| !p.is_empty());
+        let by = match managed {
+            crate::ScreenManaged::Hdr => "hdr",
+            crate::ScreenManaged::AutoColour => "autoColour",
+        };
+        return Ok(json!({"path": null, "description": "sRGB (Windows manages this monitor's colours)", "managedByWindows": by, "savedPath": saved}));
     }
     Ok(match app.renderer.display() {
         Some(d) if d.path == crate::SCREEN_PROFILE => {
