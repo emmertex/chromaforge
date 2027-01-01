@@ -219,23 +219,24 @@ fn save_preset(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "import.savePreset";
     let name = str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).ok_or_else(|| bad(C, "give the preset a name"))?.to_string();
     let settings = p.get("settings").cloned().filter(Value::is_object).ok_or_else(|| bad(C, "settings must be an object"))?;
+    let before = s.import_presets.clone();
     match s.import_presets.iter_mut().find(|x| x.name.eq_ignore_ascii_case(&name)) {
         Some(x) => x.settings = settings,
         None => s.import_presets.push(ImportPreset { name: name.clone(), settings }),
     }
-    s.save_prefs()?;
+    super::save_prefs_or_restore(s, |s| &mut s.import_presets, before)?;
     Ok(json!({"name": name, "presets": s.import_presets.len()}))
 }
 
 fn delete_preset(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "import.deletePreset";
     let name = str_param(p, "name").ok_or_else(|| bad(C, "missing name"))?;
-    let n = s.import_presets.len();
+    let before = s.import_presets.clone();
     s.import_presets.retain(|x| !x.name.eq_ignore_ascii_case(name));
-    if s.import_presets.len() == n {
+    if s.import_presets.len() == before.len() {
         return Err(bad(C, format!("no import preset `{name}`")));
     }
-    s.save_prefs()?;
+    super::save_prefs_or_restore(s, |s| &mut s.import_presets, before)?;
     Ok(json!({"deleted": name}))
 }
 

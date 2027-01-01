@@ -52,6 +52,7 @@ pub mod settings_turn;
 pub mod skin;
 pub mod source_stage;
 pub mod split_v9;
+pub mod spot_memory;
 pub mod spots;
 pub mod tone;
 pub mod tone_eq;
@@ -1301,7 +1302,7 @@ pub fn lin_cpu(img: &mut Rgb32f, info: &SourceInfo, p: &Plan<'_>) {
     // or its file is missing): no content-aware stand-in that looks like a poor AI result
     let skip: Vec<bool> = s.spots.iter().zip(&patches).map(|(sp, p)| p.is_some() || sp.mode == lcc_develop::SpotMode::Generate).collect();
     let avoid = genpatch::avoid_boxes(info.avoid.as_deref().map_or(&[][..], Vec::as_slice), &p.frame, img.width, img.height);
-    spots::apply_skipping(img, &s.spots, &p.frame, p.px_per_long, &skip, &avoid, s.process.process());
+    spots::apply_skipping(img, &s.spots, &p.frame, p.px_per_long, p.detail_scale, &skip, &avoid, s.process.process());
     redeye::apply(img, &p.eyes);
 }
 
@@ -1434,6 +1435,7 @@ enum Src<'a> {
 }
 
 fn render_impl(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, req: &RenderRequest, cache: Option<&StageCache>) -> Rendered {
+    let spots_left_out = spot_memory::skipped_here();
     // sections switched off with their eye render as if at their defaults (issue #316)
     let effective = s.effective();
     let edit: &DevelopSettings = &effective;
@@ -1586,8 +1588,9 @@ fn render_impl(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, req: &Rende
     prep.recolor = plan.recolor.clone();
     lap("prepare", &mut t);
     if let Some((a, c)) = shared {
-        // (a render whose filters stopped short at its cancel keeps nothing: its pixels aren't the stack's)
-        if !was_cut() {
+        // (a render whose filters stopped short at its cancel keeps nothing: its pixels aren't the stack's; nor does
+        // one that had no memory for a spot)
+        if !was_cut() && spot_memory::skipped_here() == spots_left_out {
             c.put(CacheEntry {
                 src: a.clone(),
                 geo,
@@ -1947,6 +1950,51 @@ pub fn timed<R>(what: &str, f: impl FnOnce() -> R) -> R {
 
 pub(crate) fn for_rows<T: Send>(data: &mut [T], w: usize, f: impl Fn(usize, &mut [T]) + Sync + Send) {
     par_rows(data, w, f)
+}
+
+/// The box average of the reduced proxies: into `out` (`ow` blocks a row) the mean of each `f × f` block of the
+/// `w × h` plane that `sample` reads by index. The last row and column average what they have; a block without a
+/// sample is left as it is.
+pub(crate) fn box_means<const N: usize>(
+    out: &mut [[f32; N]],
+    ow: usize,
+    (w, h): (usize, usize),
+    f: usize,
+    sample: impl Fn(usize) -> Option<[f32; N]> + Sync + Send,
+) {
+    for_rows(out, ow, |y, row| {
+        for (x, o) in row.iter_mut().enumerate() {
+            let mut acc = [0f32; N];
+            let mut n = 0f32;
+            for sy in y * f..((y + 1) * f).min(h) {
+                for sx in x * f..((x + 1) * f).min(w) {
+                    if let Some(v) = sample(sy * w + sx) {
+                        for (a, v) in acc.iter_mut().zip(v) {
+                            *a += v;
+                        }
+                        n += 1.0;
+                    }
+                }
+            }
+            if n > 0.0 {
+                *o = acc.map(|a| a / n);
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn box_means_average_what_a_cut_block_has() {
+    // 3 × 3, blocks of 2: the right column and bottom row are cut to one sample across
+    let src: Vec<[f32; 1]> = (0..9).map(|i| [i as f32]).collect();
+    let mut out = [[-1.0f32; 1]; 4];
+    box_means(&mut out, 2, (3, 3), 2, |i| src.get(i).copied());
+    assert_eq!(out, [[2.0], [3.5], [6.5], [8.0]]);
+    // samples that are missing are not counted, and a block with none keeps its value
+    let mut out = [[-1.0f32; 1]; 4];
+    box_means(&mut out, 2, (3, 3), 2, |i| src.get(i).copied().filter(|_| i != 0 && i != 8));
+    assert_eq!(out, [[(1.0 + 3.0 + 4.0) / 3.0], [3.5], [6.5], [-1.0]]);
 }
 
 /// `plan` must keep the output box the caller (export) already decided instead of

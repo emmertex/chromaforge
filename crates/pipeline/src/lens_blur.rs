@@ -426,29 +426,8 @@ fn reduce(img: &Rgb32f, coc: &Plane, scale: usize) -> (Rgb32f, Plane) {
     let (sw, sh) = (w.div_ceil(scale).max(1), h.div_ceil(scale).max(1));
     let mut out = Rgb32f::new(sw, sh);
     let mut oc = Plane::new(sw, sh);
-    for y in 0..sh {
-        for x in 0..sw {
-            let mut sum = [0.0f32; 3];
-            let mut cs = 0.0f32;
-            let mut n = 0.0f32;
-            for yy in y * scale..((y + 1) * scale).min(h) {
-                for xx in x * scale..((x + 1) * scale).min(w) {
-                    let i = yy * w + xx;
-                    if let (Some(p), Some(c)) = (img.data.get(i), coc.data.get(i)) {
-                        sum = [sum[0] + p[0], sum[1] + p[1], sum[2] + p[2]];
-                        cs += c;
-                        n += 1.0;
-                    }
-                }
-            }
-            if n > 0.0
-                && let (Some(o), Some(c)) = (out.data.get_mut(y * sw + x), oc.data.get_mut(y * sw + x))
-            {
-                *o = [sum[0] / n, sum[1] / n, sum[2] / n];
-                *c = cs / n;
-            }
-        }
-    }
+    crate::box_means(&mut out.data, sw, (w, h), scale, |i| img.data.get(i).copied());
+    crate::box_means(oc.data.as_chunks_mut::<1>().0, sw, (w, h), scale, |i| coc.data.get(i).map(|&c| [c]));
     (out, oc)
 }
 

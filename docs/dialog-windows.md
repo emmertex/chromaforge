@@ -156,7 +156,7 @@ they gave it.
 | Edit In Presets | form | both | 420 | 280 × 160 | the middle | until quit | yes |
 | Edit Photo | question | no | 380 | – | the middle | fixed | no |
 | Actions | palette | both | 360 | – | the top left, beside other palettes | until quit | yes |
-| Import Warnings | content | both | 560 | 280 × 160 | the middle | until quit | yes |
+| Import Report | content | both | 560 | 280 × 160 | the middle | until quit | yes |
 | Edit Location | palette | no | 300 | – | the map's top left | until quit | no |
 | Getting Started | form | both | 596 | 280 × 160 | the middle | until quit | yes |
 | Edited Version Saved Again | question | no | 380 | – | the middle | fixed | no |
@@ -264,7 +264,7 @@ they gave it.
 <!-- windows:end -->
 
 Before this rule, only these could be resized: Settings, the Presets and the Profile Manager, the Plug-in Manager, Find
-Duplicates, Import Warnings, Review Comments, Edit In Presets and a plug-in's own window, and Export in its width only.
+Duplicates, Import Report, Review Comments, Edit In Presets and a plug-in's own window, and Export in its width only.
 Every other form and content window in the table is new to it. No question could be, and none can now.
 
 ## Esc

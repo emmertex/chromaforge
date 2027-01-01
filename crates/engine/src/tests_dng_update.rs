@@ -172,6 +172,31 @@ fn one_file_is_updated_once_however_many_photos_name_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A preview without one of the photo's spots is not written into the file.
+#[test]
+fn a_dng_whose_preview_would_be_missing_a_spot_is_left_alone() {
+    let original = synthetic_dng_with(None, lcc_meta::Metadata::default());
+    let (mut s, dir, file) = with_dng("dng-update-spot", &original);
+    let id = s.visible_cloned()[0];
+    let mut d = (*s.develop_of(id).expect("develop")).clone();
+    d.spots = vec![lcc_develop::Spot {
+        points: vec![lcc_geom::Point::new(0.43, 0.57)],
+        size: 0.2,
+        source_offset: Some(lcc_geom::Point::new(0.2, 0.0)),
+        ..Default::default()
+    }];
+    s.set_develop(id, d, "Heal").expect("set");
+    lcc_pipeline::spot_memory::hold_notices_for_test();
+    lcc_pipeline::spot_memory::limit_for_test(Some(1));
+    let r = s.execute("photo.updateDngPreview", &json!({}));
+    lcc_pipeline::spot_memory::limit_for_test(None);
+    assert_eq!(std::fs::read(&file).unwrap(), original, "nothing is written: {r:?}");
+    assert!(format!("{r:?}").contains("healing or fill spot"), "{r:?}");
+    let r = s.execute("photo.updateDngPreview", &json!({})).unwrap();
+    assert_eq!(r["updated"].as_array().map(Vec::len), Some(1), "with room for the spot the file is updated: {r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Run the update of the one photo in `s` while `meanwhile` happens to its file (another program, during the render).
 fn update_while(s: &mut Session, meanwhile: impl Fn(&std::path::Path) + 'static) -> crate::Result<Value> {
     crate::dng_update::WHILE_RENDERING.with(|h| *h.borrow_mut() = Some(Box::new(meanwhile)));

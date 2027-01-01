@@ -685,21 +685,7 @@ fn denoise_with(img: &mut Rgb32f, params: &NrcParams, step: usize, detail: f32, 
             }
         });
     } else {
-        for_rows(&mut original.data, w, |y, row| {
-            for (x, p) in row.iter_mut().enumerate() {
-                let mut count = 0.0f32;
-                for sy in y * step..((y + 1) * step).min(img.height) {
-                    for sx in x * step..((x + 1) * step).min(img.width) {
-                        if let Some(&c) = img.data.get(sy * img.width + sx) {
-                            let c = yuv(c);
-                            *p = std::array::from_fn(|i| p[i] + c[i]);
-                            count += 1.0;
-                        }
-                    }
-                }
-                *p = p.map(|v| v / count.max(1.0));
-            }
-        });
+        crate::box_means(&mut original.data, w, (img.width, img.height), step, |i| img.data.get(i).map(|&c| yuv(c)));
     }
     let lap = |what: &str, t: &mut Option<web_time::Instant>| {
         if let Some(t0) = t {

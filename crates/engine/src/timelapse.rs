@@ -74,10 +74,7 @@ fn uint(p: &Value, k: &str, lo: u32, hi: u32, d: u32) -> Result<u32, String> {
 pub fn parse_size(v: &Value) -> Result<(u32, u32), String> {
     let err = || format!("size must be \"WIDTHxHEIGHT\" or [width, height], each {}–{}", SIDE_RANGE.0, SIDE_RANGE.1);
     let (w, h) = match v {
-        Value::String(s) => {
-            let (a, b) = s.trim().split_once(['x', 'X', '×']).ok_or_else(err)?;
-            (a.trim().parse::<u64>().map_err(|_| err())?, b.trim().parse::<u64>().map_err(|_| err())?)
-        }
+        Value::String(s) => crate::cmd::parse_pair::<u64>(s, &['x', 'X', '×']).ok_or_else(err)?,
         Value::Array(a) if a.len() == 2 => (a.first().and_then(Value::as_u64).ok_or_else(err)?, a.get(1).and_then(Value::as_u64).ok_or_else(err)?),
         _ => return Err(err()),
     };

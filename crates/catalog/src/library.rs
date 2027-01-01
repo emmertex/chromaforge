@@ -375,7 +375,8 @@ impl Journal {
             let tmp = dir.join(format!("{DB_FILE}.new"));
             let _ = std::fs::remove_file(&tmp);
             drop(CatalogDb::create(&tmp)?);
-            std::fs::rename(&tmp, &db_path).map_err(ioe)?;
+            crate::safe_file::rename_into_place(&tmp, &db_path).map_err(ioe)?;
+            crate::safe_file::try_sync_dir(dir).map_err(ioe)?;
             CatalogDb::open(&db_path)?
         };
         let t = web_time::Instant::now();
@@ -832,7 +833,8 @@ fn migrate_v3(store: Box<dyn Store>, dir: &Path) -> Result<(Box<dyn Store>, Cata
     db.checkpoint(&catalog, seq)?;
     drop(db);
     crate::progress::phase(MigrationPhase::Finishing, catalog.len() as u64, catalog.len() as u64);
-    std::fs::rename(&tmp, dir.join(DB_FILE)).map_err(ioe)?;
+    // (the folder is flushed, and a failure said, by the stub's write below)
+    crate::safe_file::rename_into_place(&tmp, &dir.join(DB_FILE)).map_err(ioe)?;
     log::info!(
         "catalog: migrated {} photos to the v4 store in {:.0} ms (v3 files kept in {})",
         catalog.len(),
@@ -1431,7 +1433,8 @@ impl BackupJob {
                 if ctl.cancelled() {
                     return Err(BackupStop::Cancelled);
                 }
-                std::fs::rename(&self.staging, &self.dest).map_err(|e| BackupStop::Failed(ioe(e)))
+                // (its folder is flushed by the caller, who keeps the older backups if it can't be)
+                crate::safe_file::rename_into_place(&self.staging, &self.dest).map_err(|e| BackupStop::Failed(ioe(e)))
             });
         if made.is_err()
             && let Err(rm) = std::fs::remove_dir_all(&self.staging)

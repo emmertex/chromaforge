@@ -78,7 +78,7 @@ Nothing is granted at install. First call needing an ungranted permission:
 | Permission | Allows |
 |---|---|
 | `catalog: true` | `catalog.query`, `photo.inspect`, `catalog.stats`, `keyword.list` |
-| `metadataWrite: true` | `metadata.setStandard {ids, title?, caption?, keywords?, addKeywords?, …}` |
+| `metadataWrite: true` | `metadata.setStandard {ids, title?, caption?, keywords?, addKeywords?, …}` (text fields take a string, keyword fields a list of strings or a comma-separated string, `null` leaves a field as it is; anything else is an error. `gps` differs: `null` or `""` removes the location) |
 | `libraryAdd: true` | `library.add {path, from, stack?, album?}` (requires `libraryAdd`) |
 | `libraryRemove: true` | `library.remove {ids}` (requires `libraryRemove`) |
 | `libraryImport: true` | `library.import {paths, mode?, album?}` (requires `libraryImport`) |
@@ -131,7 +131,7 @@ Quit prompt names each plug-in and its work (job, queued work, background hook, 
 - **Command jobs (`"job": true`, requires `jobs`):** Runs on worker with `pluginJob` activity row; `plugin.run` returns `{job, running: true, plugin, command}` immediately (use `wait: true` for headless CLI/MCP).
   - Host calls (job-only): `job.progress {done, total, unit?: "count"|"bytes"|"percent"}`, `job.detail {text}` (≤ 200 chars), `job.itemDone`, `job.itemFailed {why}`, `job.cancelled` → bool, `job.stopReason` → `"user"|"shutdown"|"switch"|null`.
   - **Slices:** Return `{"continue": state}` (`job::continue_with(state)`) to respawn fresh instance with fresh budget + `"state": state` (≤ 16 MiB message; namespace saved between slices).
-  - **Held writes:** `metadata.setStandard` and `library.add` (`{held: true}`) buffer up to 10,000 items / 8 MiB params; committed atomically as 1 undo step on clean finish (skipping photos modified concurrently; returning `held: {applied, skipped, failed, note}` or `held: {discarded, note}`). `library.remove`, `library.import`, `develop.setCrop`, `photo.virtualCopy`, `program.start` are disallowed in jobs.
+  - **Held writes:** `metadata.setStandard` and `library.add` (`{held: true}`) buffer up to 10,000 items / 8 MiB params; applied as 1 undo step on clean finish (skipping photos modified concurrently; returning `held: {applied, skipped, failed, note}` or `held: {discarded, note}`). The writes are not all-or-nothing: one that fails is listed in `failed` and the others stay. `library.remove`, `library.import`, `develop.setCrop`, `photo.virtualCopy`, `program.start` are disallowed in jobs.
   - While command job runs, other calls to same plug-in fail as busy.
 - **Queued work (`job.spawn`, requires `jobSpawn`, `hooks.job: true`):**
   - `job.spawn {label, state?}` → `{job, queued}` (max 256 queued; `label` 1–128 chars, no newlines; disallowed in prepare). Runs FIFO on worker (`{"hook":"job","label","state"}`).
@@ -156,7 +156,7 @@ Persisted in `plugins.json`, resume on app start (desktop app only; headless CLI
 
 - **`beforeImport`:** Runs per file in install order before reading. Payload: `path`, `size`, `source`, `mode` (`add`|`copy`|`move`); with `importFiles` adds `attended` (bool), `tmpDir` (shared per import, r/w below dir, plain paths, deleted after `afterImport`), `original`, `previous` (`{plugin, replace?, temporary?, failed?}`).
   - Reply: `{}` | `{"replace": "/abs/path", "temporary"?: bool}` | `{"skip": true}` (`library.import` reports `skippedByPlugin`).
-  - `temporary: true` or `tmpDir` replacements require `copy`/`move` mode. Failed/missing replacement falls back to original (`replacementFailed`, logged in Import Warnings). Sidecars & companion JPEGs stay paired with `original`. `program.start` allowed on attended imports (or `hooks: true` anywhere); `program.run` requires `hooks: true` in hooks. Errors never abort import. Plug-in imports (`library.add`/`library.import`) set `pluginHooks: false`.
+  - `temporary: true` or `tmpDir` replacements require `copy`/`move` mode. Failed/missing replacement falls back to original (`replacementFailed`, logged in the Import Report). Sidecars & companion JPEGs stay paired with `original`. `program.start` allowed on attended imports (or `hooks: true` anywhere); `program.run` requires `hooks: true` in hooks. Errors never abort import. Plug-in imports (`library.add`/`library.import`) set `pluginHooks: false`.
 - **`afterImport`:** Runs per committed batch on session thread with `photos` (`photo.inspect` JSON + `import: {from, replacedFrom?, replacementFailed?, sidecars, companion}` under `importFiles`) and `source`. Returns `pluginResults: [{plugin, ok | error}]`.
 - **`library.remove {ids}`** (`libraryRemove`) → `{removed, skipped}`: Moves to Recently Deleted (1 undo step; disallowed in prepare/jobs).
 - **`library.import {paths, mode?, album?}`** (`libraryImport`) → `{imported, restored, duplicates: [{path, existing}], failed: [{path, error}]}`: Max 1000 readable paths (writable for `move`), `pluginHooks: false`, disallowed in prepare/jobs.
@@ -191,7 +191,7 @@ Base `http.request` caps body/response at 8 MiB. `httpFiles` adds (no web suppor
 
 Pure-Rust SSH client (`sftp` feature + `sftp` host permission; no web support; optional `sftp` cargo feature):
 - `server`: saved Web upload server name (case-insensitive; requires `savedServer` runtime grant, pinned host key, stays inside server folder) OR `{host, port?: 22, user, path?, passwordSecret? | keyFile?, passphraseSecret?}` (`keyFile` OpenSSH/PEM ≤ 64 KiB).
-- Calls: `sftp.hostKey`, `sftp.stat`, `sftp.list` (≤ 10,000 entries, 60 s timeout), `sftp.mkdir {parents?}` (≤ 64 deep), `sftp.rename {overwrite?}` (non-atomic fallback move+delete), `sftp.remove`, `sftp.upload` (`.<name>.part-…` + rename), `sftp.download` (atomic local rename). Remote paths 1–4096 B, no NUL/newlines.
+- Calls: `sftp.hostKey`, `sftp.stat`, `sftp.list` (≤ 10,000 entries, 60 s timeout), `sftp.mkdir {parents?}` (≤ 64 deep), `sftp.rename {overwrite?}` (non-atomic fallback move+delete), `sftp.remove`, `sftp.upload` (`.<name>.part-…` + rename; a source file that changes while it is sent fails the call before the rename), `sftp.download` (atomic local rename). Remote paths 1–4096 B, no NUL/newlines.
 - **Host keys (`hostKey`):** Saved servers accept only app-pinned key (`web.trustServer`); plug-in servers prompt interactive commands to trust `"<host>:<port> SHA256:<b64>"` (`plugin.revoke {id, group: "hostKey", value?}`).
 - Reuses up to 4 connections per call/slice (30 s connect, 60 s auth); excluded from job budget + byte progress + cancellable.
 

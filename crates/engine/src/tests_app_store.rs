@@ -883,3 +883,23 @@ fn the_profile_move_after_a_store_merge_leaves_the_hash_of_a_photo_alone() {
     assert_eq!(before, after, "the profile move is not a change of the record");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// The app store and prefs.json are two writes. A change the store took but the library's prefs.json couldn't is taken
+/// back out of the store too, so the menu, this disk and the next library agree.
+#[test]
+fn a_change_prefs_json_refuses_is_taken_back_out_of_the_shared_store() {
+    let root = temp("half-write");
+    let (store, lib) = (root.join("store"), root.join("lib"));
+    drop(own(&lib));
+    // a prefs.json that can't be read (a folder here) is never overwritten, so every save of it fails
+    let _ = std::fs::remove_file(lib.join("prefs.json"));
+    std::fs::create_dir(lib.join("prefs.json")).unwrap();
+    let mut s = with_store(&store, &lib);
+    s.execute("library.filter", &json!({"rating": 4})).unwrap();
+    let e = s.execute("filter.savePreset", &json!({"name": "Half written"})).unwrap_err().to_string();
+    assert!(e.contains("prefs.json"), "{e}");
+    assert!(s.filter_presets.is_empty(), "the menu doesn't keep it");
+    let shared = std::fs::read_to_string(store.join("shared.json")).unwrap();
+    assert!(!shared.contains("Half written"), "{shared}");
+    let _ = std::fs::remove_dir_all(&root);
+}

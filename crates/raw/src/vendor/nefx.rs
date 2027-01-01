@@ -23,11 +23,12 @@
 //!
 //! The result is an ordinary three-sample [`RawImage`] (no CFA), which skips demosaicing like a LinearRaw DNG.
 
+use super::maker_note;
 use super::nef::{default_crop, maker_black, maker_wb};
 use crate::{BlackLevel, ColorData, Mode, OpcodeLists, RawData, RawError, RawFormat, RawImage, Rect, Result};
 use lcc_geom::Orientation;
 use lcc_tiff::tags::{self as t, photometric};
-use lcc_tiff::{Ifd, Tiff, makernote};
+use lcc_tiff::{Ifd, Tiff};
 use rayon::prelude::*;
 
 const BITS: u32 = 14;
@@ -88,8 +89,7 @@ pub(super) fn decode(bytes: &[u8], tiff: &Tiff, raw: &Ifd, mode: Mode) -> Result
 
     let make = ifd0.string(t::MAKE).unwrap_or_default();
     let model = ifd0.string(t::MODEL).unwrap_or_default();
-    let mn =
-        tiff.exif().and_then(|e| e.get(t::MAKER_NOTE)).and_then(|e| makernote::parse_makernote(bytes, e.offset, e.count() as u64, tiff.order, &make));
+    let mn = maker_note(bytes, tiff);
     // maker note 0x003d: R, G1, G2, B (14-bit units, which these 14-bit samples are); the planes are colours, so the
     // greens are averaged
     let black = match maker_black(mn.as_ref()) {

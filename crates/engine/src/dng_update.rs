@@ -264,6 +264,7 @@ fn update_one(item: Item) -> std::result::Result<Done, String> {
     let existing = lcc_raw::dngupdate::embedded_xmp(&file).map_err(|e| e.to_string())?;
     let xmp = merged_xmp(existing, item.xmp.as_ref().ok_or("no packet was prepared")?)?;
     let export = item.export.ok_or("no preview was prepared")?;
+    // (fails, and so writes nothing, if the preview would be missing one of the photo's spots)
     let upright = export.run()?;
     #[cfg(test)]
     WHILE_RENDERING.with(|h| h.borrow().as_ref().map(|h| h(path)));

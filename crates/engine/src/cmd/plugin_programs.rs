@@ -144,6 +144,9 @@ impl HookHost {
     }
 }
 
+// (each method written out: one added to the trait must be forwarded or refused here, not fall to
+// its refusing default in `program.end`, watch and timer hooks)
+#[deny(clippy::missing_trait_methods)]
 impl HostApi for HookHost {
     fn catalog(&mut self, method: &str, params: &Value) -> Result<Value, String> {
         self.reachable()?;
@@ -219,6 +222,10 @@ impl HostApi for HookHost {
 
     fn write_dng(&mut self, req: &lcc_plugins::DngRequest) -> Result<u64, String> {
         self.0.write_dng(req)
+    }
+
+    fn waiting(&mut self) {
+        self.0.waiting();
     }
 
     fn sftp_host_key(&mut self, host: &str, port: u16) -> Result<String, String> {

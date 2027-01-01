@@ -305,11 +305,40 @@ fn secret_name(p: &Value, method: &str, key: &str) -> Result<Option<String>, Str
     }
 }
 
-/// A host name as a call gives it, lower-cased: the one rule of manifests and settings
-/// ([`crate::permissions::host_name_ok`]).
+/// A host name as a call gives it, lower-cased: one a manifest's `sftp` hosts can name without a
+/// wildcard ([`crate::permissions::single_host`]).
 fn host_name(h: &str) -> Option<String> {
     let h = h.trim().to_ascii_lowercase();
-    crate::permissions::host_name_ok(&h).then_some(h)
+    crate::permissions::single_host(&h).then_some(h)
+}
+
+/// A saved server's record as a call uses it, its login aside: the one reading of it, for the
+/// connection's key and for the check that it didn't change before its login is used.
+struct SavedRecord {
+    host: String,
+    port: u16,
+    user: String,
+    base: String,
+    pin: Option<String>,
+}
+
+impl SavedRecord {
+    /// `None`: its host is not a host name.
+    fn of(saved: &SavedServer) -> Option<Self> {
+        Some(Self {
+            host: host_name(&saved.host)?,
+            port: if saved.port == 0 { 22 } else { saved.port },
+            user: saved.user.clone(),
+            base: saved.path.trim().to_string(),
+            pin: Some(saved.pin.trim().to_string()).filter(|p| !p.is_empty()),
+        })
+    }
+
+    /// The connection's key for the server saved as `lent`: a record saved again since (any of
+    /// these fields) is another one.
+    fn key(&self, lent: &str) -> String {
+        json!(["saved", lent, self.user, self.host, self.port, self.base, self.pin]).to_string()
+    }
 }
 
 /// A remote path: 1-[`MAX_REMOTE_PATH`] bytes, no NUL or line breaks.
@@ -450,12 +479,17 @@ impl CallContext<'_> {
                 from_server(conn.remove(&path, st.dir))?;
                 Ok(Value::Null)
             }
-            Op::Upload { mut file, size, to, overwrite } => {
-                // the file as it was when it was opened: a longer one is cut there
-                let mut file = (&mut file).take(size);
-                let n = self.sftp_transfer(method, size, |ctx, tick| {
+            Op::Upload { file, size, to, overwrite } => {
+                // no more than the file as it was when it was opened, and only if it stayed so
+                let mut file = AsOpened::new(file, size);
+                let sent = self.sftp_transfer(method, size, |ctx, tick| {
                     ctx.sftp_conn(i)?.upload(&mut file, &to, overwrite, tick).map_err(|e| format!("{method} {to}: {}", server_text(&e)))
-                })?;
+                });
+                // (a read that fails stops the upload before the server puts anything at `to`)
+                if file.changed {
+                    return Err(format!("{method} {to}: the file changed while it was sent; nothing on the server was replaced: send it again"));
+                }
+                let n = sent?;
                 if n != size {
                     return Err(format!(
                         "{method} {to}: the file changed while it was sent ({n} of {size} bytes went); what is on the server is not the file: send it again"
@@ -537,10 +571,10 @@ impl CallContext<'_> {
                 let lent = saved_server_value(name).ok_or_else(|| format!("{method}: `server` must name a saved upload server"))?;
                 // where it is, without its login (nothing is read from the keychain yet)
                 let saved = self.host.sftp_server(name, false).map_err(|e| format!("{method}: {e}"))?;
-                let host = host_name(&saved.host).ok_or_else(|| format!("{method}: the saved server {name:?} has no usable host"))?;
-                if !self.perms.allows_sftp(&host) {
+                let record = SavedRecord::of(&saved).ok_or_else(|| format!("{method}: the saved server {name:?} has no usable host"))?;
+                if !self.perms.allows_sftp(&record.host) {
                     // its host isn't told: the plug-in may not reach it
-                    return Err(match self.askable_sftp(&host) {
+                    return Err(match self.askable_sftp(&record.host) {
                         Some(h) => format!("{method}: the saved server {name:?}: {}", self.refuse(Request::value(Group::Sftp, h))),
                         None => format!("{method}: the saved server {name:?} is not on one of the `sftp` hosts this plug-in asks for"),
                     });
@@ -550,24 +584,19 @@ impl CallContext<'_> {
                 if !self.perms.holds(&r) {
                     return Err(format!("{method}: the saved server {name:?}: {}", self.refuse(r)));
                 }
-                let base = saved.path.trim().to_string();
-                if base.len() > MAX_REMOTE_PATH || base.contains(['\0', '\n', '\r']) {
+                if record.base.len() > MAX_REMOTE_PATH || record.base.contains(['\0', '\n', '\r']) {
                     return Err(format!(
                         "{method}: the saved server {name:?} has a folder that isn't a remote path (at most {MAX_REMOTE_PATH} bytes, no NUL or line breaks)"
                     ));
                 }
-                let port = if saved.port == 0 { 22 } else { saved.port };
-                let saved_pin = Some(saved.pin.trim().to_string()).filter(|p| !p.is_empty());
-                // (the record as it is now: one saved again since is another connection)
-                let key = json!(["saved", lent, saved.user, host, port, base, saved_pin]).to_string();
                 Spec {
-                    key,
-                    host,
-                    port,
-                    user: saved.user.clone(),
-                    confined: !base.is_empty(),
-                    base,
-                    saved_pin,
+                    key: record.key(&lent),
+                    host: record.host,
+                    port: record.port,
+                    user: record.user,
+                    confined: !record.base.is_empty(),
+                    base: record.base,
+                    saved_pin: record.pin,
                     login: LoginSpec::Saved(name.to_string()),
                 }
             }
@@ -668,13 +697,8 @@ impl CallContext<'_> {
             LoginSpec::Saved(name) => {
                 let saved = self.host.sftp_server(name, true).map_err(|e| format!("{method}: {e}"))?;
                 // changed since this call looked (its login must go with the user, folder and pinned key it was checked with)
-                let pin = Some(saved.pin.trim().to_string()).filter(|p| !p.is_empty());
-                let same = host_name(&saved.host).as_deref() == Some(spec.host.as_str())
-                    && (if saved.port == 0 { 22 } else { saved.port }) == spec.port
-                    && saved.user == spec.user
-                    && saved.path.trim() == spec.base
-                    && pin == spec.saved_pin;
-                if !same {
+                let now = saved_server_value(name).zip(SavedRecord::of(&saved)).map(|(lent, record)| record.key(&lent));
+                if now.as_deref() != Some(spec.key.as_str()) {
                     return Err(format!("{method}: the saved server {name:?} changed while the call ran; try again"));
                 }
                 let login = saved.login.ok_or_else(|| format!("{method}: the saved server {name:?} has no login"))?;
@@ -793,6 +817,47 @@ impl CallContext<'_> {
     }
 }
 
+/// A file being sent, as it was when it was opened: reading gives at most the `size` bytes it had,
+/// and fails when it turns out shorter, or longer or written since once they are all read.
+struct AsOpened {
+    file: std::fs::File,
+    size: u64,
+    left: u64,
+    modified: Option<std::time::SystemTime>,
+    changed: bool,
+}
+
+impl AsOpened {
+    fn new(file: std::fs::File, size: u64) -> Self {
+        let modified = file.metadata().ok().and_then(|m| m.modified().ok());
+        Self { file, size, left: size, modified, changed: false }
+    }
+
+    fn fail(&mut self) -> std::io::Error {
+        self.changed = true;
+        std::io::Error::other("the file changed while it was sent")
+    }
+}
+
+impl Read for AsOpened {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let want = usize::try_from(self.left).unwrap_or(usize::MAX).min(buf.len());
+        let n = match buf.get_mut(..want) {
+            Some(part) => self.file.read(part)?,
+            None => 0,
+        };
+        if n == 0 && want > 0 {
+            return Err(self.fail());
+        }
+        self.left = self.left.saturating_sub(n as u64);
+        // with the last bytes (or an empty file's first read), before the sender takes them
+        if self.left == 0 && !self.file.metadata().is_ok_and(|m| m.len() == self.size && m.modified().ok() == self.modified) {
+            return Err(self.fail());
+        }
+        Ok(n)
+    }
+}
+
 /// What an `sftp.*` call does once connected, checked beforehand.
 enum Op {
     Stat(String),
@@ -821,7 +886,7 @@ mod tests {
     use super::*;
 
     /// The host name this file accepts is the one a manifest's `sftp` pattern can name: one rule,
-    /// kept in `permissions` (`valid_host_pattern`), and a copy here that must agree with it.
+    /// kept in `permissions` (`valid_host_pattern`).
     #[test]
     fn a_host_name_is_what_a_manifest_host_pattern_can_name() {
         let hosts = [
@@ -842,12 +907,60 @@ mod tests {
             "[::1]",
             "f\u{fc}r.example.org",
             "a\0b",
+            // read as an IPv4 address by the resolver, but no grant spells a host that way
+            "127.1",
+            "0x7f000001",
+            "2130706433",
+            "a.127",
         ];
         for h in hosts.iter().map(|h| h.to_string()).chain([format!("{}.org", "a".repeat(249)), "a".repeat(253), "a".repeat(254)]) {
             let pattern = Permissions { sftp: vec![h.trim().to_ascii_lowercase()], ..Default::default() };
             assert_eq!(host_name(&h).is_some(), pattern.validate().is_ok(), "{h:?}");
         }
         assert_eq!(host_name(" Files.Example.ORG ").as_deref(), Some("files.example.org"));
+    }
+
+    /// The file sent is the file as it was opened: a longer, shorter or rewritten one fails before
+    /// its last bytes are handed over.
+    #[test]
+    fn a_file_that_changes_under_an_upload_fails_the_read() {
+        let dir = lcc_testkit::TempDir::new("lc-plugins-sftp-as-opened");
+        let path = dir.join("f.bin");
+        let open = || {
+            std::fs::write(&path, b"0123456789").unwrap();
+            AsOpened::new(std::fs::File::open(&path).unwrap(), 10)
+        };
+        let sent = |f: &mut AsOpened| {
+            let mut all = Vec::new();
+            f.read_to_end(&mut all).map(|_| all)
+        };
+        let mut same = open();
+        assert_eq!(sent(&mut same).unwrap(), b"0123456789");
+        assert!(!same.changed);
+        let writer = || std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let mut grown = open();
+        writer().set_len(11).unwrap();
+        assert!(sent(&mut grown).is_err() && grown.changed, "longer");
+        let mut shrunk = open();
+        writer().set_len(9).unwrap();
+        assert!(sent(&mut shrunk).is_err() && shrunk.changed, "shorter");
+        let mut rewritten = open();
+        writer().set_modified(std::time::SystemTime::UNIX_EPOCH).unwrap();
+        assert!(sent(&mut rewritten).is_err() && rewritten.changed, "written since, same size");
+        // an empty file that is written to after it was opened
+        std::fs::write(&path, b"").unwrap();
+        let mut empty = AsOpened::new(std::fs::File::open(&path).unwrap(), 0);
+        writer().set_len(1).unwrap();
+        assert!(sent(&mut empty).is_err() && empty.changed, "no longer empty");
+    }
+
+    /// A remote path is 1 to [`MAX_REMOTE_PATH`] bytes with no NUL, newline or return.
+    #[test]
+    fn a_remote_path_is_bounded_and_one_line() {
+        let ok = |s: &str| remote_text(&json!({"path": s}), "sftp.stat", "path").is_ok();
+        assert!(ok("a") && ok(&"x".repeat(MAX_REMOTE_PATH - 1)) && ok(&"x".repeat(MAX_REMOTE_PATH)));
+        assert!(!ok("") && !ok(&"x".repeat(MAX_REMOTE_PATH + 1)));
+        assert!(!ok("a\0b") && !ok("a\nb") && !ok("a\rb"));
     }
 
     /// What a server writes is one line of at most [`MAX_SERVER_TEXT`] characters when it is passed on.

@@ -684,6 +684,35 @@ fn signed_files_are_inspected_and_another_signer_installs_on_the_users_yes() {
     assert_eq!((&after["version"], &after["signer"]), (&json!("3.0.0"), &Value::Null), "installed unsigned, as the user said yes to");
 }
 
+/// A signed file over a plug-in installed unsigned: `plugin.inspectFile` says a command needs
+/// `acceptSigner` for it, which it does.
+#[test]
+fn a_signed_file_over_an_unsigned_plug_in_is_no_match_for_a_command() {
+    let _turn = turn();
+    let mut s = Session::with_demo();
+    let id = "test.installs.nowsigned";
+    let dir = folder("nowsigned");
+    let version = |v: &str| {
+        let f = module_file(&format!("nowsigned-{v}"), &json!({"id": id, "name": "Now Signed", "version": v}));
+        std::fs::read(f.path()).unwrap()
+    };
+    let write = |name: &str, bytes: &[u8]| {
+        let p = dir.join(name);
+        std::fs::write(&p, bytes).unwrap();
+        p
+    };
+    let v1 = write("v1.wasm", &version("1.0.0"));
+    let v2 = write("v2.wasm", &signed(&version("2.0.0"), 1).0);
+    s.execute("plugin.install", &json!({"path": v1})).unwrap();
+    let info = s.execute("plugin.inspectFile", &json!({"path": v2, "verify": true})).unwrap();
+    assert_eq!(info["pinned"], json!({"signer": null, "readable": true}), "{info}");
+    assert_eq!(info["matchesPin"], false, "{info}");
+    assert!(s.execute("plugin.install", &json!({"path": v2})).unwrap_err().to_string().contains("was installed unsigned"));
+    s.execute("plugin.install", &json!({"path": v2, "acceptSigner": info["signerKey"]})).unwrap();
+    s.execute("plugin.uninstall", &json!({"id": id})).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Serves update feeds and files from a map, for the update checks and downloads.
 #[derive(Debug, Default)]
 pub(crate) struct Served(pub(crate) std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>);

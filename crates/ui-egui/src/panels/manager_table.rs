@@ -339,7 +339,7 @@ pub enum GroupAction {
 /// Whether `moved` dropped on `target`'s header goes inside it: not onto itself or its own subtree (`{moved}/…`).
 /// The reorder ([`GroupAction::PlaceGroup`]) leaves the same question to `preset_order::drop_place`.
 fn can_drop_group(moved: &str, target: &str) -> bool {
-    moved != target && !target.starts_with(&format!("{moved}/"))
+    !crate::preset_order::in_subtree(target, moved)
 }
 
 /// Group header row: shaded band with fold arrow, name, count; Rename, Hide/Show, Delete in their columns. Click
