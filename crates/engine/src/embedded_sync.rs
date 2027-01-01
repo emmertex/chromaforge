@@ -2044,6 +2044,10 @@ impl EmbeddedJob {
         if s.library.is_some() && !s.take_late_words(wait) {
             return Some(Step::Waits);
         }
+        // (a catalog already known not to be saved records nothing: not even the first file is replaced)
+        if s.catalog_save_failing() {
+            self.unrecorded = true;
+        }
         let mark = s.embedded_run.unconfirmed?;
         let began = web_time::Instant::now();
         loop {

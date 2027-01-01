@@ -1739,6 +1739,17 @@ impl Session {
         Some(lib.journal.seq().saturating_add(lib.journal.lost()).saturating_add(self.pending_log.len() as u64))
     }
 
+    /// Whether changes are known not to be getting to disk: a save failed, and saving what waits again does not help.
+    pub(crate) fn catalog_save_failing(&mut self) -> bool {
+        let failing = |lib: &Library| lib.unsaved_error.is_some() || lib.journal.lost() > 0;
+        let Some(lib) = self.library.as_mut() else { return false };
+        lib.poll_log();
+        if !failing(lib) {
+            return false;
+        }
+        self.persist().is_err() || self.library.as_ref().is_some_and(failing)
+    }
+
     /// Whether every change up to `mark` ([`Session::live_seq`] from right after it was made) is on disk, without waiting
     /// for the catalog log's thread: `false` while it is on its way. A change the log did not take is saved by a snapshot,
     /// made now; an error when that fails too.

@@ -3576,6 +3576,28 @@ fn nothing_more_is_written_once_a_record_cannot_be_saved() {
     s.close_library().unwrap();
 }
 
+/// While the catalog is known not to be saved, not even the first file is replaced.
+#[test]
+fn nothing_is_written_while_the_catalog_cannot_be_saved() {
+    let (src, lib, mut s, a, b) = waiting_pair("unsaved-already");
+    s.flush_catalog().unwrap();
+    let titles = || ["a.jpg", "b.jpg"].map(|name| stated(&src.join(name)).title.unwrap());
+    {
+        let _full = lcc_catalog::fail_log_writes_under(&lib);
+        for _ in 0..1000 {
+            lcc_catalog::fault::arm_point("checkpoint.begin", 0, lcc_catalog::fault::Action::Full);
+        }
+        assert!(s.execute("photo.rate", &json!({"ids": [a.0], "rating": 5})).is_err());
+        assert!(s.unsaved().is_some(), "the catalog is known not to be saved");
+        let r = s.execute("photo.writeMetadataToImageFiles", &json!({"ids": [a.0, b.0], "confirm": true}));
+        assert_eq!(titles(), ["A", "B"], "{r:?}");
+    }
+    lcc_catalog::fault::disarm_points();
+    assert_eq!(write(&mut s, json!({"ids": [a.0, b.0], "confirm": true}))["written"].as_u64(), Some(2));
+    assert_eq!(titles(), ["A here", "B here"]);
+    s.close_library().unwrap();
+}
+
 /// A file that was replaced while nothing took in the word on it is recorded when the library closes, also when the job
 /// was stopped first (Quit Without Writing).
 #[test]
