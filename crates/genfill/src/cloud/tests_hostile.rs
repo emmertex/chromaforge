@@ -387,3 +387,43 @@ fn a_generation_cancelled_before_it_has_left_is_not_sent() {
         assert!(listener.accept().is_err(), "{p:?}: something connected");
     }
 }
+
+/// An address from a record is read with the key: fal's goes to its queue alone.
+#[test]
+fn a_fal_record_cannot_send_the_key_to_another_of_its_hosts() {
+    let cancel = AtomicBool::new(false);
+    let ctl = Control { cancel: &cancel, stall: Duration::from_secs(10), deadline: Duration::from_secs(30), journal: None };
+    let addresses = json!({"status": "https://v3.fal.media/status", "response": "https://queue.fal.run/response"});
+    let out = fetch_result(Provider::Fal, "k", &Endpoint::real(Provider::Fal), 0, &addresses, 1, &ctl);
+    assert!(out.error.is_some_and(|e| e.to_string().contains("not the service's")) && out.images.is_empty());
+}
+
+/// A reply none of whose pictures can be taken from it was paid for and holds nothing: it is recorded as failed and
+/// billed, not as received.
+#[test]
+fn a_reply_with_only_unreadable_pictures_is_recorded_as_paid_for() {
+    struct Ends(std::sync::Mutex<Vec<String>>);
+    impl Journal for Ends {
+        fn sending(&self, _: u32, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn accepted(&self, _: u32, _: &Value) {}
+        fn replied(&self, _: u32, _: &[u8]) {}
+        fn picture(&self, _: u32, _: u32, _: &[u8]) {
+            self.0.lock().unwrap().push("picture".into());
+        }
+        fn received(&self, _: u32) {
+            self.0.lock().unwrap().push("received".into());
+        }
+        fn failed(&self, _: u32, _: &GenError, billed: Billed) {
+            self.0.lock().unwrap().push(format!("failed {billed:?}"));
+        }
+        fn gone(&self, _: u32) {}
+    }
+    let base = serve(|_, _, _| http("200 OK", "application/json", br#"{"data":[{"b64_json":"!!!"}]}"#));
+    let ends = Ends(Default::default());
+    let cancel = AtomicBool::new(false);
+    let ctl = Control { cancel: &cancel, stall: Duration::from_secs(10), deadline: Duration::from_secs(30), journal: Some(&ends) };
+    assert!(generate(Provider::OpenAi, KEY, &Endpoint::mock(&base).unwrap(), &request(), &ctl).is_err());
+    assert_eq!(*ends.0.lock().unwrap(), ["failed Yes"]);
+}

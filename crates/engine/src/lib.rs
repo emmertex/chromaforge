@@ -1400,6 +1400,8 @@ impl Session {
         "faces.pump",
         "focus.pump",
         "folder.metadataPump",
+        "genfill.applyRecord",
+        "genfill.fetch",
         "immich.setSync",
         "immich.sync",
         "photo.embeddedMetadataPump",

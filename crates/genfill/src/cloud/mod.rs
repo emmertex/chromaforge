@@ -558,6 +558,7 @@ pub enum Billed {
 /// What each paid request is told to, one request (`slot`, its place in the generation) at a time. Called on the
 /// thread that makes the requests, in this order: [`Self::sending`], then [`Self::failed`], or [`Self::accepted`]
 /// (services that answer with an address), [`Self::replied`], [`Self::picture`] for each and [`Self::received`].
+/// [`Self::failed`] comes last instead of `received` when no picture can be taken from the reply.
 pub trait Journal: Sync {
     /// Before request `slot` is posted. An error: it is not posted.
     fn sending(&self, slot: u32, model: &str) -> Result<(), String>;
@@ -1021,6 +1022,11 @@ pub fn fetch_result(p: Provider, key: &str, at: &Endpoint, slot: u32, addresses:
     }
     let started = Instant::now();
     let text = |k: &str| addresses.get(k).and_then(Value::as_str);
+    // these addresses were read from disk and are read with the key: fal's key goes to its queue alone
+    let queue_only = |u: &str| at.mock || Url::parse(u).is_ok_and(|u| u.host == "queue.fal.run");
+    if p == Provider::Fal && ![text("status"), text("response")].into_iter().flatten().all(queue_only) {
+        return Outcome::failed(GenError::Provider("the result address on record is not the service's".into()));
+    }
     let mut out = Vec::new();
     let done = match (p, text("polling"), text("status"), text("response")) {
         (Provider::Bfl, Some(polling), ..) => bfl_collect(key, at, slot, polling, ctl, started).map(|image| out.push(image)),
@@ -1028,6 +1034,14 @@ pub fn fetch_result(p: Provider, key: &str, at: &Endpoint, slot: u32, addresses:
         _ => Err(GenError::Provider("there is nothing to fetch this result by".into())),
     };
     Outcome { images: out, error: done.err().map(|e| redacted(e, key)) }
+}
+
+/// The pictures a stored OpenAI reply holds ([`Journal::replied`]), in order; `None` for one without readable data.
+/// For a reply that arrived and whose pictures were not all saved.
+pub fn openai_pictures(reply: &[u8]) -> Vec<Option<Vec<u8>>> {
+    let Ok(v) = json_body(reply) else { return Vec::new() };
+    let Some(data) = v.get("data").and_then(Value::as_array) else { return Vec::new() };
+    data.iter().take(8).map(|d| d.get("b64_json").and_then(Value::as_str).and_then(b64_decode)).collect()
 }
 
 /// [`post_generation`] with the default models and nothing held back, for the tests of the requests themselves.
@@ -1121,6 +1135,7 @@ fn openai_with(
         }
         // never more decoded than asked for; one that can't be read takes none of the others (all are paid for)
         let mut unreadable = None;
+        let mut came = false;
         for (k, d) in data.iter().take(ask as usize).enumerate() {
             let bytes = d
                 .get("b64_json")
@@ -1128,6 +1143,7 @@ fn openai_with(
                 .ok_or_else(|| GenError::Provider("an image without data".into()))
                 .and_then(|b| b64_decode(b).ok_or_else(|| GenError::Provider("unreadable image data".into())));
             match bytes.and_then(|bytes| {
+                came = true;
                 ctl.journal(|j| j.picture(slot, k as u32, &bytes));
                 decode_png(&bytes)
             }) {
@@ -1137,7 +1153,11 @@ fn openai_with(
                 }
             }
         }
-        ctl.journal(|j| j.received(slot));
+        // (a reply none of whose pictures could be taken from it holds nothing to be had, and was paid for)
+        match &unreadable {
+            Some(e) if !came => ctl.journal(|j| j.failed(slot, e, Billed::Yes)),
+            _ => ctl.journal(|j| j.received(slot)),
+        }
         slot += 1;
         if let Some(e) = unreadable {
             return Err(e);

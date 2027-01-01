@@ -35,6 +35,7 @@ use lcc_genfill::PatchLayer;
 use lcc_genfill::patch::PatchInfo;
 use lcc_geom::Point;
 use lcc_pipeline::genpatch::{GenStore, PatchSource};
+#[cfg(not(target_arch = "wasm32"))]
 use lcc_raster::{Plane, Rgb32f};
 
 /// Whether a saved choice names a service that is no longer offered.
@@ -224,7 +225,6 @@ fn read_consent(p: &Path, max: u64) -> Option<ConsentFile> {
     serde_json::from_slice(&lcc_readcap::read(p, max).ok()?).ok()
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl GenfillState {
     fn consent_file(&self) -> ConsentFile {
         let Some(p) = &self.consent_path else { return ConsentFile { accepted: self.consent_mem.clone() } };
@@ -504,6 +504,7 @@ pub fn plan(
 
 impl Plan {
     /// Distance (px) from source pixel centre `(x, y)` to the nearest dab's hole edge (≤ 0 inside).
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn field(&self) -> Plane {
         let [x0, y0, x1, y1] = self.rect;
         let (w, h) = (x1 - x0, y1 - y0);
@@ -573,7 +574,7 @@ pub(crate) fn area_upload(src: &Rgb32f, p: &Plan, scrub: &Scrub, stroke: u64) ->
         let (x, y) = (x0 + i % w, y0 + i / w);
         x >= rx0 && y >= ry0 && x < rx1 && y < ry1 && field.data.get((y - ry0) * field.width + (x - rx0)).is_some_and(|d| f64::from(*d) < reach)
     };
-    let altered = scrub.apply(&mut region, (x0 as f64, y0 as f64), 1.0, &painted);
+    let altered = scrub.apply(&mut region, (x0 as f64, y0 as f64), 1.0, &painted, Some(stroke))?;
     // the encoding is measured on the photo's own pixels
     let own: Vec<[f32; 3]> = region.data.iter().zip(&altered).filter(|(_, a)| !**a).map(|(p, _)| *p).collect();
     let neutral = lcc_genfill::Neutral::for_crop(&Rgb32f { width: own.len(), height: 1, data: own });
@@ -610,6 +611,7 @@ pub(crate) fn area_upload(src: &Rgb32f, p: &Plan, scrub: &Scrub, stroke: u64) ->
 }
 
 /// The mask of the crop at its send size (255 = generate): the hole's pixels.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn tile_mask(p: &Plan, field: &Plane, t: &Tile) -> Vec<u8> {
     let (cw, ch) = t.canvas();
     let (cw, ch) = (cw as f64, ch as f64);
@@ -928,7 +930,7 @@ impl crate::Session {
         };
         let store = self.genfill_store(&p);
         let stroke = spot.stroke_key();
-        let scrub = Scrub::new(src.width, src.height, &p.develop, crate::media::render_lens(&p), store.as_ref(), &[stroke], !provider.is_local())?;
+        let scrub = Scrub::new(src.width, src.height, &p.develop, crate::media::render_lens(&p), store.as_ref(), !provider.is_local())?;
         let up = area_upload(&src, &small, &scrub, stroke)?;
         Ok((up.size.0, up.size.1, up.rgb, up.mask))
     }
@@ -999,6 +1001,7 @@ impl crate::Session {
 
     /// Put a fill fetched from a record on its spot, unless the spot has moved on since it was sent: gone, or given
     /// another generation. `sent` is the spot as it was then.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn genfill_land(&mut self, photo: PhotoId, at: usize, stroke: u64, sent: &Spot, fill: &GenFill) -> Result<Option<String>, String> {
         const KEPT: &str = "the spot has changed since: the fill is kept, and Restore puts it back";
         let mut d = (*self.develop_of(photo).ok_or("the photo is gone")?).clone();

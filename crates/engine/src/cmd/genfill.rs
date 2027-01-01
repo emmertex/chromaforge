@@ -380,7 +380,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 .collect();
             Ok(json!({"results": list}))
         }),
-        cmd!(query "genfill.records", "Generative Fills on Record", [], None, "{}: the active photo's fills with a request still on record (a result not yet on the photo, or one that may have been billed), oldest first; reads only → {records: [{id, fillEdges, provider, prompt, keyHint, time (seconds since 1970), fetchable (the service can be asked for its result), ready (a picture is on disk), maybeBilled, failure}], otherPhotos (other photos with records)}", has_active, |s, _| {
+        cmd!(query "genfill.records", "Generative Fills on Record", [], None, "{}: the active photo's fills with a request still on record (a result not yet on the photo, or one that may have been billed), oldest first; reads only → {records: [{id, fillEdges, provider, prompt, keyHint, time (seconds since 1970), fetchable (the service can be asked for its result), ready (what arrived is on disk), maybeBilled, failure}], otherPhotos (other photos with records)}", has_active, |s, _| {
             let c = "genfill.records";
             let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
             let list: Vec<Value> = s

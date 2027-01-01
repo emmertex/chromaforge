@@ -25,7 +25,9 @@ use crate::genfill_upload::Turn;
 pub(crate) const DIR: &str = "requests";
 const VERSION: u32 = 1;
 const MAX_STATE: u64 = 64 << 10;
-const MAX_PLAN: u64 = 4 << 20;
+const MAX_PLAN: u64 = 16 << 20;
+/// Most of all a photo's plans read at once (a folder may be anyone's).
+const MAX_PLANS: u64 = 64 << 20;
 const MAX_REPLY: usize = 96 << 20;
 const MAX_PICTURE: u64 = 64 << 20;
 const MAX_SLOTS: u32 = 8;
@@ -140,6 +142,8 @@ pub(crate) struct Generation {
     pub slots: BTreeMap<u32, RequestState>,
     /// `(slot, k)` of the pictures on disk.
     pub pictures: BTreeSet<(u32, u32)>,
+    /// The requests whose reply is on disk.
+    pub replies: BTreeSet<u32>,
 }
 
 impl Generation {
@@ -152,16 +156,26 @@ impl Generation {
             .flat_map(|()| self.slots.iter().filter(|(_, r)| r.state == State::Accepted && r.addresses.is_some()).map(|(s, r)| (*s, r)))
     }
 
-    /// Whether anything of it can still be had for nothing: a result at the service, or pictures here.
+    /// Whether request `slot`'s reply arrived whole and its pictures are still to be taken from it.
+    fn unpacked(&self, slot: u32, r: &RequestState) -> bool {
+        r.state == State::Sending && self.replies.contains(&slot) && self.sent.as_ref().is_some_and(|s| s.provider == "openai")
+    }
+
+    /// Whether anything of it is here to be applied: pictures, or a reply they are still to be taken from.
+    pub fn ready(&self) -> bool {
+        self.sent.is_some() && (!self.pictures.is_empty() || self.slots.iter().any(|(slot, r)| self.unpacked(*slot, r)))
+    }
+
+    /// Whether anything of it can still be had for nothing: a result at the service, or one here.
     pub fn recoverable(&self) -> bool {
-        self.fetchable().next().is_some() || (self.sent.is_some() && !self.pictures.is_empty())
+        self.fetchable().next().is_some() || self.ready()
     }
 
     /// Whether a request of it got no result and may have been billed.
     pub fn maybe_billed(&self) -> bool {
         self.slots.iter().any(|(slot, r)| {
             let has_pictures = self.pictures.iter().any(|(s, _)| s == slot);
-            !has_pictures && r.billed != Charged::No && matches!(r.state, State::Sending | State::Failed | State::Gone)
+            !has_pictures && !self.unpacked(*slot, r) && r.billed != Charged::No && matches!(r.state, State::Sending | State::Failed | State::Gone)
         })
     }
 
@@ -210,7 +224,7 @@ fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
-    write(path, &serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?)
+    write(path, &serde_json::to_vec(value).map_err(|e| e.to_string())?)
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path, max: u64) -> Option<T> {
@@ -223,8 +237,21 @@ pub(crate) fn start(photo_dir: &Path, sent: &Sent, reference: &[u8]) -> Result<(
     if !GenFill::valid_id(&sent.id) {
         return Err(DAMAGED.into());
     }
+    let mut sent = sent.clone();
+    // (applying needs the spot's shape and which fills it had, not where each of those was made)
+    if let Kind::Area { spot, .. } = &mut sent.kind
+        && let Some(g) = &mut spot.generated
+    {
+        g.made_for = None;
+        g.earlier.iter_mut().for_each(|e| e.made_for = None);
+    }
+    // what could not be read back is not sent
+    let plan = serde_json::to_vec(&sent).map_err(|e| e.to_string())?;
+    if plan.len() as u64 > MAX_PLAN {
+        return Err("this area is too detailed to keep a record of".into());
+    }
     write(&reference_path(photo_dir, &sent.id), &miniz_oxide::deflate::compress_to_vec_zlib(reference, 1))?;
-    write_json(&plan_path(photo_dir, &sent.id), sent)
+    write(&plan_path(photo_dir, &sent.id), &plan)
 }
 
 /// The reference data of generation `id`: exactly `len` bytes, or an error.
@@ -237,7 +264,7 @@ pub(crate) fn reference(photo_dir: &Path, id: &str, len: usize) -> Result<Vec<u8
 }
 
 /// What a file name in the records folder says: `(generation, slot and picture)`.
-fn parse_name(name: &str) -> Option<(&str, Option<(u32, Option<u32>)>)> {
+fn parse_name(name: &str) -> Option<(&str, Option<(u32, Part)>)> {
     let id = name.get(..16).filter(|id| GenFill::valid_id(id))?;
     let rest = name.get(16..)?;
     if rest == ".plan.json" {
@@ -246,17 +273,25 @@ fn parse_name(name: &str) -> Option<(&str, Option<(u32, Option<u32>)>)> {
     let rest = rest.strip_prefix('-')?;
     let (slot, rest) = rest.split_once('.')?;
     let slot = slot.parse().ok().filter(|s| *s < MAX_SLOTS)?;
-    if rest == "json" {
-        return Some((id, Some((slot, None))));
-    }
-    let k = rest.strip_suffix(".img")?.parse().ok().filter(|k| *k < MAX_PICTURES)?;
-    Some((id, Some((slot, Some(k)))))
+    let part = match rest {
+        "json" => Part::State,
+        "reply" => Part::Reply,
+        _ => Part::Picture(rest.strip_suffix(".img")?.parse().ok().filter(|k| *k < MAX_PICTURES)?),
+    };
+    Some((id, Some((slot, part))))
+}
+
+enum Part {
+    State,
+    Reply,
+    Picture(u32),
 }
 
 /// Every generation with a record in `photo_dir`, oldest first. Reads only.
 pub(crate) fn read_all(photo_dir: &Path) -> Vec<Generation> {
     let Ok(entries) = std::fs::read_dir(photo_dir.join(DIR)) else { return Vec::new() };
     let mut found: BTreeMap<String, Generation> = BTreeMap::new();
+    let mut plans = 0u64;
     for entry in entries.filter_map(Result::ok) {
         let name = entry.file_name();
         let Some((id, part)) = name.to_str().and_then(parse_name) else { continue };
@@ -269,10 +304,16 @@ pub(crate) fn read_all(photo_dir: &Path) -> Vec<Generation> {
             sent: None,
             slots: BTreeMap::new(),
             pictures: BTreeSet::new(),
+            replies: BTreeSet::new(),
         });
         match part {
-            None => g.sent = read_json::<Sent>(&plan_path(photo_dir, id), MAX_PLAN).filter(|s| s.version == VERSION && s.id == id),
-            Some((slot, None)) => {
+            None => {
+                plans = plans.saturating_add(entry.metadata().map_or(0, |m| m.len()));
+                if plans <= MAX_PLANS {
+                    g.sent = read_json::<Sent>(&plan_path(photo_dir, id), MAX_PLAN).filter(|s| s.version == VERSION && s.id == id);
+                }
+            }
+            Some((slot, Part::State)) => {
                 // (a state that cannot be read is a request whose outcome is not known)
                 let state = read_json::<RequestState>(&state_path(photo_dir, id, slot), MAX_STATE).filter(|r| r.version == VERSION);
                 g.slots.insert(
@@ -289,7 +330,10 @@ pub(crate) fn read_all(photo_dir: &Path) -> Vec<Generation> {
                     }),
                 );
             }
-            Some((slot, Some(k))) => {
+            Some((slot, Part::Reply)) => {
+                g.replies.insert(slot);
+            }
+            Some((slot, Part::Picture(k))) => {
                 g.pictures.insert((slot, k));
             }
         }
@@ -346,11 +390,32 @@ pub(crate) fn remove(photo_dir: &Path, id: &str) {
 pub(crate) fn supersede(photo_dir: &Path, g: &Generation) {
     for (slot, r) in &g.slots {
         let has_pictures = g.pictures.iter().any(|(s, _)| s == slot);
-        if !has_pictures && matches!(r.state, State::Sending | State::Failed | State::Gone) {
+        if !has_pictures && !g.unpacked(*slot, r) && matches!(r.state, State::Sending | State::Failed | State::Gone) {
             remove_slot(photo_dir, &g.id, *slot);
         }
     }
     tidy(photo_dir, &g.id);
+}
+
+/// The person approved sending this area (`stroke`; `None`: the edges) again and generation `new` has gone: throw away
+/// what earlier requests for it left with nothing to fetch.
+pub(crate) fn supersede_earlier(photo_dir: &Path, new: &str, stroke: Option<u64>) {
+    let same = |g: &Generation| stroke.map_or_else(|| g.edges(), |k| g.stroke() == Some(k));
+    for g in read_all(photo_dir).iter().filter(|g| g.id != new && g.maybe_billed() && same(g)) {
+        supersede(photo_dir, g);
+    }
+}
+
+/// Generation `id`'s pictures were applied as they arrived, not all of them having been saved: its answered requests
+/// leave the record.
+pub(crate) fn applied_from_memory(photo_dir: &Path, id: &str) {
+    let Some(g) = read(photo_dir, id) else { return };
+    for (&slot, r) in &g.slots {
+        if matches!(r.state, State::Sending | State::Received) {
+            remove_slot(photo_dir, id, slot);
+        }
+    }
+    tidy(photo_dir, id);
 }
 
 /// Writes one generation's requests down as they happen.
@@ -361,11 +426,13 @@ pub(crate) struct Writer {
     asked: u32,
     /// The first write that failed after a request had left.
     broken: Mutex<Option<String>>,
+    /// The requests a picture of which could not be saved.
+    unsaved: Mutex<BTreeSet<u32>>,
 }
 
 impl Writer {
     pub fn new(photo_dir: &Path, id: &str, asked: u32) -> Writer {
-        Writer { photo_dir: photo_dir.to_path_buf(), id: id.to_string(), asked, broken: Mutex::new(None) }
+        Writer { photo_dir: photo_dir.to_path_buf(), id: id.to_string(), asked, broken: Mutex::default(), unsaved: Mutex::default() }
     }
 
     /// Why something that arrived could not be saved.
@@ -422,13 +489,22 @@ impl Journal for Writer {
     }
 
     fn picture(&self, slot: u32, k: u32, bytes: &[u8]) {
-        if slot >= MAX_SLOTS || k >= MAX_PICTURES || bytes.len() as u64 > MAX_PICTURE {
-            return self.note(Err("the reply holds more than is kept".into()));
+        let saved = if slot >= MAX_SLOTS || k >= MAX_PICTURES || bytes.len() as u64 > MAX_PICTURE {
+            Err("the reply holds more than is kept".into())
+        } else {
+            write(&picture_path(&self.photo_dir, &self.id, slot, k), bytes)
+        };
+        if saved.is_err() {
+            self.unsaved.lock().unwrap_or_else(PoisonError::into_inner).insert(slot);
         }
-        self.note(write(&picture_path(&self.photo_dir, &self.id, slot, k), bytes));
+        self.note(saved);
     }
 
     fn received(&self, slot: u32) {
+        // (not all of it is here: the request stays as it was, to be fetched or taken from its reply again)
+        if self.unsaved.lock().unwrap_or_else(PoisonError::into_inner).contains(&slot) {
+            return;
+        }
         self.update(slot, |r| {
             r.state = State::Received;
             r.billed = Charged::Yes;
@@ -507,25 +583,63 @@ fn read_area_reference(photo_dir: &Path, id: &str, (w, h): (usize, usize)) -> Re
     Ok((Rgb32f { width: w, height: h, data }, keep.iter().map(|v| *v != 0).collect()))
 }
 
-/// The pictures of `g` on disk, decoded, in the order of their requests: `(slot, k, picture)`. The second list is the
-/// ones that cannot be read.
-fn pictures(photo_dir: &Path, g: &Generation) -> (Vec<(u32, u32, Image)>, Vec<(u32, u32)>) {
-    let (mut out, mut bad) = (Vec::new(), Vec::new());
-    for &(slot, k) in &g.pictures {
-        let image = lcc_readcap::read(&picture_path(photo_dir, &g.id, slot, k), MAX_PICTURE)
-            .ok()
-            .and_then(|b| lcc_genfill::cloud::util::png_decode_rgb(&b).ok())
-            .map(|(width, height, rgb)| Image { width, height, rgb });
-        match image {
-            Some(i) => out.push((slot, k, i)),
-            None => bad.push((slot, k)),
+/// Write the pictures of the requests whose reply is here and whose pictures are not all saved.
+fn unpack_replies(photo_dir: &Path, g: &Generation) {
+    for (&slot, r) in g.slots.iter().filter(|(slot, r)| g.unpacked(**slot, r)) {
+        let Ok(reply) = lcc_readcap::read(&reply_path(photo_dir, &g.id, slot), MAX_REPLY as u64) else { continue };
+        let pictures = lcc_genfill::cloud::openai_pictures(&reply);
+        let writer = Writer::new(photo_dir, &g.id, r.asked);
+        let mut any = false;
+        for (k, bytes) in pictures.iter().take(r.asked.clamp(1, MAX_PICTURES) as usize).enumerate() {
+            if let Some(bytes) = bytes {
+                writer.picture(slot, k as u32, bytes);
+                any = true;
+            }
+        }
+        if any {
+            writer.received(slot);
+        } else {
+            // there is nothing to be had from it, ever
+            writer.update(slot, |r| {
+                r.state = State::Failed;
+                r.failure = Some("the reply held no picture".into());
+            });
         }
     }
-    (out, bad)
 }
 
+const UNSAVED: &str =
+    "its pictures could not all be saved or read: what arrived is kept. Check the free disk space, then apply it from Requests on record";
+
+/// The pictures of a generation on disk.
+struct Pictures {
+    /// Decoded, in the order of their requests: `(slot, k, picture)`.
+    found: Vec<(u32, u32, Image)>,
+    /// Read, and not a picture.
+    bad: Vec<(u32, u32)>,
+    /// Not read this time (the disk, a share): they are left as they are.
+    unread: Vec<(u32, u32)>,
+}
+
+fn pictures(photo_dir: &Path, g: &Generation) -> Pictures {
+    let mut all = Pictures { found: Vec::new(), bad: Vec::new(), unread: Vec::new() };
+    for &(slot, k) in &g.pictures {
+        let Ok(bytes) = lcc_readcap::read(&picture_path(photo_dir, &g.id, slot, k), MAX_PICTURE) else {
+            all.unread.push((slot, k));
+            continue;
+        };
+        match lcc_genfill::cloud::util::png_decode_rgb(&bytes) {
+            Ok((width, height, rgb)) => all.found.push((slot, k, Image { width, height, rgb })),
+            Err(_) => all.bad.push((slot, k)),
+        }
+    }
+    all
+}
+
+const UNREAD: &str = "a picture it sent could not be read from the disk: try again";
+
 /// The size a picture has when it is the size asked for (`sent`, turned as it was).
-fn turned((w, h): (usize, usize), turn: Turn) -> (usize, usize) {
+pub(crate) fn turned((w, h): (usize, usize), turn: Turn) -> (usize, usize) {
     if turn.swaps_axes() { (h, w) } else { (w, h) }
 }
 
@@ -577,8 +691,10 @@ pub(crate) struct Applied {
 /// all written leave the record.
 pub(crate) fn apply_area(photo_dir: &Path, id: &str, resize: bool, cache: &PatchCache) -> Result<Option<Applied>, String> {
     let Some(g) = read(photo_dir, id) else { return Ok(None) };
+    unpack_replies(photo_dir, &g);
+    let Some(g) = read(photo_dir, id) else { return Ok(None) };
     if g.pictures.is_empty() {
-        return Ok(None);
+        return if g.ready() { Err(UNSAVED.into()) } else { Ok(None) };
     }
     let mut sent = g.sent.clone().ok_or(DAMAGED)?;
     let Kind::Area { stroke, spot, plan, gain, turn, .. } = sent.kind.clone() else { return Err("that fill is not of an area".into()) };
@@ -586,28 +702,30 @@ pub(crate) fn apply_area(photo_dir: &Path, id: &str, resize: bool, cache: &Patch
     if plan.tile.send != sent.sent || !gain.is_finite() || gain <= 0.0 {
         return Err(DAMAGED.into());
     }
-    let (found, bad) = pictures(photo_dir, &g);
+    let Pictures { found, bad, unread } = pictures(photo_dir, &g);
     let unreadable = |g: &Generation| {
         for &(slot, k) in &bad {
-            // (what is still at the service is fetched again; the rest stays on record as paid, to be dismissed)
+            // (what is still at the service is fetched again; the rest stays, set aside, and on record as paid)
+            let path = picture_path(photo_dir, &g.id, slot, k);
             if g.slots.get(&slot).is_some_and(|r| r.state == State::Accepted) {
-                remove_file(&picture_path(photo_dir, &g.id, slot, k));
-            } else if !found.iter().any(|(s, ..)| *s == slot) {
-                let w = Writer::new(photo_dir, &g.id, 0);
-                w.update(slot, |r| {
+                remove_file(&path);
+                continue;
+            }
+            if let Err(e) = std::fs::rename(&path, path.with_extension("bad")) {
+                log::warn!("generative fill: could not set aside {}: {e}", path.display());
+            }
+            if !found.iter().any(|(s, ..)| *s == slot) {
+                Writer::new(photo_dir, &g.id, 0).update(slot, |r| {
                     r.state = State::Failed;
                     r.billed = Charged::Yes;
                     r.failure = Some("the picture it sent cannot be read".into());
                 });
-                for k in 0..MAX_PICTURES {
-                    remove_file(&picture_path(photo_dir, &g.id, slot, k));
-                }
             }
         }
     };
     if found.is_empty() {
         unreadable(&g);
-        return Err("the provider sent an unreadable image".into());
+        return Err(if unread.is_empty() { "the provider sent an unreadable image" } else { UNREAD }.into());
     }
     let asked = turned(sent.sent, turn);
     if let Some((_, _, img)) = found.iter().find(|(_, _, i)| (i.width, i.height) != asked)
@@ -655,8 +773,8 @@ pub(crate) fn apply_area(photo_dir: &Path, id: &str, resize: bool, cache: &Patch
         if !found.iter().any(|(s, ..)| *s == slot) {
             continue;
         }
-        if r.state == State::Accepted {
-            // some of its pictures are still at the service: only those written go
+        if r.state == State::Accepted || g.unpacked(slot, r) || unread.iter().any(|(s, _)| *s == slot) {
+            // some of its pictures are still at the service, in its reply or unread here: only those written go
             for (_, k, _) in found.iter().filter(|(s, ..)| *s == slot) {
                 remove_file(&picture_path(photo_dir, id, slot, *k));
             }
@@ -668,6 +786,12 @@ pub(crate) fn apply_area(photo_dir: &Path, id: &str, resize: bool, cache: &Patch
     let mut warnings = Vec::new();
     if !bad.is_empty() {
         warnings.push("one of the pictures the service sent cannot be read".to_string());
+    }
+    if !unread.is_empty() {
+        warnings.push(UNREAD.to_string());
+    }
+    if g.slots.iter().any(|(slot, r)| g.unpacked(*slot, r)) {
+        warnings.push(UNSAVED.to_string());
     }
     if plan.scale < 0.95 {
         warnings.push(format!(
@@ -685,14 +809,19 @@ pub(crate) fn apply_area(photo_dir: &Path, id: &str, resize: bool, cache: &Patch
 /// record once the fill is kept.
 pub(crate) fn edge_picture(photo_dir: &Path, id: &str, resize: bool) -> Result<Option<(Box<crate::expand::EdgeMeta>, Sent, Image)>, String> {
     let Some(g) = read(photo_dir, id) else { return Ok(None) };
+    unpack_replies(photo_dir, &g);
+    let Some(g) = read(photo_dir, id) else { return Ok(None) };
     if g.pictures.is_empty() {
-        return Ok(None);
+        return if g.ready() { Err(UNSAVED.into()) } else { Ok(None) };
     }
     let sent = g.sent.clone().ok_or(DAMAGED)?;
     let Kind::Edges { meta } = sent.kind.clone() else { return Err("that fill is not of the edges".into()) };
-    let (found, _) = pictures(photo_dir, &g);
-    let Some((_, _, img)) = found.into_iter().next() else { return Err("the provider sent an unreadable image".into()) };
-    let asked = turned(sent.sent, meta.turn);
+    let Pictures { found, unread, .. } = pictures(photo_dir, &g);
+    let Some((_, _, img)) = found.into_iter().next() else {
+        return Err(if unread.is_empty() { "the provider sent an unreadable image" } else { UNREAD }.into());
+    };
+    // (the size on record for the edges is the picture's own, already turned)
+    let asked = sent.sent;
     if (img.width, img.height) != asked && !resize {
         return Err(format!(
             "the service returned a {}×{} picture for a {}×{} request: it is kept, and Apply resized uses it anyway",

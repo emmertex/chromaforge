@@ -118,7 +118,7 @@ plan are the bytes sent), and the price is worked out. Then:
 
 ### What is uploaded (`crates/engine/src/genfill_upload.rs`)
 Area crops, their preview and Fill Edges go through one builder, from the file's own pixels:
-- Generative patches the photo shows are composited.
+- Generative patches the photo shows are composited, each area's own excepted (it is made again from the photo); in a send of several areas the others' are in each crop. One that cannot be read stops the send to a service: nothing is sent.
 - Every spot that hides something (Remove, Heal, Clone, Fill, Cable; `lcc_pipeline::spots::hides`) is replaced by a smooth fill, dab by dab with a margin. Even Out (`Flat`) changes tone only.
 - Pixels outside the crop are the mean colour, except the painted area with its feather. The model on this computer gets them as they are.
 - Rotate and Flip are applied to the picture and mask, and undone on the reply.
@@ -150,9 +150,11 @@ In the photo's folder, `genfill/<photo id>/requests/`: `<generation>.plan.json` 
 | `failed` | no result, and it was or may have been billed (a request certainly not billed leaves no record) |
 | `gone` | the service no longer has it |
 
-- A record goes when its pictures are on the photo, when sending again is approved for a request that has nothing to fetch, or when the person throws it away. Nothing is removed for its age, and opening a library writes and fetches nothing.
+- A record goes when its pictures are on the photo, when a request approved to replace one with nothing to fetch has left, or when the person throws it away. Nothing is removed for its age, and opening a library writes and fetches nothing.
 - **Fetch** and **Apply** send none of the photo. They need the key that made the request (its last four characters), and only when the file is still the one it was cut from. Pressing Remove or Generate fetches by itself only while the painted area is on the same pixels of the file; after a lens or geometry change that moves it, use **Fetch** in the panel.
 - A picture of another size than was asked for is kept and not applied until **Apply Resized**.
+- A picture that cannot be saved is used as it arrived; if that fails too, its request stays on record and OpenAI's pictures are taken from the saved reply later. A file that cannot be read is left alone, and bytes that are no picture are set aside as `.bad`.
+- A fetch that gets nothing is not tried again by a press: until the app is restarted the next press plans a send, and the Send window says the area may have been billed. **Fetch** in the panel still tries.
 - A generation part of whose requests were never made is applied with what arrived; the rest is not sent by itself.
 - A record may come with someone else's library: it is read with size limits, its numbers are checked, and a key is sent only over https to the service's own hosts.
 

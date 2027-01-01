@@ -842,6 +842,230 @@ fn a_request_that_may_have_been_billed_says_so_before_it_is_sent_again() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[test]
+fn a_fill_that_cannot_be_read_stops_the_next_upload() {
+    let (mut s, mock, dir) = session("unreadable-fill", 2);
+    set_up(&mut s, "openai", KEY);
+    let photo = s.active().unwrap();
+    generate(&mut s, json!({"index": 0})).unwrap();
+    for f in std::fs::read_dir(s.genfill_dir(photo)).unwrap().map(|f| f.unwrap().path()) {
+        if f.extension().is_some_and(|x| x == "lcpatch") {
+            std::fs::remove_file(&f).unwrap();
+            s.genfill.cache.forget(&f);
+        }
+    }
+    let e = generate(&mut s, json!({"index": 1})).unwrap_err();
+    assert!(e.contains("Nothing was sent"), "{e}");
+    assert_eq!(posts(&mock), 1);
+    // its own is made again from the photo
+    generate(&mut s, json!({"index": 0})).unwrap();
+    assert_eq!(posts(&mock), 2);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A picture that cannot be written or read is still paid for: nothing is thrown away, and it is had later.
+#[test]
+fn a_picture_that_cannot_be_saved_leaves_its_request_to_be_had_again() {
+    use lcc_genfill::cloud::Journal;
+    let (mut s, mock, dir) = session("unsaved", 1);
+    set_up(&mut s, "openai", KEY);
+    let photo = s.active().unwrap();
+    // (a request with no reply, to stand for one whose reply arrived)
+    mock.drop_next("/v1/images/edits", 1);
+    generate(&mut s, json!({})).unwrap_err();
+    let id = s.genfill_on_record(photo)[0].id.clone();
+    let records = s.genfill_dir(photo).join("requests");
+    let plan: Value = serde_json::from_slice(&std::fs::read(records.join(format!("{id}.plan.json"))).unwrap()).unwrap();
+    let (w, h) = (plan["sent"][0].as_u64().unwrap() as usize, plan["sent"][1].as_u64().unwrap() as usize);
+    let png = lcc_genfill::cloud::util::png_encode(w, h, 3, &vec![90; w * h * 3]).unwrap();
+    // (as it is while the request is out)
+    edit_json(&records.join(format!("{id}-0.json")), |r| r["state"] = json!("sending"));
+    // something is in the way of the picture's file
+    let picture = records.join(format!("{id}-0.0.img"));
+    std::fs::create_dir(&picture).unwrap();
+    let writer = crate::genfill_records::Writer::new(&s.genfill_dir(photo), &id, 1);
+    writer.picture(0, 0, &png);
+    writer.received(0);
+    assert!(writer.broken().is_some());
+    let state = || serde_json::from_slice::<Value>(&std::fs::read(records.join(format!("{id}-0.json"))).unwrap()).unwrap()["state"].clone();
+    assert_eq!(state(), "sending", "not received: not all of it is here");
+    // the reply is here: it is not a lost request, and it is not thrown away
+    let reply = json!({"data": [{"b64_json": lcc_genfill::cloud::util::b64_encode(&png)}]});
+    std::fs::write(records.join(format!("{id}-0.reply")), serde_json::to_vec(&reply).unwrap()).unwrap();
+    assert!(!s.genfill_on_record(photo)[0].maybe_billed);
+    let e = s.execute("genfill.applyRecord", &json!({"id": id})).unwrap_err().to_string();
+    assert!(e.contains("could not be read"), "{e}");
+    assert_eq!(on_record(&s), 1);
+    std::fs::remove_dir(&picture).unwrap();
+    let list = s.genfill_on_record(photo);
+    assert!(list[0].ready && !list[0].maybe_billed, "the reply alone can be applied: {list:?}");
+    s.execute("genfill.applyRecord", &json!({"id": id})).unwrap();
+    assert!(s.develop_of(photo).unwrap().spots[0].generated.is_some());
+    assert_eq!((posts(&mock), on_record(&s)), (1, 0));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A request whose reply is on disk, as after the app stopped before its pictures were saved: `(id, records folder,
+/// the asked picture)`.
+fn replied(s: &mut Session, mock: &MockServer, more: &[String]) -> (String, PathBuf) {
+    mock.drop_next("/v1/images/edits", 1);
+    generate(s, json!({})).unwrap_err();
+    let photo = s.active().unwrap();
+    let id = s.genfill_on_record(photo)[0].id.clone();
+    let records = s.genfill_dir(photo).join("requests");
+    let plan: Value = serde_json::from_slice(&std::fs::read(records.join(format!("{id}.plan.json"))).unwrap()).unwrap();
+    let (w, h) = (plan["sent"][0].as_u64().unwrap() as usize, plan["sent"][1].as_u64().unwrap() as usize);
+    let png = lcc_genfill::cloud::util::png_encode(w, h, 3, &vec![90; w * h * 3]).unwrap();
+    let mut data = vec![lcc_genfill::cloud::util::b64_encode(&png)];
+    data.extend_from_slice(more);
+    let data: Vec<Value> = data.into_iter().map(|b| json!({"b64_json": b})).collect();
+    std::fs::write(records.join(format!("{id}-0.reply")), serde_json::to_vec(&json!({"data": data})).unwrap()).unwrap();
+    edit_json(&records.join(format!("{id}-0.json")), |r| {
+        r["state"] = json!("sending");
+        r["asked"] = json!(data.len());
+    });
+    (id, records)
+}
+
+#[test]
+fn a_reply_not_wholly_saved_stays_for_the_rest_of_its_pictures() {
+    let (mut s, mock, dir) = session("half-saved", 1);
+    set_up(&mut s, "openai", KEY);
+    // the second picture is one that cannot be saved
+    let (id, records) = replied(&mut s, &mock, &[lcc_genfill::cloud::util::b64_encode(&vec![0; (64 << 20) + 1])]);
+    let e = s.execute("genfill.applyRecord", &json!({"id": id})).unwrap_err().to_string();
+    assert!(e.contains("could not all be saved"), "{e}");
+    assert!(s.develop_of(s.active().unwrap()).unwrap().spots[0].generated.is_some(), "what was saved is on the photo");
+    assert_eq!(on_record(&s), 1);
+    assert!(records.join(format!("{id}-0.reply")).exists());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_reply_with_no_picture_is_a_request_that_may_have_been_billed() {
+    let (mut s, mock, dir) = session("empty-reply", 1);
+    set_up(&mut s, "openai", KEY);
+    let (id, records) = replied(&mut s, &mock, &[]);
+    std::fs::write(records.join(format!("{id}-0.reply")), b"{\"data\": []}").unwrap();
+    s.execute("genfill.applyRecord", &json!({"id": id})).unwrap_err();
+    let list = s.genfill_on_record(s.active().unwrap());
+    assert!(list.len() == 1 && list[0].maybe_billed && !list[0].ready && !list[0].fetchable, "{list:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn bytes_that_are_no_picture_are_set_aside_not_deleted() {
+    let (mut s, mock, dir) = session("set-aside", 1);
+    set_up(&mut s, "bfl", KEY);
+    let (id, records) = owed(&mut s, &mock);
+    std::fs::write(records.join(format!("{id}-0.0.img")), b"not a picture").unwrap();
+    edit_json(&records.join(format!("{id}-0.json")), |r| r["state"] = json!("received"));
+    s.execute("genfill.applyRecord", &json!({"id": id})).unwrap_err();
+    assert_eq!(std::fs::read(records.join(format!("{id}-0.0.bad"))).unwrap(), b"not a picture");
+    let list = s.genfill_on_record(s.active().unwrap());
+    assert!(list.len() == 1 && list[0].maybe_billed && !list[0].ready, "{list:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The warning that a request may have been billed goes only when its replacement has left.
+#[test]
+fn a_send_that_never_leaves_keeps_the_warning() {
+    let (mut s, mock, dir) = session("still-warned", 1);
+    set_up(&mut s, "openai", KEY);
+    mock.drop_next("/v1/images/edits", 1);
+    generate(&mut s, json!({})).unwrap_err();
+    // refused for its key: certainly not billed, and no replacement
+    set_key_by_user(&mut s, "openai", Some("another-key-000000000")).unwrap();
+    generate(&mut s, json!({})).unwrap_err();
+    assert_eq!(on_record(&s), 1);
+    set_key_by_user(&mut s, "openai", Some(KEY)).unwrap();
+    plan(&mut s, json!({}));
+    let view = s.genfill_plan_view().unwrap();
+    assert_eq!(view.maybe_billed, 1, "{view:?}");
+    send_by_user(&mut s, &view.id).unwrap();
+    assert_eq!(on_record(&s), 0);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A result that cannot be fetched does not hold up the area for good: the next press asks to send, saying so.
+#[test]
+fn a_fetch_that_got_nothing_does_not_block_the_next_press() {
+    let (mut s, mock, dir) = session("stuck", 1);
+    set_up(&mut s, "bfl", KEY);
+    let elsewhere = MockServer::start(0, None, mean_filler()).unwrap();
+    let (id, records) = owed(&mut s, &mock);
+    edit_json(&records.join(format!("{id}-0.json")), |r| r["addresses"] = json!({"polling": format!("{}/v1/get_result?id=x", elsewhere.base)}));
+    let e = generate(&mut s, json!({"provider": "bfl"})).unwrap_err();
+    assert_eq!(posts(&mock), 1, "the press fetched, and sent nothing");
+    assert!(e.contains("asks first") && !e.contains("without paying again"), "{e}");
+    plan(&mut s, json!({"provider": "bfl"}));
+    let view = s.genfill_plan_view().unwrap();
+    assert_eq!(view.maybe_billed, 1, "{view:?}");
+    send_by_user(&mut s, &view.id).unwrap();
+    assert_eq!(posts(&mock), 2);
+    assert_eq!(on_record(&s), 1, "the old one is still there to be fetched by hand");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_fill_edges_record_stays_until_the_fill_is_on_the_photo() {
+    let (mut s, mock, dir) = edges("edge-unlanded", "bfl");
+    let photo = s.active().unwrap();
+    s.genfill.background = true;
+    testing::fill_edges(&mut s, "bfl", "").unwrap();
+    poll_until(&mut s, "never made", |s| !s.edge_fill.running());
+    // another library is opened before the fill is put on the photo
+    s.library_generation += 1;
+    assert!(s.edge_fill_poll().unwrap().is_err());
+    assert!(s.develop_of(photo).unwrap().edge_fill.is_none());
+    assert_eq!(on_record(&s), 1);
+    s.library_generation -= 1;
+    s.genfill.background = false;
+    testing::fill_edges(&mut s, "bfl", "").unwrap();
+    assert_eq!((posts(&mock), on_record(&s)), (1, 0));
+    assert!(s.develop_of(photo).unwrap().edge_fill.is_some());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn fill_edges_of_a_photo_on_its_side_takes_the_reply() {
+    let (mut s, mock, dir) = session("edge-turned", 0);
+    set_up(&mut s, "openai", KEY);
+    let photo = s.active().unwrap();
+    let mut d = (*s.develop_of(photo).unwrap()).clone();
+    d.orientation = lcc_geom::Orientation::Rotate90;
+    s.set_develop(photo, d, "test").unwrap();
+    // (wide enough that a picture with its sides swapped is not the size asked for)
+    extend_crop(&mut s, 0.7);
+    s.genfill.background = true;
+    testing::fill_edges(&mut s, "openai", "").unwrap();
+    poll_until(&mut s, "never made", |s| !s.edge_fill.running());
+    // another library is opened before the fill is put on the photo: the next press takes the saved picture
+    s.library_generation += 1;
+    assert!(s.edge_fill_poll().unwrap().is_err());
+    s.library_generation -= 1;
+    s.genfill.background = false;
+    testing::fill_edges(&mut s, "openai", "").unwrap();
+    assert!(s.develop_of(photo).unwrap().edge_fill.is_some());
+    assert_eq!((posts(&mock), on_record(&s)), (1, 0));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_plan_too_large_to_read_back_is_not_started() {
+    let (mut s, mock, dir) = session("too-large", 1);
+    set_up(&mut s, "bfl", KEY);
+    let (id, records) = owed(&mut s, &mock);
+    let bytes = std::fs::read(records.join(format!("{id}.plan.json"))).unwrap();
+    let mut sent: crate::genfill_records::Sent = serde_json::from_slice(&bytes).unwrap();
+    sent.id = "0123456789abcdef".into();
+    sent.prompt = "x".repeat(17 << 20);
+    let e = crate::genfill_records::start(records.parent().unwrap(), &sent, &[]).unwrap_err();
+    assert!(e.contains("too detailed"), "{e}");
+    assert!(!records.join("0123456789abcdef.plan.json").exists());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Every Rust source file under `dir`.
 fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };

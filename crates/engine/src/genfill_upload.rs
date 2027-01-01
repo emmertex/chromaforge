@@ -120,9 +120,10 @@ pub(crate) struct Scrub {
     src_w: usize,
     src_h: usize,
     turn: Turn,
-    patches: Vec<Arc<PatchLayer>>,
-    /// Where retouching hides something.
-    hidden: Vec<Disc>,
+    /// The generative fills the photo shows, by their spot's stroke key; `None` when its file cannot be read.
+    patches: Vec<(u64, Option<Arc<PatchLayer>>)>,
+    /// Where retouching hides something, by stroke key.
+    hidden: Vec<(u64, Vec<Disc>)>,
     /// The holes of the photo's Generate spots, by stroke key.
     generate_holes: Vec<(u64, Vec<Disc>)>,
     /// The crop's outline on the source; `None` when cropped-out pixels may be sent (nothing leaves the computer),
@@ -131,15 +132,13 @@ pub(crate) struct Scrub {
 }
 
 impl Scrub {
-    /// For a source of `src_w × src_h` px developed with `s`. `sending` are the stroke keys of the areas being
-    /// generated: their own spots hide nothing from their own upload.
+    /// For a source of `src_w × src_h` px developed with `s`.
     pub(crate) fn new(
         src_w: usize,
         src_h: usize,
         s: &DevelopSettings,
         lens: Option<&EmbeddedLens>,
         store: Option<&GenStore>,
-        sending: &[u64],
         leaves_the_computer: bool,
     ) -> Result<Scrub, String> {
         let frame = Frame::with_lens(src_w, src_h, s, false, lens);
@@ -153,18 +152,13 @@ impl Scrub {
             {
                 generate_holes.push((key, d));
             }
-            if sending.contains(&key) {
-                continue;
-            }
             if let Some(grow) = lcc_pipeline::spots::hides(spot) {
                 let found = discs(&frame, spot, f64::from(grow), 1.0).ok_or("a retouched area could not be placed on the photo: nothing was sent")?;
                 // a margin: soft edges and the resampling between here and the render
-                hidden.extend(found.into_iter().map(|(x, y, r)| (x, y, r + (r * 0.08).max(3.0))));
+                hidden.push((key, found.into_iter().map(|(x, y, r)| (x, y, r + (r * 0.08).max(3.0))).collect()));
             }
-            if let Some(g) = spot.shown_gen()
-                && let Some(layer) = store.and_then(|st| st.0.patch(&g.id, g.variant))
-            {
-                patches.push(layer);
+            if let Some(g) = spot.shown_gen() {
+                patches.push((key, store.and_then(|st| st.0.patch(&g.id, g.variant))));
             }
         }
         let crop = leaves_the_computer.then(|| crop_outline(src_w, src_h, s, lens));
@@ -184,13 +178,27 @@ impl Scrub {
     /// Make `img`, a grid on the source (see [`stamp`]), what may be uploaded. `painted` says which of its pixels the
     /// person painted (with the blend margin): those are sent even outside the crop. Says for each pixel whether it is
     /// no longer the photo's own. Pixels past the photo's edges are left as they are.
-    pub(crate) fn apply(&self, img: &mut Rgb32f, origin: (f64, f64), k: f64, painted: &dyn Fn(usize) -> bool) -> Vec<bool> {
+    ///
+    /// `own` is the stroke key of the area the picture is of: that spot's own fill and retouching are not put on it
+    /// (it is generated again from the photo). Every other spot's are, also those of other areas in the same send.
+    pub(crate) fn apply(
+        &self,
+        img: &mut Rgb32f,
+        origin: (f64, f64),
+        k: f64,
+        painted: &dyn Fn(usize) -> bool,
+        own: Option<u64>,
+    ) -> Result<Vec<bool>, String> {
+        // (a fill that cannot be read would leave what it covers in a picture the person believes is without it)
+        if self.crop.is_some() && self.patches.iter().any(|(s, p)| p.is_none() && Some(*s) != own) {
+            return Err("another spot's generative fill on this photo cannot be read, so what it covers would be sent: delete that spot or put its fill back. Nothing was sent.".into());
+        }
         let (w, h) = (img.width, img.height);
         let n = img.data.len();
         if w == 0 || h == 0 || n != w.saturating_mul(h) || !(k > 0.0 && k.is_finite()) {
             // (a grid that is not one: none of it is the photo's own)
             img.data.fill(NOTHING_LEFT);
-            return vec![true; n];
+            return Ok(vec![true; n]);
         }
         let (sw, sh) = (self.src_w as f64, self.src_h as f64);
         let at = |i: usize| (origin.0 + ((i % w) as f64 + 0.5) / k, origin.1 + ((i / w) as f64 + 0.5) / k);
@@ -201,7 +209,7 @@ impl Scrub {
             })
             .collect();
         let on = |i: usize| on_photo.get(i) == Some(&true);
-        for layer in &self.patches {
+        for layer in self.patches.iter().filter(|(s, _)| Some(*s) != own).filter_map(|(_, p)| p.as_ref()) {
             let [x0, _, x1, _] = layer.info.rect;
             let footprint = layer.rgb.width as f64 / ((x1 - x0) * sw * k).max(1e-9);
             let candidates = (0..n).filter(|i| on(*i)).map(|i| {
@@ -213,7 +221,8 @@ impl Scrub {
         let inside = self.crop.as_ref().map(|outline| rasterise(outline, origin, k, w, h));
         let outside: Vec<bool> = (0..n).map(|i| on(i) && inside.as_ref().is_some_and(|m| m.get(i) != Some(&true)) && !painted(i)).collect();
         let is_outside = |i: usize| outside.get(i) == Some(&true);
-        let mut covered = stamp(&self.hidden, origin, k, w, h);
+        let hidden: Vec<Disc> = self.hidden.iter().filter(|(s, _)| Some(*s) != own).flat_map(|(_, d)| d.iter().copied()).collect();
+        let mut covered = stamp(&hidden, origin, k, w, h);
         for (i, c) in covered.iter_mut().enumerate() {
             *c &= on(i) && !is_outside(i);
         }
@@ -225,7 +234,7 @@ impl Scrub {
                 *p = mean;
             }
         }
-        altered
+        Ok(altered)
     }
 }
 
@@ -352,9 +361,10 @@ mod tests {
     }
 
     fn uploaded(src: &Rgb32f, s: &DevelopSettings, sending: &[u64], leaves: bool, painted: &dyn Fn(usize) -> bool) -> Rgb32f {
-        let scrub = Scrub::new(src.width, src.height, s, None, None, sending, leaves).unwrap();
+        let scrub = Scrub::new(src.width, src.height, s, None, None, leaves).unwrap();
         let mut img = src.clone();
-        scrub.apply(&mut img, (0.0, 0.0), 1.0, painted);
+        let own = sending.first().copied();
+        scrub.apply(&mut img, (0.0, 0.0), 1.0, painted, own).unwrap();
         img
     }
 
@@ -419,7 +429,7 @@ mod tests {
                 let p = plan(&s.spots[0], &s, None, 600, 400, lim).unwrap();
                 padded += usize::from(p.tile.pad != [0; 4]);
                 let stroke = s.spots[0].stroke_key();
-                let scrub = Scrub::new(600, 400, &s, None, None, &[stroke], true).unwrap();
+                let scrub = Scrub::new(600, 400, &s, None, None, true).unwrap();
                 let up = area_upload(&src, &p, &scrub, stroke).unwrap();
                 let turned = if orientation.swaps_axes() { (p.tile.send.1, p.tile.send.0) } else { p.tile.send };
                 assert_eq!(up.size, turned);
@@ -493,7 +503,7 @@ mod tests {
                     s.crop.geometry.rect = lcc_geom::Rect::new(0.0, 0.2, 1.0, 1.2);
                 }
                 let Some(area) = crate::expand::fill_area(&s, None, 600, 400) else { continue };
-                let scrub = Scrub::new(600, 400, &s, None, None, &[], true).unwrap();
+                let scrub = Scrub::new(600, 400, &s, None, None, true).unwrap();
                 let up = crate::expand::edge_prepare(lcc_genfill::cloud::Provider::Bfl, &src, area, &scrub).unwrap();
                 if turned == Orientation::Normal {
                     assert_eq!(area, rect);
@@ -504,6 +514,27 @@ mod tests {
                 crate::expand::edge_finish(&up, &echo, "bfl").unwrap();
             }
         }
+    }
+
+    #[test]
+    fn every_other_spots_fill_is_in_an_upload_and_an_unreadable_one_stops_it() {
+        let src = with_object(300.0, 200.0);
+        let info = lcc_genfill::patch::PatchInfo { source_w: 600, source_h: 400, ..Default::default() };
+        let layer = PatchLayer::new(info, Rgb32f::from_fn(600, 400, |_, _| BACKGROUND), Image::from_fn(600, 400, |_, _| 1.0f32)).unwrap();
+        let mut scrub = Scrub::new(600, 400, &DevelopSettings::default(), None, None, true).unwrap();
+        scrub.patches = vec![(7, Some(Arc::new(layer)))];
+        let upload = |scrub: &Scrub, own: u64| {
+            let mut img = src.clone();
+            scrub.apply(&mut img, (0.0, 0.0), 1.0, &|_| false, Some(own)).map(|_| red(&img))
+        };
+        // the fill removed the object: no other area's upload has it, and its own is generated from the photo again
+        assert_eq!(upload(&scrub, 8), Ok(0));
+        assert_eq!(upload(&scrub, 7), Ok(red(&src)));
+        scrub.patches = vec![(7, None)];
+        assert!(upload(&scrub, 8).unwrap_err().contains("Nothing was sent"));
+        assert_eq!(upload(&scrub, 7), Ok(red(&src)), "its own is not needed");
+        scrub.crop = None;
+        assert!(upload(&scrub, 8).is_ok(), "nothing leaves this computer");
     }
 
     #[test]

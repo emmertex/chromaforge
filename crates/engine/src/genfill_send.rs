@@ -162,6 +162,10 @@ pub struct SendState {
     planning: Option<Arc<native::Planning>>,
     #[cfg(not(target_arch = "wasm32"))]
     ready: Option<Box<native::SendPlan>>,
+    /// The generations whose fetch got nothing since the app started: a press no longer stops at fetching them, and
+    /// the Send window says they may have been billed.
+    #[cfg(not(target_arch = "wasm32"))]
+    stuck: std::collections::HashSet<String>,
 }
 
 /// The person pressed Send on plan `id`: records their consent to the service's terms if it is their first send to it,
