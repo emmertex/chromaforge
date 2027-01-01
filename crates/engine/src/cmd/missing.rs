@@ -56,6 +56,30 @@ pub(crate) fn relink_op(id: PhotoId, path: &str) -> Op {
     Op::Relink { id, file_name, source: Source::File { path: path.to_string() }, format: None }
 }
 
+/// What goes along when photo `id` is pointed at the file at `path`, of content `hash` (`None`: not read). The record of
+/// how the photo's metadata stood to its file's (issue #2258) is of that one file. Pointed at another, it would call what
+/// that one says the newer side, and a read or a sync would copy it over the catalog's: it goes. A file that is the
+/// photo's as it was before the app wrote into it gets the content it had back as well.
+pub(crate) fn repoint_ops(cat: &Catalog, id: PhotoId, path: &str, hash: Option<&str>) -> Vec<Op> {
+    let Some(p) = cat.photo(id) else { return Vec::new() };
+    if let Some(hash) = hash.map(crate::sync::base_hash) {
+        // (the same file in another place)
+        if p.content_hash.as_deref().map(crate::sync::base_hash) == Some(hash) {
+            return Vec::new();
+        }
+        let earlier = crate::import::earlier_file_ops(cat, id, path, hash);
+        if !earlier.is_empty() {
+            return earlier;
+        }
+    }
+    p.embedded.as_ref().map(|_| Op::SetEmbeddedStamp { id, stamp: None }).into_iter().collect()
+}
+
+/// Whether [`repoint_ops`] has anything to ask of the file a photo is pointed at.
+pub(crate) fn repoint_reads(p: &Photo) -> bool {
+    p.embedded.is_some() || p.earlier_content_hash().is_some()
+}
+
 fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "photo.relink";
     let id = s.photo_or_active(p, C)?;
@@ -69,7 +93,11 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let abs = abs.to_string_lossy().to_string();
     let (mut changed, mut hashed) = (Vec::new(), Vec::new());
-    let ops = relink_ops(s, id, &abs, &mut changed, &mut hashed);
+    let mut ops = relink_ops(s, id, &abs, &mut changed, &mut hashed);
+    let reads = s.catalog.photo(id).is_some_and(|p| repoint_reads(p));
+    let hash = reads.then(|| file_hash(&abs)).flatten();
+    // (after what the probe read: what the file was before is what the record keeps)
+    ops.extend(repoint_ops(&s.catalog, id, &abs, hash.as_deref()));
     let op = match <[Op; 1]>::try_from(ops) {
         Ok([op]) => op,
         Err(ops) => Op::Batch { ops },
@@ -153,6 +181,8 @@ pub struct FindCandidate {
     pub path: String,
     pub size: u64,
     pub hash: Option<String>,
+    /// The content hash of the file before the app wrote metadata into it ([`Photo::earlier_content_hash`]).
+    pub earlier: Option<String>,
 }
 
 /// Every in-scope photo, for [`plan_find_missing`]: the missing ones are looked for, and no
@@ -167,6 +197,7 @@ pub fn find_candidates(cat: &Catalog) -> Vec<FindCandidate> {
                 path: f.to_string(),
                 size: p.file_size,
                 hash: stored_hash(p).map(str::to_string),
+                earlier: p.earlier_content_hash().map(|h| crate::sync::base_hash(&h).to_string()),
             })
         })
         .collect()
@@ -215,6 +246,8 @@ pub struct FoundFile {
     pub from: String,
     pub to: String,
     pub by: MatchBy,
+    /// The content hash of the file found, when the search read it.
+    pub hash: Option<String>,
 }
 
 /// A missing photo with several look-alike files (same name and size, no hash to tell them
@@ -242,7 +275,17 @@ impl FindPlan {
     /// `{found: [{id, from, to, by}], missing, ambiguous: [{id, from, candidates}]}` — the
     /// command's result, and what `library.findMissing {found, …}` takes back.
     pub fn to_json(&self) -> Value {
-        let found: Vec<Value> = self.found.iter().map(|f| json!({"id": f.id.0, "from": f.from, "to": f.to, "by": f.by.as_str()})).collect();
+        let found: Vec<Value> = self
+            .found
+            .iter()
+            .map(|f| {
+                let mut found = json!({"id": f.id.0, "from": f.from, "to": f.to, "by": f.by.as_str()});
+                if let Some(hash) = &f.hash {
+                    found["hash"] = json!(hash);
+                }
+                found
+            })
+            .collect();
         let ambiguous: Vec<Value> = self.ambiguous.iter().map(|a| json!({"id": a.id.0, "from": a.from, "candidates": a.candidates})).collect();
         json!({"found": found, "missing": self.missing, "ambiguous": ambiguous})
     }
@@ -259,6 +302,7 @@ impl FindPlan {
                     from: str_param(f, "from")?.to_string(),
                     to: str_param(f, "to")?.to_string(),
                     by,
+                    hash: str_param(f, "hash").map(str::to_string),
                 })
             })
             .collect();
@@ -294,7 +338,9 @@ fn name_key(path: &str) -> String {
 ///    content hash;
 /// 2. renamed: a file with the same content hash (and the same size, when one is on record; with
 ///    no size on record every file is read, but the hash alone confirms identity);
-/// 3. without a hash to confirm (or the file was edited in place): the one file with the same
+/// 3. the file as it was before the app wrote metadata into it ([`FindCandidate::earlier`]): one of the same name, else
+///    one whose size is within what such a write changes;
+/// 4. without a hash to confirm (or the file was edited in place): the one file with the same
 ///    name and size. Several such files are ambiguous: the photo is skipped and reported in
 ///    `ambiguous`, never guessed (two cameras' `IMG_0001.CR3` of one size are different photos).
 ///
@@ -380,7 +426,19 @@ pub fn plan_find_missing_until(candidates: &[FindCandidate], folder: &str, stopp
                     .map(|f| (f.clone(), MatchBy::Content));
             }
         }
-        // 3. same name and size only (no hash, or the file was edited in place): one candidate
+        // 3. the file from before the app wrote metadata into it, which is not of the size on record
+        if hit.is_none()
+            && let Some(h) = c.earlier.as_deref()
+        {
+            let free = |f: &&String| free_for(&owners, f, c.original);
+            hit =
+                by_name.get(&name).and_then(|v| v.iter().filter(free).find(|f| hash_of(f).as_deref() == Some(h))).map(|f| (f.clone(), MatchBy::Name));
+            if hit.is_none() {
+                let near = |f: &&String| size == 0 || size_of(f).is_some_and(|n| n.abs_diff(size) <= lcc_meta::MAX_LENGTH_CHANGE);
+                hit = files.iter().filter(free).filter(near).find(|f| hash_of(f).as_deref() == Some(h)).map(|f| (f.clone(), MatchBy::Content));
+            }
+        }
+        // 4. same name and size only (no hash, or the file was edited in place): one candidate
         //    is taken, several are ambiguous and skipped rather than guessed
         if hit.is_none() {
             match named.as_slice() {
@@ -394,7 +452,9 @@ pub fn plan_find_missing_until(candidates: &[FindCandidate], folder: &str, stopp
         }
         let Some((path, by)) = hit else { continue };
         owners.entry(path.clone()).or_default().insert(c.original);
-        plan.found.push(FoundFile { id: c.id, from: c.path.clone(), to: path, by });
+        // (what was read of it: none was where there is no hash to compare with)
+        let found_hash = hash.is_some().then(|| hash_of(&path)).flatten();
+        plan.found.push(FoundFile { id: c.id, from: c.path.clone(), to: path, by, hash: found_hash });
     }
     if stopped() {
         return Err(FIND_MISSING_STOPPED.into());
@@ -437,9 +497,13 @@ fn commit_find(s: &mut Session, plan: FindPlan) -> Result<Value> {
         let (mut changed, mut hashed) = (Vec::new(), Vec::new());
         let ops = found
             .iter()
-            .flat_map(|f| match s.catalog.photo(f.id) {
-                Some(p) if never_read(p) => relink_ops(s, f.id, &f.to, &mut changed, &mut hashed),
-                _ => vec![relink_op(f.id, &f.to)],
+            .flat_map(|f| {
+                let mut ops = match s.catalog.photo(f.id) {
+                    Some(p) if never_read(p) => relink_ops(s, f.id, &f.to, &mut changed, &mut hashed),
+                    _ => vec![relink_op(f.id, &f.to)],
+                };
+                ops.extend(repoint_ops(&s.catalog, f.id, &f.to, f.hash.as_deref()));
+                ops
             })
             .collect();
         s.commit("Find Missing Photos", Op::Batch { ops })?;

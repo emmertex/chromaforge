@@ -3397,3 +3397,142 @@ fn edits_of_unchecked_photos_wait_where_no_quit_could_write() {
     s.execute("library.import", &json!({"paths": [late.to_string_lossy()], "keywords": ["Harbour"]})).unwrap();
     assert_eq!(s.embedded_pending(), (1, 1));
 }
+
+/// A library photo of `photo.jpg` titled "Old", into which "New" was then written: the folder, the session, the photo, and
+/// the file's bytes as they were before the write (a card's copy, a backup).
+fn written_once(tag: &str) -> (lcc_testkit::TempDir, Session, PhotoId, Vec<u8>) {
+    let (src, file, mut s, id) = imported(tag, Some(&packet(1, "Old")), None);
+    let original = std::fs::read(&file).unwrap();
+    assert_eq!(state(&check(&mut s)), "inSync");
+    edit(&mut s, id, |m| m.title = "New, and longer than it was".into());
+    assert_eq!(write_selected(&mut s)["written"].as_u64(), Some(1));
+    (src, s, id, original)
+}
+
+fn bytes_hash(bytes: &[u8]) -> String {
+    lcc_preview::hash_bytes(bytes).to_string()
+}
+
+fn path_of(s: &Session, id: PhotoId) -> PathBuf {
+    PathBuf::from(crate::sidecar::file_path(s.catalog.photo(id).unwrap()).unwrap())
+}
+
+/// Takes the values of the file into the catalog wherever the file counts as the newer side, and says what the title is then.
+fn title_after_a_sync(s: &mut Session, id: PhotoId) -> String {
+    s.execute("photo.syncMetadataWithImageFiles", &json!({"ids": [id.0], "confirm": true, "conflicts": "catalog"})).unwrap();
+    title(s, id)
+}
+
+/// A photo pointed at another file keeps nothing of how it stood to the one it had: the other one's values are not the newer
+/// side, whether it is the file from before the write or some other one. Undo brings the record back.
+#[test]
+fn a_photo_located_at_another_file_does_not_take_that_files_values_for_newer_ones() {
+    for other_file in [false, true] {
+        let (src, mut s, id, original) = written_once(&format!("relink-other-{other_file}"));
+        let there = src.join("there.jpg");
+        if other_file {
+            jpeg(&there, Some(&packet(5, "Somebody else's")), None);
+        } else {
+            std::fs::write(&there, &original).unwrap();
+        }
+        std::fs::remove_file(src.join("photo.jpg")).unwrap();
+        let before = s.catalog.photo(id).unwrap().clone();
+        s.execute("photo.relink", &json!({"id": id.0, "path": there.to_string_lossy()})).unwrap();
+        assert_eq!(s.catalog.photo(id).unwrap().embedded, None, "other_file {other_file}");
+        assert_ne!(state(&check(&mut s)), "fileNewer", "other_file {other_file}");
+        if !other_file {
+            // the photo has the content it had before the write again
+            assert_eq!(s.catalog.photo(id).unwrap().content_hash, Some(bytes_hash(&original)));
+            assert_eq!(s.catalog.photo(id).unwrap().file_size, original.len() as u64);
+        }
+        assert_eq!(title_after_a_sync(&mut s, id), "New, and longer than it was", "other_file {other_file}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        while path_of(&s, id) != src.join("photo.jpg") {
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+        assert_eq!(s.catalog.photo(id).unwrap().content_hash, before.content_hash, "other_file {other_file}");
+    }
+}
+
+/// The same file found in another place keeps the record of how it stands, whether it is located or found.
+#[test]
+fn a_photo_located_at_the_same_file_keeps_its_record() {
+    for find in [false, true] {
+        let (src, mut s, id, _) = written_once(&format!("relink-same-{find}"));
+        let before = s.catalog.photo(id).unwrap().clone();
+        let there = src.join("moved");
+        std::fs::create_dir_all(&there).unwrap();
+        std::fs::rename(src.join("photo.jpg"), there.join("photo.jpg")).unwrap();
+        if find {
+            s.execute("library.findMissing", &json!({"folder": there.to_string_lossy()})).unwrap();
+        } else {
+            s.execute("photo.relink", &json!({"id": id.0, "path": there.join("photo.jpg").to_string_lossy()})).unwrap();
+        }
+        assert_eq!(path_of(&s, id), there.join("photo.jpg"), "find {find}");
+        assert_eq!(s.catalog.photo(id).unwrap().embedded, before.embedded, "find {find}");
+        assert_eq!(status(&mut s, id), ("inSync".to_string(), false), "find {find}");
+    }
+}
+
+/// Find Missing Photos knows a file as it was before the app wrote into it, under the same name or another, and takes the
+/// file as it is now where both are there.
+#[test]
+fn a_missing_photo_is_found_by_its_file_from_before_the_write() {
+    for (name, both) in [("photo.jpg", false), ("renamed.jpg", false), ("renamed.jpg", true)] {
+        let tag = format!("find-earlier-{}-{both}", name.trim_end_matches(".jpg"));
+        let (src, mut s, id, original) = written_once(&tag);
+        let there = temp_dir(&format!("emb-{tag}-there"));
+        std::fs::write(there.join(name), &original).unwrap();
+        if both {
+            std::fs::copy(src.join("photo.jpg"), there.join("written.jpg")).unwrap();
+        }
+        std::fs::remove_file(src.join("photo.jpg")).unwrap();
+        let r = s.execute("library.findMissing", &json!({"folder": there.to_string_lossy()})).unwrap();
+        let expected = if both { "written.jpg" } else { name };
+        assert_eq!(r["found"].as_array().map(Vec::len), Some(1), "{name}, both {both}: {r}");
+        assert_eq!(path_of(&s, id), there.join(expected), "{name}, both {both}: {r}");
+        if !both {
+            let p = s.catalog.photo(id).unwrap();
+            assert_eq!((p.content_hash.clone(), p.embedded.clone()), (Some(bytes_hash(&original)), None), "{name}");
+            assert_eq!(title_after_a_sync(&mut s, id), "New, and longer than it was", "{name}");
+        }
+    }
+}
+
+/// Synchronize Folder takes a file from before the app wrote into it for the photo's file, and does not remove the photo.
+#[test]
+fn synchronize_relinks_a_photo_to_its_file_from_before_the_write() {
+    let (src, mut s, id, original) = written_once("sync-earlier");
+    std::fs::remove_file(src.join("photo.jpg")).unwrap();
+    std::fs::write(src.join("restored.jpg"), &original).unwrap();
+    let r = s.execute("folder.synchronize", &json!({"path": src.to_string_lossy(), "removeMissing": true})).unwrap();
+    assert_eq!((r["relinked"].as_u64(), r["removed"].as_u64(), r["imported"].as_u64()), (Some(1), Some(0), Some(0)), "{r}");
+    assert_eq!(path_of(&s, id), src.join("restored.jpg"));
+    let p = s.catalog.photo(id).unwrap();
+    assert!(!p.deleted);
+    assert_eq!((p.content_hash.clone(), p.embedded.clone()), (Some(bytes_hash(&original)), None));
+}
+
+/// A folder located at another one: a file there of another length than the one on record is not taken for the one the
+/// record is of.
+#[test]
+fn a_relocated_folder_with_other_files_keeps_no_record_of_the_old_ones() {
+    for same_file in [false, true] {
+        let (src, mut s, id, original) = written_once(&format!("relocate-{same_file}"));
+        let there = temp_dir(&format!("emb-relocate-{same_file}-there"));
+        if same_file {
+            std::fs::copy(src.join("photo.jpg"), there.join("photo.jpg")).unwrap();
+        } else {
+            std::fs::write(there.join("photo.jpg"), &original).unwrap();
+        }
+        let before = s.catalog.photo(id).unwrap().embedded.clone();
+        s.execute("folder.relocate", &json!({"path": src.to_string_lossy(), "to": there.to_string_lossy()})).unwrap();
+        let p = s.catalog.photo(id).unwrap();
+        if same_file {
+            assert_eq!(p.embedded, before);
+        } else {
+            assert_eq!((p.content_hash.clone(), p.embedded.clone()), (Some(bytes_hash(&original)), None));
+            assert_eq!(title_after_a_sync(&mut s, id), "New, and longer than it was");
+        }
+    }
+}

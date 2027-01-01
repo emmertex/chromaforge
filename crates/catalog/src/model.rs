@@ -1453,6 +1453,12 @@ impl Photo {
             _ => None,
         }
     }
+    /// The content hashes a file of this photo can have (each with its `:dup<id>` mark): that of its file now, then that
+    /// of the file before the app wrote metadata into it. Whatever looks a photo up by a file's content asks for these,
+    /// so that a copy of the original made before that write (the card's, a backup's) is still the photo.
+    pub fn content_hashes(&self) -> impl Iterator<Item = String> {
+        self.content_hash.clone().into_iter().chain(self.earlier_content_hash())
+    }
     /// [`Photo::captured`], unless it is still the file-date guess import made
     /// ([`Photo::captured_fallback`]): a capture time the file, a sidecar or the user stated.
     pub fn captured_stated(&self) -> Option<&str> {

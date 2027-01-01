@@ -3566,7 +3566,7 @@ fn trashed_file_is_gone(cat: &lcc_catalog::Catalog, id: PhotoId) -> bool {
 /// The ops that make photo `id` describe the file at `path`, of content `hash`, which it follows from now on, when that is
 /// its file as it was before the app wrote metadata into it: the size and the content, and no embedded-metadata baseline
 /// (it was of the file that is gone, and would call the metadata this one has a change). None for any other file.
-fn earlier_file_ops(cat: &lcc_catalog::Catalog, id: PhotoId, path: &str, hash: &str) -> Vec<Op> {
+pub(crate) fn earlier_file_ops(cat: &lcc_catalog::Catalog, id: PhotoId, path: &str, hash: &str) -> Vec<Op> {
     let Some(p) = cat.photo(id) else { return Vec::new() };
     let Some(earlier) = p.earlier_content_hash().filter(|h| crate::sync::base_hash(h) == hash) else { return Vec::new() };
     let content = Op::SetContent {
@@ -3690,7 +3690,7 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
     // "Don't Import Suspected Duplicates" off: contents already in the library (or earlier in this
     // import), so a copy gets its own `<hash>:dup<id>` key, as Photo > Duplicate does
     // (with what a file was before the app wrote metadata into it: its previews are kept under that)
-    let contents = |p: &Photo| p.content_hash.clone().into_iter().chain(p.earlier_content_hash());
+    let contents = Photo::content_hashes;
     let mut live_hash: std::collections::HashSet<String> =
         if opts.import_duplicates { s.catalog.photos().filter(|p| !p.deleted).flat_map(|p| contents(p)).collect() } else { Default::default() };
     // A photo in Recently Deleted keeps its key too (unless "Import as new" replaces it): a file

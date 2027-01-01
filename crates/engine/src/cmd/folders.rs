@@ -125,8 +125,23 @@ fn relocate(s: &mut Session, p: &Value) -> Result<Value> {
     if n == 0 {
         return Err(bad(c, format!("no library photo is in {from}")));
     }
-    let found = ops.iter().filter(|o| matches!(o, Op::Relink { source: Source::File { path }, .. } if Path::new(path).is_file())).count();
+    let (mut found, mut repointed) = (0usize, Vec::new());
+    for op in &ops {
+        let Op::Relink { id, source: Source::File { path }, .. } = op else { continue };
+        let Ok(meta) = std::fs::metadata(path) else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        found = found.saturating_add(1);
+        // a file at the new place that is not the length on record is another file than the photo's was: only such a
+        // one is read, for the record of how its metadata stood (`repoint_ops`). One of the same length is taken for
+        // the same file, as reading every file of a folder would take too long.
+        if s.catalog.photo(*id).is_some_and(|p| super::missing::repoint_reads(p) && p.file_size != meta.len()) {
+            repointed.extend(super::missing::repoint_ops(&s.catalog, *id, path, super::missing::file_hash(path).as_deref()));
+        }
+    }
     ops.extend(super::browse::companions_follow(s, &ops, &from, &dst));
+    ops.extend(repointed);
     // what the library knows about the folder (and those inside it) goes along, in the same step;
     // what it knows about a folder already at the new place stays
     ops.extend(s.catalog.folder_records_relocate(&from, to));

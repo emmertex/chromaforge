@@ -54,6 +54,10 @@ pub fn merge_jpeg_xmp(jpeg: &[u8], fresh: &str, rules: MergeRules<'_>) -> Result
     merge(jpeg, fresh, rules, false)
 }
 
+/// The most [`merge_original_jpeg_xmp`] can change the length of a file by, however often: it differs from the original in
+/// the one XMP segment, an APP1 of at most 65,535 bytes after its two-byte marker.
+pub const MAX_LENGTH_CHANGE: u64 = 2 + u16::MAX as u64;
+
 /// [`merge_jpeg_xmp`] for bytes that will replace an original file. Stricter: a file with an APP2 `MPF` segment, with
 /// APP11 JUMBF content credentials, or with any byte after the end-of-image marker is refused, and a packet the file
 /// did not have is inserted after the leading JFIF APP0 / Exif APP1 segments instead of right after SOI.
