@@ -418,7 +418,11 @@ pub fn would_keep_owner(path: &Path) -> io::Result<bool> {
 fn probe_owner(path: &Path) -> io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
     let old = fs::metadata(path)?;
-    if (old.uid(), old.gid()) == (rustix::process::geteuid().as_raw(), rustix::process::getegid().as_raw()) {
+    let own = (old.uid(), old.gid()) == (rustix::process::geteuid().as_raw(), rustix::process::getegid().as_raw());
+    // (tests: ask a new file also about one of the user's own, as for a file that is someone else's)
+    #[cfg(test)]
+    let own = own && !PROBE_OWN.with(Cell::get);
+    if own {
         return Ok(true);
     }
     let (tmp, file) = create_temp_for(path)?;
@@ -530,6 +534,7 @@ enum ChownFault {
 #[cfg(all(test, unix))]
 thread_local! {
     static CHOWN_FAULT: Cell<Option<ChownFault>> = const { Cell::new(None) };
+    static PROBE_OWN: Cell<bool> = const { Cell::new(false) };
 }
 
 #[cfg(not(unix))]
@@ -1428,6 +1433,45 @@ mod tests {
             assert!(!replaced.unwrap(), "{fault:?}");
             assert_eq!((fs::read(&p).unwrap(), names(d.path())), (b"old".to_vec(), vec!["IMG_1.jpg".to_string()]), "{fault:?}");
         }
+    }
+
+    /// Where a new file has to be asked, it is made beside the file and taken away again, whatever the answer is.
+    #[cfg(unix)]
+    #[test]
+    fn the_file_made_to_ask_about_the_owner_is_taken_away() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = lcc_testkit::TempDir::new("safe-file-probe");
+        let p = d.path().join("IMG_1.jpg");
+        fs::write(&p, b"old").unwrap();
+        let only_the_file = (b"old".to_vec(), vec!["IMG_1.jpg".to_string()]);
+        let ask = |fault: Option<ChownFault>| {
+            PROBE_OWN.with(|c| c.set(true));
+            CHOWN_FAULT.with(|c| c.set(fault));
+            let kept = would_keep_owner(&p);
+            CHOWN_FAULT.with(|c| c.set(None));
+            PROBE_OWN.with(|c| c.set(false));
+            kept
+        };
+        for (fault, kept) in [(None, true), (Some(ChownFault::Refused), false), (Some(ChownFault::Ignored), false)] {
+            assert_eq!(ask(fault).unwrap(), kept, "{fault:?}");
+            assert_eq!((fs::read(&p).unwrap(), names(d.path())), only_the_file, "{fault:?}");
+        }
+        // a folder no file can be made in gives no answer (root writes into any folder)
+        if !rustix::process::geteuid().is_root() {
+            fs::set_permissions(d.path(), fs::Permissions::from_mode(0o500)).unwrap();
+            let kept = ask(None);
+            fs::set_permissions(d.path(), fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(kept.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!((fs::read(&p).unwrap(), names(d.path())), only_the_file);
+        }
+        // one that can't be taken away is an error that names it
+        FAIL_TEMP_REMOVAL.with(|c| c.set(true));
+        let kept = ask(Some(ChownFault::Refused));
+        FAIL_TEMP_REMOVAL.with(|c| c.set(false));
+        let left: Vec<_> = names(d.path()).into_iter().filter(|name| name != "IMG_1.jpg").collect();
+        assert_eq!(left.len(), 1, "{left:?}");
+        let said = kept.unwrap_err().to_string();
+        assert!(said.contains(left[0].as_str()), "{said}");
     }
 
     #[test]
