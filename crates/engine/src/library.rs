@@ -1734,10 +1734,26 @@ impl Session {
     }
 
     /// Where the open library's sequence of changes stands, those still queued for the log included (`None`: no library).
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn live_seq(&self) -> Option<u64> {
         let lib = self.library.as_ref()?;
         Some(lib.journal.seq().saturating_add(lib.journal.lost()).saturating_add(self.pending_log.len() as u64))
+    }
+
+    /// Whether every change up to `mark` ([`Session::live_seq`] from right after it was made) is on disk, without waiting
+    /// for the catalog log's thread: `false` while it is on its way. A change the log did not take is saved by a snapshot,
+    /// made now; an error when that fails too.
+    pub(crate) fn saved_up_to(&mut self, mark: u64) -> Result<bool> {
+        if let Some(lib) = self.library.as_mut() {
+            lib.poll_log();
+            if lib.journal.lost() > 0 || !self.pending_log.is_empty() {
+                self.persist()?;
+            }
+        }
+        let Some(lib) = self.library.as_ref() else { return Ok(true) };
+        if lib.journal.lost() > 0 {
+            return Err(EngineError::NotSaved(lib.unsaved_error.clone().unwrap_or_default()));
+        }
+        Ok(self.pending_log.is_empty() && lib.journal.durable_seq() >= mark)
     }
 
     /// Wait until every change handed to the catalog log is durable (natively the log is written

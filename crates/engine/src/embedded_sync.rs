@@ -207,6 +207,9 @@ pub struct Run {
     /// What is left of jobs that ended while a file of theirs was being replaced: the word on that file, which is
     /// recorded when it comes ([`EmbeddedJob::park`]).
     late: Vec<EmbeddedJob>,
+    /// Where the record of the last file replaced stands ([`Session::live_seq`]), until it is known to be on disk: no
+    /// other file is replaced before ([`EmbeddedJob::await_record`]).
+    unconfirmed: Option<u64>,
 }
 
 impl Run {
@@ -1685,6 +1688,9 @@ impl Drop for InHand {
 /// How long a stopped job waits for what came of a file that was being replaced.
 const LAST_WORD: Duration = Duration::from_secs(1);
 
+/// How long a job sleeps between two looks at whether a replaced file's record has reached the disk.
+const LOG_LOOK: Duration = Duration::from_millis(1);
+
 /// How often a file is looked at anew because its photo was changed meanwhile, before the photo is left.
 const TRIES: u32 = 3;
 
@@ -1745,6 +1751,8 @@ pub struct EmbeddedJob {
     groups: bool,
     /// The catalog did not save the record of a file that was replaced: no other one is replaced.
     unrecorded: bool,
+    /// The photo of the last file this job replaced, while its record is on its way to the disk.
+    unconfirmed: Option<PhotoId>,
     /// The files that are written (or, unconfirmed, would be): two records of one file do not write it twice.
     taken: std::collections::HashSet<String>,
     /// The other records of a photo's file (one relinked to another's file), which change with it.
@@ -1826,6 +1834,7 @@ impl EmbeddedJob {
             failed: Vec::new(),
             groups: false,
             unrecorded: false,
+            unconfirmed: None,
             taken: Default::default(),
             twins: Default::default(),
         }
@@ -1907,6 +1916,9 @@ impl EmbeddedJob {
             return self.wind_up(s, wait);
         }
         if self.hand.is_none() {
+            if let Some(step) = self.await_record(s, wait) {
+                return step;
+            }
             let Some((id, path)) = self.items.get(self.next).cloned() else { return Step::Over };
             // (a file the catalog can't record is not replaced)
             if self.unrecorded && self.how.replaces() {
@@ -1954,7 +1966,52 @@ impl EmbeddedJob {
         if let Some(task) = &self.task {
             task.progress(self.next as u64, self.items.len() as u64);
         }
-        if self.next < self.items.len() { Step::Did } else { Step::Over }
+        // (the last file's record is waited for too, so that its row can say when it was not saved)
+        if self.next < self.items.len() || self.unconfirmed.is_some() { Step::Did } else { Step::Over }
+    }
+
+    /// A file is replaced only once the record of the one replaced before it is on disk, be that of this job or of an
+    /// earlier one. The step to return while the record is on its way; `None` when there is nothing to wait for (any
+    /// more), also when it could not be saved, after which nothing more is replaced.
+    fn await_record(&mut self, s: &mut Session, wait: Duration) -> Option<Step> {
+        if !self.how.replaces() || self.unrecorded {
+            self.unconfirmed = None;
+            return None;
+        }
+        // (a stopped job's file that was still being replaced: what came of it, and its record, come first; without a
+        // library there is no record to save)
+        if s.library.is_some() && !s.take_late_words(wait) {
+            return Some(Step::Waits);
+        }
+        let mark = s.embedded_run.unconfirmed?;
+        let began = web_time::Instant::now();
+        loop {
+            let saved = match s.saved_up_to(mark) {
+                // (without a thread for the files nothing comes back later: the command waits here)
+                Ok(false) if self.worker.is_none() => s.flush_catalog().map(|()| true),
+                saved => saved,
+            };
+            match saved {
+                Ok(true) => {
+                    s.embedded_run.unconfirmed = None;
+                    break;
+                }
+                Ok(false) if began.elapsed() < wait => std::thread::sleep(LOG_LOOK),
+                Ok(false) => return Some(Step::Waits),
+                Err(e) => {
+                    self.unrecorded = true;
+                    if let Some(id) = self.unconfirmed {
+                        log::warn!("photo {}: its image file was written, but the catalog's record of it was not saved: {e}", id.0);
+                        if let Some(row) = self.rows.iter_mut().find(|row| row.get("id").and_then(Value::as_u64) == Some(id.0)) {
+                            row["why"] = json!(format!("{} {e}", reasons::NOT_RECORDED));
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        self.unconfirmed = None;
+        None
     }
 
     /// The job was stopped: the photo in hand is given up, unless its file is being replaced, or was. What came of that is
@@ -2180,7 +2237,13 @@ impl EmbeddedJob {
                         }
                     }
                     // saved before the next file is touched, so that a command or an app that is cut off keeps it
-                    if let Err(e) = applied.and_then(|()| s.save_file_record()) {
+                    let saved = applied.and_then(|()| s.save_file_record());
+                    // (a command that waits for the log has it on disk now; else it is asked after before the next file)
+                    if saved.is_err() || !s.wait_for_catalog_log {
+                        s.embedded_run.unconfirmed = s.live_seq();
+                        self.unconfirmed = saved.is_ok().then_some(id);
+                    }
+                    if let Err(e) = saved {
                         log::warn!("photo {}: its image file was written, but the catalog's record of it was not saved: {e}", id.0);
                         row["why"] = json!(format!("{} {e}", reasons::NOT_RECORDED));
                         self.unrecorded = true;
@@ -2387,7 +2450,7 @@ pub fn run(s: &mut Session, command: &'static str, mode: Mode, p: &Value) -> Res
             return Err(bad(command, crate::disk_delete::STILL_RUNNING));
         }
         // a file of a job that was stopped can still be being replaced: this call does not start another beside it
-        if !s.embedded_run.gate.free_within(PATIENCE) {
+        if !(s.embedded_run.gate.free_within(PATIENCE) && s.take_late_words(PATIENCE)) {
             return Err(bad(command, "an image file is still being written by work that was stopped: try again when its drive answers"));
         }
     }
@@ -2619,7 +2682,8 @@ impl Session {
     }
 
     /// Saves the record of a file that was just replaced, as a command does what it changed when it ends: with
-    /// [`Session::wait_for_catalog_log`] it is durable on return, else it is handed to the log's thread.
+    /// [`Session::wait_for_catalog_log`] it is durable on return, else it is handed to the log's thread
+    /// ([`EmbeddedJob::await_record`] then waits for that before the next file).
     fn save_file_record(&mut self) -> Result<()> {
         self.persist()?;
         if self.wait_for_catalog_log { self.flush_catalog() } else { Ok(()) }

@@ -3453,14 +3453,7 @@ fn a_written_files_record_is_saved_before_the_next_file_is_replaced() {
             let seen = std::rc::Rc::clone(&seen);
             let _look = Meanwhile::new(move |path| {
                 if path.file_name().is_some_and(|name| name == "b.jpg") {
-                    let hash = content_hash(&first);
-                    let logged = || String::from_utf8_lossy(&std::fs::read(&log).unwrap()).contains(&hash);
-                    // (handed to the log's thread where the command does not wait for it: that takes a moment)
-                    let began = Instant::now();
-                    while !durable && !logged() && began.elapsed() < Duration::from_secs(5) {
-                        std::thread::sleep(Duration::from_millis(1));
-                    }
-                    seen.set(logged());
+                    seen.set(String::from_utf8_lossy(&std::fs::read(&log).unwrap()).contains(&content_hash(&first)));
                 }
             });
             write(&mut s, json!({"ids": [a.0, b.0], "confirm": true}))
@@ -3471,22 +3464,105 @@ fn a_written_files_record_is_saved_before_the_next_file_is_replaced() {
     }
 }
 
+/// As in the app, where a command does not wait for the catalog log: the next file is replaced only once the record of
+/// the one before is on disk, and not at all when that cannot be saved.
+#[test]
+fn the_next_file_waits_for_the_record_of_the_one_before() {
+    for saves in [true, false] {
+        let (src, lib, mut s, a, b) = waiting_pair(&format!("waits-{saves}"));
+        s.wait_for_catalog_log = false;
+        // (nothing of the setup is still on its way to the log: the faults below are for the records of the files)
+        s.flush_catalog().unwrap();
+        let titles = || ["a.jpg", "b.jpg"].map(|name| stated(&src.join(name)).title.unwrap());
+        let full = (!saves).then(|| lcc_catalog::fail_log_writes_under(&lib));
+        if !saves {
+            // neither the log nor a snapshot takes the record
+            for _ in 0..1000 {
+                lcc_catalog::fault::arm_point("checkpoint.begin", 0, lcc_catalog::fault::Action::Full);
+            }
+        }
+        let held = lcc_catalog::hold_log_writes_under(&lib);
+        s.execute("photo.writeMetadataToImageFiles", &json!({"ids": [a.0, b.0], "confirm": true, "background": true})).unwrap();
+        // pumped until the job is over, or has had long enough to go on to the second file
+        for _ in 0..100 {
+            if s.execute("photo.embeddedMetadataPump", &json!({"budgetMs": 20})).unwrap()["running"] == false {
+                break;
+            }
+        }
+        assert_eq!(titles(), ["A here", "B"], "saves {saves}: replaced before the first file's record was on disk");
+        drop(held);
+        let r = pump_out(&mut s)["result"].clone();
+        if saves {
+            assert_eq!(r["written"].as_u64(), Some(2), "{r}");
+            assert_eq!(titles(), ["A here", "B here"]);
+        } else {
+            assert_eq!(r["written"].as_u64(), Some(1), "{r}");
+            assert!(r["photos"][0]["why"].as_str().is_some_and(|why| why.starts_with(crate::embedded_sync::reasons::NOT_RECORDED)), "{r}");
+            assert_eq!(r["photos"][1]["error"].as_str(), Some(crate::embedded_sync::reasons::CATALOG_UNSAVED), "{r}");
+            assert_eq!(titles(), ["A here", "B"]);
+        }
+        lcc_catalog::fault::disarm_points();
+        drop(full);
+        s.close_library().unwrap();
+        s.open_library(&lib, false).unwrap();
+        assert!(recorded(&mut s, a, &src.join("a.jpg")), "saves {saves}");
+        s.close_library().unwrap();
+    }
+}
+
+/// A job started while a stopped one's file is still being replaced replaces nothing before the record of that file is
+/// saved, and nothing when it cannot be.
+#[test]
+fn a_new_job_waits_for_the_record_of_a_stopped_ones_file() {
+    let (src, lib, mut s, a, b) = waiting_pair("stopped-unsaved");
+    s.flush_catalog().unwrap();
+    let write = |s: &mut Session, id: PhotoId| {
+        s.execute("photo.writeMetadataToImageFiles", &json!({"ids": [id.0], "confirm": true, "background": true})).unwrap();
+    };
+    write(&mut s, a);
+    hang(&mut s, Stage::Replace);
+    s.embedded_stop();
+    write(&mut s, b);
+    let full = lcc_catalog::fail_log_writes_under(&lib);
+    for _ in 0..1000 {
+        lcc_catalog::fault::arm_point("checkpoint.begin", 0, lcc_catalog::fault::Action::Full);
+    }
+    // (the second job has its turn before the drive answers)
+    s.execute("photo.embeddedMetadataPump", &json!({"budgetMs": 0})).unwrap();
+    s.hold_embedded_work(None);
+    let began = Instant::now();
+    let r = loop {
+        // (the pump may say that the catalog is not saved: it is asked again, as the app does)
+        if let Ok(r) = s.execute("photo.embeddedMetadataPump", &json!({"budgetMs": 20}))
+            && r["running"] == false
+        {
+            break r;
+        }
+        assert!(began.elapsed() < T, "the job did not end");
+    };
+    let titles = || ["a.jpg", "b.jpg"].map(|name| stated(&src.join(name)).title.unwrap());
+    assert_eq!(titles(), ["A here", "B"], "{r}");
+    lcc_catalog::fault::disarm_points();
+    drop(full);
+    s.close_library().unwrap();
+}
+
 /// When the catalog cannot save the record of a file that was replaced, no other file is replaced.
 #[test]
 fn nothing_more_is_written_once_a_record_cannot_be_saved() {
     let (src, lib, mut s, a, b) = waiting_pair("unsaved");
-    let r = {
+    // (nothing of the setup is still on its way to the log: the faults below are for the records of the files)
+    s.flush_catalog().unwrap();
+    let e = {
         let _full = lcc_catalog::fail_log_writes_under(&lib);
-        s.execute("photo.writeMetadataToImageFiles", &json!({"ids": [a.0, b.0], "confirm": true}))
-    };
-    // (the command says so, as a whole or photo by photo: which, depends on whether a snapshot has saved the record since)
-    match &r {
-        Ok(r) => {
-            assert!(r["photos"][0]["why"].as_str().is_some_and(|why| why.starts_with(crate::embedded_sync::reasons::NOT_RECORDED)), "{r}");
-            assert_eq!(r["photos"][1]["error"].as_str(), Some(crate::embedded_sync::reasons::CATALOG_UNSAVED), "{r}");
+        // (a snapshot would save what the log did not take)
+        for _ in 0..1000 {
+            lcc_catalog::fault::arm_point("checkpoint.begin", 0, lcc_catalog::fault::Action::Full);
         }
-        Err(e) => assert!(matches!(e, crate::EngineError::NotSaved(_) | crate::EngineError::DiskFull(_)), "{e}"),
-    }
+        s.execute("photo.writeMetadataToImageFiles", &json!({"ids": [a.0, b.0], "confirm": true})).unwrap_err()
+    };
+    lcc_catalog::fault::disarm_points();
+    assert!(matches!(e, crate::EngineError::NotSaved(_) | crate::EngineError::DiskFull(_)), "{e}");
     let titles = || ["a.jpg", "b.jpg"].map(|name| stated(&src.join(name)).title.unwrap());
     assert_eq!(titles(), ["A here", "B"]);
     // with room again the record is saved, and the rest can be written
