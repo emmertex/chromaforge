@@ -499,6 +499,11 @@ pub(crate) fn file_side(bytes: &[u8], p: &Photo, labels: &LabelNames) -> std::re
     // photo's baseline recorded stays a label when the set renames it since: the file did not change, the catalog did
     let label =
         m.label.as_deref().map(str::trim).filter(|name| labels.label(name).is_some() || is_baseline_label(p, name)).unwrap_or_default().to_string();
+    // (Lightroom's name for a colour in another language says the same as the library's, so the two are in sync)
+    let label = match labels.label(&label) {
+        Some(colour) if labels.keeps(&label, colour) => labels.name(colour),
+        _ => label,
+    };
     let text = |v: &Option<String>| v.clone().unwrap_or_default();
     let snapshot = EmbeddedSnapshot {
         rating: sc.rating.unwrap_or(exif.0),

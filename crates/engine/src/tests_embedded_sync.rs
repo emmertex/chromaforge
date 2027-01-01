@@ -252,6 +252,26 @@ fn renaming_a_label_reads_catalog_newer() {
 }
 
 #[test]
+fn a_label_named_in_lightrooms_german_is_imported_and_stays_in_the_file() {
+    let xmp = lcc_meta::write_xmp(&lcc_meta::Metadata { rating: Some(2), label: Some("Lila".into()), ..Default::default() }, None);
+    let (_src, file, mut s, id) = imported("german-label", Some(&xmp), None);
+    assert_eq!(s.catalog.photo(id).unwrap().label, Some(ColorLabel::Purple), "an import reads the name");
+    // the file and the catalog agree, so a check finds nothing to do
+    let r = check(&mut s);
+    assert_eq!(state(&r), "inSync", "{r}");
+    // writing another change leaves the name as Lightroom wrote it
+    s.commit("Rating", Op::SetRating { id, rating: 4 }).unwrap();
+    write_selected(&mut s);
+    let after = String::from_utf8_lossy(&std::fs::read(&file).unwrap()).into_owned();
+    assert!(after.contains("Lila") && !after.contains("Purple"), "{after}");
+    assert_eq!(state(&check(&mut s)), "inSync");
+    // and so does a write that states every category again
+    write(&mut s, json!({"confirm": true, "overwrite": true}));
+    let after = String::from_utf8_lossy(&std::fs::read(&file).unwrap()).into_owned();
+    assert!(after.contains("Lila") && !after.contains("Purple"), "{after}");
+}
+
+#[test]
 fn a_sidecar_beside_the_file_is_ignored() {
     let (src, _file, mut s, id) = imported("sidecar", Some(&packet(2, "Embedded")), None);
     assert_eq!(state(&check(&mut s)), "inSync");
@@ -3111,8 +3131,8 @@ fn label_names_taken_along_mean_the_same() {
     for label in [ColorLabel::Red, ColorLabel::Blue] {
         assert_eq!(names.name(label), s.catalog.label_name(label));
     }
-    for name in ["À revoir", " à REVOIR ", "red", "Blue", "Approved", ""] {
-        assert_eq!(names.label(name), s.catalog.label_from_name(name), "{name}");
+    for name in ["À revoir", " à REVOIR ", "red", "Blue", "Lila", "Approved", ""] {
+        assert_eq!(names.label(name), s.catalog.label_from_file(name), "{name}");
     }
     assert_eq!((names.name(ColorLabel::Red).as_str(), names.label("à revoir")), ("À revoir", Some(ColorLabel::Red)));
 }

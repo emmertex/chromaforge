@@ -24,6 +24,8 @@ pub mod legacy;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod library;
 pub mod library_files;
+mod lightroom_labels;
+pub use lightroom_labels::is_lightroom_label_name;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod lineage;
 pub mod local;
@@ -472,9 +474,13 @@ impl LabelNames {
     pub fn name(&self, l: ColorLabel) -> String {
         label_name_in(&self.0, l)
     }
-    /// [`Catalog::label_from_name`].
+    /// [`Catalog::label_from_file`].
     pub fn label(&self, name: &str) -> Option<ColorLabel> {
-        label_from_name_in(&self.0, name)
+        label_from_file_in(&self.0, name)
+    }
+    /// [`Catalog::keeps_label_name`].
+    pub fn keeps(&self, name: &str, label: ColorLabel) -> bool {
+        keeps_label_name_in(&self.0, name, label)
     }
 }
 
@@ -487,6 +493,14 @@ fn label_from_name_in(custom: &BTreeMap<ColorLabel, String>, name: &str) -> Opti
     // any case, accents included (Été / été), as rules compare names
     let name_lower = name.to_lowercase();
     custom.iter().find(|(_, n)| n.trim().to_lowercase() == name_lower).map(|(l, _)| *l).or_else(|| ColorLabel::parse(name))
+}
+
+fn label_from_file_in(custom: &BTreeMap<ColorLabel, String>, name: &str) -> Option<ColorLabel> {
+    label_from_name_in(custom, name).or_else(|| lightroom_labels::default_label(name))
+}
+
+fn keeps_label_name_in(custom: &BTreeMap<ColorLabel, String>, name: &str, label: ColorLabel) -> bool {
+    !custom.contains_key(&label) && label_from_name_in(custom, name).is_none() && lightroom_labels::default_label(name) == Some(label)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1109,6 +1123,16 @@ impl Catalog {
     /// The label a name stands for: a custom name first, then a colour's own name (any case).
     pub fn label_from_name(&self, name: &str) -> Option<ColorLabel> {
         label_from_name_in(&self.label_names, name)
+    }
+    /// The label a name read from a file or another app's catalog stands for: as [`Catalog::label_from_name`], else
+    /// Lightroom's default name for a colour in any of its languages.
+    pub fn label_from_file(&self, name: &str) -> Option<ColorLabel> {
+        label_from_file_in(&self.label_names, name)
+    }
+    /// Whether a save of a photo labelled `label` leaves `name` in a file: Lightroom's default name for that colour in
+    /// another language, where the library has no name of its own for it.
+    pub fn keeps_label_name(&self, name: &str, label: ColorLabel) -> bool {
+        keeps_label_name_in(&self.label_names, name, label)
     }
 
     // ---- writes
