@@ -17,6 +17,7 @@
 //! The thread never touches the catalogue: it asks the session ([`Job`]) and waits. A session
 //! that doesn't answer in time ends the exchange; nothing is confirmed that wasn't taken.
 
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -333,13 +334,15 @@ fn part_of(dest: &Path) -> PathBuf {
     dest.with_file_name(name)
 }
 
-/// The `.part` file a file is received into, opened before the file is asked for: what can't be written here is not
-/// sent for nothing. One that holds nothing at the end is taken away.
+/// The `.part` file a file is received into. It is tried before the file is asked for, so what can't be written here
+/// is not sent for nothing, and opened again only when the file's turn to be received comes: however many are asked
+/// for ahead, no more than one is open.
 struct Part {
     path: PathBuf,
-    file: Option<File>,
     /// How much of the file an earlier exchange left.
     had: u64,
+    /// Whether the file itself was in its place already when it was asked for.
+    was_there: bool,
 }
 
 impl Part {
@@ -348,19 +351,17 @@ impl Part {
             std::fs::create_dir_all(parent)?;
         }
         let path = part_of(dest);
-        let file = OpenOptions::new().create(true).write(true).truncate(false).open(&path)?;
-        let had = file.metadata()?.len();
-        Ok(Part { path, file: Some(file), had })
-    }
-}
-
-impl Drop for Part {
-    fn drop(&mut self) {
-        // (closed first: Windows takes no open file away)
-        self.file = None;
-        if std::fs::metadata(&self.path).is_ok_and(|m| m.len() == 0) {
-            let _ = std::fs::remove_file(&self.path);
-        }
+        let had = match OpenOptions::new().create_new(true).write(true).open(&path) {
+            // (nothing was there: the try leaves nothing behind)
+            Ok(file) => {
+                drop(file);
+                let _ = std::fs::remove_file(&path);
+                0
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => OpenOptions::new().write(true).open(&path)?.metadata()?.len(),
+            Err(e) => return Err(e),
+        };
+        Ok(Part { path, had, was_there: dest.exists() })
     }
 }
 
@@ -433,16 +434,21 @@ fn look(f: &mut File, size: u64, key: &str, content: Option<&str>, go_on: impl F
     })
 }
 
-/// How many of `wants` (from the front) to ask for in one go: up to 24 thumbnails, three previews, one
-/// original. A photo opened meanwhile ([`Hub::replan`]) waits behind no more than that: the other side
-/// sends everything a `Gets` names, so a list asked for whole can't be cut short.
+/// Thumbnails asked for and not yet come, at most: what a photo opened meanwhile waits behind.
+const AHEAD: usize = 128;
+/// After this long no more is asked for, and the turn ends with what is on its way: the other device's files, and what
+/// was edited or opened meanwhile, have their turn.
+const TURN: Duration = Duration::from_secs(3);
+
+/// How many of `wants` (from the front) to ask for in one `Gets`: up to [`MAX_GETS`] thumbnails, three previews, one
+/// original. The other side sends everything a `Gets` names, so a list asked for whole can't be cut short.
 fn chunk_len(wants: &[Want]) -> usize {
-    const ROOM: usize = 24;
+    const ROOM: usize = MAX_GETS;
     let (mut n, mut weight) = (0, 0);
     for w in wants {
         let cost = match w.depth {
             Depth::Thumb | Depth::None => 1,
-            Depth::Preview => 8,
+            Depth::Preview => ROOM / 3,
             Depth::Full => ROOM,
         };
         if n > 0 && weight + cost > ROOM {
@@ -454,11 +460,25 @@ fn chunk_len(wants: &[Want]) -> usize {
     n.max(1).min(wants.len())
 }
 
-/// Asks `peer` for files and takes them in, a few at a time ([`chunk_len`]); when a photo was opened
-/// since the list was made ([`Hub::replan`]), the rest is planned again before the next few, so the
-/// photo on screen comes next. A file that can't be written here, or arrives damaged, is left out ([`leave_out`]) and
-/// the rest go on. Says how many arrived whole.
-fn fetch(hub: &Hub, peer: &lcc_peer::Peer, ch: &mut Channel, mut wants: Vec<Want>) -> Result<usize, String> {
+/// A file asked for and not yet come.
+struct Asked {
+    want: Want,
+    part: Part,
+    get: Get,
+}
+
+/// Asks `peer` for files and takes them in ([`fetch_for`], a turn of [`TURN`]). Says how many arrived whole.
+fn fetch(hub: &Hub, peer: &lcc_peer::Peer, ch: &mut Channel, wants: Vec<Want>) -> Result<usize, String> {
+    fetch_for(hub, peer, ch, wants, TURN)
+}
+
+/// Asks `peer` for files and takes them in, a few at a time ([`chunk_len`]). Thumbnails are asked for ahead (up to
+/// [`AHEAD`]), so the next are on their way while these come: a device that answers its messages in turn needs to know
+/// nothing of it. Larger files are asked for only once nothing else is on its way. When a photo was opened since the
+/// list was made ([`Hub::replan`]), the rest is planned again before more is asked for, so the photo on screen comes
+/// next. After `turn` nothing more is asked for; what is on its way still comes. A file that can't be written here, or
+/// arrives damaged, is left out ([`leave_out`]) and the rest go on. Says how many arrived whole.
+fn fetch_for(hub: &Hub, peer: &lcc_peer::Peer, ch: &mut Channel, mut wants: Vec<Want>, turn: Duration) -> Result<usize, String> {
     if wants.is_empty() {
         return Ok(0);
     }
@@ -467,94 +487,133 @@ fn fetch(hub: &Hub, peer: &lcc_peer::Peer, ch: &mut Channel, mut wants: Vec<Want
     task.name("peer", &peer.name);
     let mut total = wants.len();
     task.progress(0, total as u64);
+    let started = Instant::now();
     let (mut done, mut asked) = (0usize, 0usize);
-    while !wants.is_empty() {
-        if asked > 0 && hub.replan.swap(false, Ordering::SeqCst) {
-            // (the files that came are known to the session before it plans: jobs are answered in order)
-            wants = ask(hub, |reply| Job::Wants { peer: peer.device_id.clone(), reply })?;
-            total = asked + wants.len();
-            if wants.is_empty() {
+    let mut coming: VecDeque<Asked> = VecDeque::new();
+    // whether anything was asked for yet, whether no more is to be, and how many files in a row were still being made
+    let (mut sent, mut stop, mut making) = (false, false, 0usize);
+    // why the last request couldn't be sent: what is on its way is still taken in
+    let mut unsent: Option<String> = None;
+    loop {
+        while !stop && !wants.is_empty() {
+            if sent && started.elapsed() >= turn {
                 break;
             }
-        }
-        let chunk: Vec<Want> = wants.drain(..chunk_len(&wants)).collect();
-        let mut gets: Vec<Get> = Vec::with_capacity(chunk.len());
-        let mut parts: Vec<(&Want, Part)> = Vec::with_capacity(chunk.len());
-        for w in &chunk {
-            match Part::open(&w.dest) {
-                Ok(part) => {
-                    gets.push(Get { key: w.key.clone(), depth: w.depth, offset: part.had, restated: w.depth == Depth::Full });
-                    parts.push((w, part));
-                }
-                Err(e) if lcc_catalog::is_drive_full(e.kind()) => return Err(unwritten(&w.dest, &e)),
-                Err(e) => {
-                    leave_out(hub, peer, w, Fault::Unwritten(e.to_string()), true);
-                    asked += 1;
-                    task.progress(asked as u64, total as u64);
+            if sent && hub.replan.swap(false, Ordering::SeqCst) {
+                // (the files that came are known to the session before it plans: jobs are answered in order)
+                wants = ask(hub, |reply| Job::Wants { peer: peer.device_id.clone(), reply })?;
+                wants.retain(|w| !coming.iter().any(|a| a.want.key == w.key));
+                total = asked + coming.len() + wants.len();
+                if wants.is_empty() {
+                    break;
                 }
             }
-        }
-        if gets.is_empty() {
-            continue;
-        }
-        send(ch, &Msg::Gets { wants: gets.clone() })?;
-        for ((w, part), g) in parts.into_iter().zip(&gets) {
-            let msg = loop {
-                match recv(ch)? {
-                    Msg::Wait if g.restated => {
-                        if cancel.load(Ordering::Relaxed) {
-                            return Err(CANCELLED.into());
-                        }
-                    }
-                    m => break m,
-                }
-            };
-            asked += 1;
-            let (size, offset, stated) = match msg {
-                Msg::NotHere { later, .. } => {
-                    if !later {
-                        hub.ask(Job::Missing { peer: peer.device_id.clone(), key: w.key.clone() });
-                    }
+            let n = chunk_len(&wants);
+            let thumbs = wants.iter().take(n).chain(coming.iter().map(|a| &a.want)).all(|w| w.depth == Depth::Thumb);
+            if !coming.is_empty() && !(thumbs && coming.len() + n <= AHEAD) {
+                break;
+            }
+            let mut gets: Vec<Get> = Vec::with_capacity(n);
+            for w in wants.drain(..n) {
+                // (held while the part is tried, so none is taken away under another exchange that receives into it)
+                let moving = lock(&hub.moving);
+                if moving.contains(&w.key) {
+                    // another exchange is receiving it: not asked for too, and still wanted next turn if it fails
+                    drop(moving);
+                    asked += 1;
                     task.progress(asked as u64, total as u64);
                     continue;
                 }
-                Msg::Blob { key, depth, size, offset, sha1 }
-                    if key == w.key && depth == w.depth && size <= max_blob(w.depth) && offset <= size && (offset == 0 || offset == g.offset) =>
-                {
-                    // (one that is no SHA-1 states nothing: the file is checked against its key. So is the original of a
-                    // photo known by its content hash: that goes with the bytes, and with others it would be another photo)
-                    let by_name = g.restated && record::sha1_of_key(&w.key).is_some();
-                    (size, offset, sha1.filter(|_| by_name).and_then(|h| lcc_hash::Sha1Digest::parse(&h)).map(|d| d.to_hex()))
-                }
-                Msg::Bye { reason } => return Err(reason.chars().take(300).collect()),
-                _ => return Err("the other device sent something that wasn't asked for".into()),
-            };
-            lock(&hub.moving).insert(w.key.clone());
-            let came = receive(ch, w, part, size, offset, stated.as_deref(), &cancel);
-            lock(&hub.moving).remove(&w.key);
-            match came? {
-                Came::Whole(original) => {
-                    hub.came_whole(&w.key);
-                    hub.ask(Job::Got { key: w.key.clone(), depth: w.depth, original });
-                    done += 1;
-                }
-                // carried on from what an earlier exchange left, of a file that has changed since perhaps: that is gone
-                // now, and the file is asked for from its start next. One sent whole isn't asked for again for a while,
-                // or it would come damaged at every exchange.
-                Came::Damaged => leave_out(hub, peer, w, Fault::Damaged, offset == 0),
-                Came::Unwritten(why) => leave_out(hub, peer, w, Fault::Unwritten(why), true),
-                Came::BrokenOff { why, further } => {
-                    // (one that got further is carried on with next: only the connection failed)
-                    if !further {
-                        leave_out(hub, peer, w, Fault::BrokenOff(why.clone()), true);
+                let part = Part::open(&w.dest);
+                drop(moving);
+                match part {
+                    Ok(part) => {
+                        let get = Get { key: w.key.clone(), depth: w.depth, offset: part.had, restated: w.depth == Depth::Full };
+                        gets.push(get.clone());
+                        coming.push_back(Asked { want: w, part, get });
                     }
-                    return Err(why);
+                    Err(e) if lcc_catalog::is_drive_full(e.kind()) => return Err(unwritten(&w.dest, &e)),
+                    Err(e) => {
+                        leave_out(hub, peer, &w, Fault::Unwritten(e.to_string()), true);
+                        asked += 1;
+                        task.progress(asked as u64, total as u64);
+                    }
                 }
             }
-            task.progress(asked as u64, total as u64);
+            if !gets.is_empty() {
+                sent = true;
+                unsent = send(ch, &Msg::Gets { wants: gets }).err();
+                stop = unsent.is_some();
+            }
         }
+        let Some(Asked { want: w, part, get: g }) = coming.pop_front() else { break };
+        let msg = loop {
+            match recv(ch)? {
+                Msg::Wait if g.restated => {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(CANCELLED.into());
+                    }
+                }
+                m => break m,
+            }
+        };
+        asked += 1;
+        // a whole request's worth of files the other device is still making: no more this turn, rather than name all
+        // there is to it, again and again
+        making = if matches!(msg, Msg::NotHere { later: true, .. }) { making + 1 } else { 0 };
+        stop |= making >= MAX_GETS;
+        let (size, offset, stated) = match msg {
+            Msg::NotHere { later, .. } => {
+                if !later {
+                    hub.ask(Job::Missing { peer: peer.device_id.clone(), key: w.key.clone() });
+                }
+                task.progress(asked as u64, total as u64);
+                continue;
+            }
+            Msg::Blob { key, depth, size, offset, sha1 }
+                if key == w.key && depth == w.depth && size <= max_blob(w.depth) && offset <= size && (offset == 0 || offset == g.offset) =>
+            {
+                // (one that is no SHA-1 states nothing: the file is checked against its key. So is the original of a
+                // photo known by its content hash: that goes with the bytes, and with others it would be another photo)
+                let by_name = g.restated && record::sha1_of_key(&w.key).is_some();
+                (size, offset, sha1.filter(|_| by_name).and_then(|h| lcc_hash::Sha1Digest::parse(&h)).map(|d| d.to_hex()))
+            }
+            Msg::Bye { reason } => return Err(reason.chars().take(300).collect()),
+            _ => return Err("the other device sent something that wasn't asked for".into()),
+        };
+        // one exchange at a time receives a photo's file: another's is read away
+        let ours = lock(&hub.moving).insert(w.key.clone());
+        let came = if ours {
+            let came = receive(ch, &w, part, size, offset, stated.as_deref(), &cancel);
+            lock(&hub.moving).remove(&w.key);
+            came
+        } else {
+            read_away(ch, size - offset, &cancel, Came::Elsewhere)
+        };
+        match came? {
+            // (that exchange says how it went)
+            Came::Elsewhere => {}
+            Came::Whole(original) => {
+                hub.came_whole(&w.key);
+                hub.ask(Job::Got { key: w.key.clone(), depth: w.depth, original });
+                done += 1;
+            }
+            // carried on from what an earlier exchange left, of a file that has changed since perhaps: that is gone
+            // now, and the file is asked for from its start next. One sent whole isn't asked for again for a while,
+            // or it would come damaged at every exchange.
+            Came::Damaged => leave_out(hub, peer, &w, Fault::Damaged, offset == 0),
+            Came::Unwritten(why) => leave_out(hub, peer, &w, Fault::Unwritten(why), true),
+            Came::BrokenOff { why, further } => {
+                // (one that got further is carried on with next: only the connection failed)
+                if !further {
+                    leave_out(hub, peer, &w, Fault::BrokenOff(why.clone()), true);
+                }
+                return Err(why);
+            }
+        }
+        task.progress(asked as u64, total as u64);
     }
-    Ok(done)
+    unsent.map_or(Ok(done), Err)
 }
 
 fn name_of(path: &Path) -> String {
@@ -590,6 +649,8 @@ enum Came {
     Whole(Option<Arrived>),
     /// Not the file that was asked for: thrown away.
     Damaged,
+    /// Another exchange received it, or is at it: what was sent was read and dropped.
+    Elsewhere,
     /// It came, but could not be put in its place, and why.
     Unwritten(String),
     /// It did not come to its end, and the exchange can't go on. What came of it stays for the next one; `further`: that
@@ -599,19 +660,43 @@ enum Came {
 
 /// Reads one file's frames into its `.part` file, checks it (an original against the SHA-1 `stated` for it, else
 /// against its key) and puts it in place. An error (the drive is full, or it was cancelled) ends the exchange.
-fn receive(ch: &mut Channel, w: &Want, mut part: Part, size: u64, offset: u64, stated: Option<&str>, cancel: &AtomicBool) -> Result<Came, String> {
+fn receive(ch: &mut Channel, w: &Want, part: Part, size: u64, offset: u64, stated: Option<&str>, cancel: &AtomicBool) -> Result<Came, String> {
     let full = |e: &std::io::Error| lcc_catalog::is_drive_full(e.kind());
     let mut at = offset;
-    let broken = |why: String, at: u64| Ok(Came::BrokenOff { why, further: at > offset });
-    let Some(mut f) = part.file.take() else { return broken("the file was not opened".into(), at) };
+    let broken = |why: String, at: u64| {
+        remove_empty(&part.path);
+        Ok(Came::BrokenOff { why, further: at > offset })
+    };
+    // (a full drive ends the exchange; an empty file left there would never be asked for or taken away)
+    let no_room = |e: &std::io::Error| {
+        remove_empty(&part.path);
+        Err(unwritten(&w.dest, e))
+    };
+    // (put in place by another exchange since it was asked for: that file is not touched)
+    if !part.was_there && w.dest.exists() {
+        return read_away(ch, size - offset, cancel, Came::Elsewhere);
+    }
+    let opened = OpenOptions::new().create(true).write(true).truncate(false).open(&part.path);
+    let mut f = match opened {
+        Ok(f) => f,
+        Err(e) if full(&e) => return Err(unwritten(&w.dest, &e)),
+        Err(e) => return read_away(ch, size - offset, cancel, Came::Unwritten(e.to_string())),
+    };
+    // (what was to be carried on is gone: another exchange finished it)
+    if f.metadata().is_ok_and(|m| m.len() < offset) {
+        drop(f);
+        remove_empty(&part.path);
+        return read_away(ch, size - offset, cancel, Came::Elsewhere);
+    }
     match f.set_len(offset).and_then(|()| f.seek(SeekFrom::Start(offset))) {
         Ok(_) => {}
-        Err(e) if full(&e) => return Err(unwritten(&w.dest, &e)),
+        Err(e) if full(&e) => return no_room(&e),
         Err(e) => return broken(unwritten(&w.dest, &e), at),
     }
     while at < size {
         if cancel.load(Ordering::Relaxed) {
             // (what arrived stays, and the next exchange carries on from there)
+            remove_empty(&part.path);
             return Err(CANCELLED.into());
         }
         let frame = match ch.recv_frame() {
@@ -624,7 +709,7 @@ fn receive(ch: &mut Channel, w: &Want, mut part: Part, size: u64, offset: u64, s
         }
         match f.write_all(&frame) {
             Ok(()) => at += frame.len() as u64,
-            Err(e) if full(&e) => return Err(unwritten(&w.dest, &e)),
+            Err(e) if full(&e) => return no_room(&e),
             Err(e) => return broken(unwritten(&w.dest, &e), at),
         }
     }
@@ -659,6 +744,29 @@ fn receive(ch: &mut Channel, w: &Want, mut part: Part, size: u64, offset: u64, s
             Ok(Came::Unwritten(e.to_string()))
         }
     }
+}
+
+/// Takes the `.part` file at `path` away if it holds nothing.
+fn remove_empty(path: &Path) {
+    if std::fs::metadata(path).is_ok_and(|m| m.len() == 0) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Reads the `left` bytes of a file that isn't written here off the connection, and says `then`.
+fn read_away(ch: &mut Channel, mut left: u64, cancel: &AtomicBool, then: Came) -> Result<Came, String> {
+    let broken = |why: String| Ok(Came::BrokenOff { why, further: false });
+    while left > 0 {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CANCELLED.into());
+        }
+        match ch.recv_frame() {
+            Ok(lcc_peer::Frame::Bytes(b)) if !b.is_empty() && b.len() <= CHUNK && b.len() as u64 <= left => left -= b.len() as u64,
+            Ok(_) => return broken("the other device sent a file that doesn't match its size".into()),
+            Err(e) => return broken(e.to_string()),
+        }
+    }
+    Ok(then)
 }
 
 /// Sends the files `peer` asked for (those it may have and that are here), in order.
@@ -790,12 +898,71 @@ pub(super) mod tests {
         assert_eq!(std::fs::read(&want.dest).unwrap(), b"original");
     }
 
-    /// Files are asked for a few at a time, so a photo opened meanwhile waits behind no more than 24
-    /// thumbnails, three previews or one original; a list never makes an empty request.
+    /// Two devices may be asked for one photo. The exchange whose turn comes second leaves what the first put in
+    /// place as it is, reads its own copy away and goes on.
+    #[test]
+    fn a_file_another_exchange_put_in_place_meanwhile_is_left_alone() {
+        let dir = lcc_testkit::TempDir::new("lcc-engine-sync-twice");
+        let (mut ch, mut sender) = channels();
+        let want = Want { key: key(b"original"), depth: Depth::Full, dest: dir.join("one.raw") };
+        let asked = Part::open(&want.dest).unwrap();
+        assert!(!part_of(&want.dest).exists(), "a file only asked for holds nothing open and leaves nothing");
+        std::fs::write(&want.dest, b"original").unwrap();
+        sender.send_bytes(b"cut short").unwrap();
+        sender.send_bytes(b"next").unwrap();
+        let came = receive(&mut ch, &want, asked, 9, 0, None, &AtomicBool::new(false)).unwrap();
+        assert!(matches!(came, Came::Elsewhere));
+        assert_eq!(std::fs::read(&want.dest).unwrap(), b"original");
+        assert!(!part_of(&want.dest).exists());
+        assert!(matches!(ch.recv_frame(), Ok(lcc_peer::Frame::Bytes(b)) if b == b"next"), "its bytes were read");
+    }
+
+    #[test]
+    fn a_file_another_exchange_is_receiving_is_not_asked_for() {
+        let dir = lcc_testkit::TempDir::new("lcc-engine-sync-busy");
+        let (mut mine, mut theirs) = channels();
+        let (hub, told) = answering(Vec::new());
+        let to = dir.join("to.nef");
+        std::fs::write(part_of(&to), b"r").unwrap();
+        lock(&hub.moving).insert("k".into());
+        assert_eq!(fetch(&hub, &peer(), &mut mine, vec![Want { key: "k".into(), depth: Depth::Full, dest: to.clone() }]), Ok(0));
+        send(&mut mine, &Msg::Turn).unwrap();
+        assert!(matches!(recv(&mut theirs), Ok(Msg::Turn)), "nothing was asked for");
+        assert_eq!(std::fs::read(part_of(&to)).unwrap(), b"r", "the other exchange's part is its own");
+        assert!(lock(&told).is_empty());
+    }
+
+    /// Another exchange may start on a file after it was asked for here.
+    #[test]
+    fn a_file_another_exchange_took_after_it_was_asked_for_is_read_away() {
+        let dir = lcc_testkit::TempDir::new("lcc-engine-sync-race");
+        let raw = b"raw".to_vec();
+        std::fs::write(dir.join("a.nef"), &raw).unwrap();
+        let ka = key(&raw);
+        let here = vec![(ka.clone(), dir.join("a.nef"), content(&raw))];
+        let (mut mine, mut theirs) = channels();
+        let (hub, told) = answering(Vec::new());
+        let (asking, taken) = (hub.clone(), ka.clone());
+        let sender = std::thread::spawn(move || {
+            let (sending, _) = answering(here);
+            let Ok(Msg::Gets { wants }) = recv(&mut theirs) else { panic!("a request") };
+            lock(&asking.moving).insert(taken);
+            serve(&sending, &peer(), &mut theirs, wants).unwrap();
+        });
+        let to = dir.join("to.nef");
+        assert_eq!(fetch(&hub, &peer(), &mut mine, vec![Want { key: ka.clone(), depth: Depth::Full, dest: to.clone() }]), Ok(0));
+        sender.join().unwrap();
+        assert!(!to.exists() && !part_of(&to).exists());
+        assert!(lock(&hub.moving).contains(&ka) && lock(&told).is_empty());
+    }
+
+    /// Files are asked for a few at a time: a request names no more than [`MAX_GETS`] thumbnails, three previews or one
+    /// original, and a list never makes an empty request.
     #[test]
     fn files_are_asked_for_a_few_at_a_time() {
         let n = |ds: &[Depth]| chunk_len(&ds.iter().map(|d| want(*d)).collect::<Vec<_>>());
-        assert_eq!(n(&[Depth::Thumb; 30]), 24);
+        assert_eq!(n(&[Depth::Thumb; 30]), 30);
+        assert_eq!(n(&[Depth::Thumb; 100]), MAX_GETS);
         assert_eq!(n(&[Depth::Preview; 10]), 3);
         assert_eq!(n(&[Depth::Full; 4]), 1);
         assert_eq!(n(&[Depth::Preview, Depth::Thumb, Depth::Thumb]), 3);
@@ -1293,5 +1460,239 @@ pub(super) mod tests {
         hub.came_not("p", "ka", "a.nef".into(), Fault::Damaged);
         assert_eq!(hub.failed_from("p", Duration::ZERO), None, "not named for ever");
         assert_eq!(after("p", 0).error, None);
+    }
+
+    /// A hub whose session notes the thumbnails that came and the files said to be missing, and answers `Wants` with what
+    /// `again` returns.
+    fn noting(again: impl Fn() -> Vec<Want> + Send + Sync + 'static) -> (Arc<Hub>, Arc<std::sync::Mutex<Vec<String>>>) {
+        let hub = Arc::new(super::super::testing::hub(None));
+        let told = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (weak, notes) = (Arc::downgrade(&hub), told.clone());
+        let session = move || {
+            let Some(hub) = weak.upgrade() else { return };
+            let jobs = std::mem::take(&mut *lock(&hub.jobs));
+            for job in jobs {
+                match job {
+                    Job::Got { key, .. } => lock(&notes).push(key),
+                    Job::Missing { key, .. } => lock(&notes).push(format!("missing {key}")),
+                    Job::Wants { reply, .. } => reply.send(again()).unwrap(),
+                    _ => panic!("a job these tests don't make"),
+                }
+            }
+        };
+        *lock(&hub.waker) = Some(Arc::new(session));
+        (hub, told)
+    }
+
+    fn thumbs(dir: &Path, n: usize) -> Vec<Want> {
+        (0..n).map(|i| Want { key: format!("k{i:04}"), depth: Depth::Thumb, dest: dir.join(format!("t{i:04}.lcsp")) }).collect()
+    }
+
+    /// The next `Gets`, as the keys it names.
+    fn gets(ch: &mut Channel) -> Vec<String> {
+        match recv(ch).unwrap() {
+            Msg::Gets { wants } => wants.into_iter().map(|g| g.key).collect(),
+            m => panic!("not a request: {m:?}"),
+        }
+    }
+
+    fn give(ch: &mut Channel, key: &str, depth: Depth, bytes: &[u8]) {
+        let g = Get { key: key.into(), depth, offset: 0, restated: false };
+        assert!(send_file(ch, &mut std::io::Cursor::new(bytes), &g, bytes.len() as u64, None).unwrap());
+    }
+
+    fn no_parts(dir: &Path) -> bool {
+        std::fs::read_dir(dir).unwrap().all(|e| e.unwrap().path().extension().is_none_or(|x| x != "part"))
+    }
+
+    /// The next thumbnails are asked for before the first have come, so a slow line isn't waited for between them; no
+    /// more than [`AHEAD`] are ever on their way, and a file the other side hasn't got among them holds nothing up.
+    #[test]
+    fn thumbnails_are_asked_for_ahead() {
+        let dir = lcc_testkit::TempDir::new("lc-sync-ahead");
+        let bytes = super::super::testing::proxy_bytes(64, 40, true);
+        let (mut mine, mut theirs) = channels();
+        let file = bytes.clone();
+        let sender = std::thread::spawn(move || {
+            let mut asked: VecDeque<String> = gets(&mut theirs).into();
+            // nothing is answered yet, and more is asked for
+            assert!(theirs.wait_readable(Duration::from_secs(10)).unwrap(), "no second request before the first file");
+            let (mut most, mut messages) = (0, vec![asked.len()]);
+            let mut turn = false;
+            let mut i = 0;
+            while !turn {
+                while theirs.wait_readable(Duration::from_millis(if asked.is_empty() { 10_000 } else { 20 })).unwrap() {
+                    match recv(&mut theirs).unwrap() {
+                        Msg::Gets { wants } => {
+                            messages.push(wants.len());
+                            asked.extend(wants.into_iter().map(|g| g.key));
+                        }
+                        Msg::Turn => {
+                            turn = true;
+                            break;
+                        }
+                        m => panic!("out of turn: {m:?}"),
+                    }
+                }
+                most = most.max(asked.len());
+                if let Some(key) = asked.pop_front() {
+                    i += 1;
+                    match i % 9 {
+                        0 => send(&mut theirs, &Msg::NotHere { key, depth: Depth::Thumb, later: true }).unwrap(),
+                        5 if i < 20 => send(&mut theirs, &Msg::NotHere { key, depth: Depth::Thumb, later: false }).unwrap(),
+                        _ => give(&mut theirs, &key, Depth::Thumb, &file),
+                    }
+                }
+            }
+            (most, messages)
+        });
+        let (hub, told) = noting(Vec::new);
+        let wants = thumbs(&dir, 300);
+        let files = fetch_for(&hub, &peer(), &mut mine, wants.clone(), Duration::from_secs(60)).unwrap();
+        send(&mut mine, &Msg::Turn).unwrap();
+        let (most, messages) = sender.join().unwrap();
+        assert!(most > MAX_GETS && most <= AHEAD, "{most} files on their way at most");
+        assert!(messages.iter().all(|n| *n <= MAX_GETS), "{messages:?}");
+        assert_eq!(files, 300 - 300 / 9 - 2);
+        assert_eq!(wants.iter().filter(|w| w.dest.is_file()).count(), files);
+        assert_eq!(lock(&told).len(), files + 2);
+        assert!(no_parts(&dir));
+    }
+
+    /// The real sender, which answers each message in turn (26.52.1's is the same), gives all of them.
+    #[test]
+    fn a_sender_that_answers_in_turn_gives_all_that_was_asked_ahead() {
+        let dir = lcc_testkit::TempDir::new("lc-sync-ahead-old");
+        let bytes = super::super::testing::proxy_bytes(64, 40, true);
+        let src = dir.join("src.lcsp");
+        std::fs::write(&src, &bytes).unwrap();
+        let wants = thumbs(&dir, 300);
+        let here: Vec<(String, PathBuf, String)> = wants.iter().map(|w| (w.key.clone(), src.clone(), String::new())).collect();
+        let (mut mine, mut theirs) = channels();
+        let sender = std::thread::spawn(move || serve_until_turn(&answering(here).0, &peer(), &mut theirs));
+        let (hub, told) = noting(Vec::new);
+        let files = fetch_for(&hub, &peer(), &mut mine, wants.clone(), Duration::from_secs(60)).unwrap();
+        send(&mut mine, &Msg::Turn).unwrap();
+        assert_eq!((files, sender.join().unwrap().unwrap(), lock(&told).len()), (300, 300, 300));
+        assert!(wants.iter().all(|w| std::fs::read(&w.dest).is_ok_and(|b| b == bytes)));
+    }
+
+    /// A turn that has taken long asks for no more: what is on its way comes, and the rest waits for the next.
+    #[test]
+    fn a_long_turn_asks_for_no_more() {
+        let dir = lcc_testkit::TempDir::new("lc-sync-turn");
+        let bytes = super::super::testing::proxy_bytes(64, 40, true);
+        let (mut mine, mut theirs) = channels();
+        let sender = std::thread::spawn(move || {
+            let first = gets(&mut theirs);
+            for k in &first {
+                give(&mut theirs, k, Depth::Thumb, &bytes);
+            }
+            assert!(matches!(recv(&mut theirs).unwrap(), Msg::Turn), "asked for more");
+            first.len()
+        });
+        let files = fetch_for(&noting(Vec::new).0, &peer(), &mut mine, thumbs(&dir, 300), Duration::ZERO).unwrap();
+        send(&mut mine, &Msg::Turn).unwrap();
+        assert_eq!((files, sender.join().unwrap()), (MAX_GETS, MAX_GETS));
+    }
+
+    /// The connection goes while files asked ahead are on their way: what came is whole and in place, and nothing else is
+    /// left behind.
+    #[test]
+    fn a_connection_lost_with_files_on_their_way_leaves_no_broken_file() {
+        let dir = lcc_testkit::TempDir::new("lc-sync-ahead-cut");
+        let bytes = super::super::testing::proxy_bytes(64, 40, true);
+        let (mut mine, mut theirs) = channels();
+        let file = bytes.clone();
+        let sender = std::thread::spawn(move || {
+            let mut asked = gets(&mut theirs);
+            asked.extend(gets(&mut theirs));
+            for k in asked.iter().take(70) {
+                give(&mut theirs, k, Depth::Thumb, &file);
+            }
+            // announced, and never sent
+            let key = asked.get(70).unwrap().clone();
+            send(&mut theirs, &Msg::Blob { key, depth: Depth::Thumb, size: file.len() as u64, offset: 0, sha1: None }).unwrap();
+        });
+        let (hub, told) = noting(Vec::new);
+        let wants = thumbs(&dir, 300);
+        assert!(fetch_for(&hub, &peer(), &mut mine, wants.clone(), Duration::from_secs(60)).is_err());
+        sender.join().unwrap();
+        // (the last on their way may go with the connection)
+        let came = lock(&told).iter().filter(|k| !k.starts_with("missing")).count();
+        assert!((MAX_GETS..=70).contains(&came), "{came}");
+        assert!(wants.iter().take(came).all(|w| std::fs::read(&w.dest).is_ok_and(|b| b == bytes)));
+        assert!(wants.iter().skip(came).all(|w| !w.dest.exists()), "nothing is in place that wasn't said to have come");
+        assert!(no_parts(&dir));
+    }
+
+    /// A photo opened while thumbnails are on their way is asked for next, behind those alone, and nothing on its way is
+    /// asked for twice.
+    #[test]
+    fn a_photo_opened_meanwhile_comes_after_what_is_on_its_way() {
+        let dir = lcc_testkit::TempDir::new("lc-sync-ahead-open");
+        let thumb = super::super::testing::proxy_bytes(64, 40, true);
+        let preview = super::super::testing::proxy_bytes(64, 40, false);
+        let wants = thumbs(&dir, 300);
+        let opened = Want { key: "opened".into(), depth: Depth::Preview, dest: dir.join("opened.lcsp") };
+        // (as the session would: the opened photo first, then all still wanted, some of it on its way already)
+        let again: Vec<Want> = std::iter::once(opened).chain(wants.iter().skip(1).cloned()).collect();
+        let (hub, _) = noting(move || again.clone());
+        let (mut mine, mut theirs) = channels();
+        let flag = hub.clone();
+        let sender = std::thread::spawn(move || {
+            let mut asked: VecDeque<String> = gets(&mut theirs).into();
+            asked.extend(gets(&mut theirs));
+            flag.replan.store(true, Ordering::SeqCst);
+            let mut order = Vec::new();
+            loop {
+                while theirs.wait_readable(Duration::from_millis(if asked.is_empty() { 10_000 } else { 20 })).unwrap() {
+                    match recv(&mut theirs).unwrap() {
+                        Msg::Gets { wants } => asked.extend(wants.into_iter().map(|g| g.key)),
+                        Msg::Turn => return order,
+                        m => panic!("out of turn: {m:?}"),
+                    }
+                }
+                if let Some(key) = asked.pop_front() {
+                    let (depth, bytes) = if key == "opened" { (Depth::Preview, &preview) } else { (Depth::Thumb, &thumb) };
+                    give(&mut theirs, &key, depth, bytes);
+                    order.push(key);
+                }
+            }
+        });
+        let files = fetch_for(&hub, &peer(), &mut mine, wants, Duration::from_secs(60)).unwrap();
+        send(&mut mine, &Msg::Turn).unwrap();
+        let order = sender.join().unwrap();
+        assert_eq!(files, 301);
+        assert!(order.iter().position(|k| k == "opened").unwrap() <= AHEAD, "{:?}", order.iter().position(|k| k == "opened"));
+        assert_eq!(order.iter().collect::<std::collections::HashSet<_>>().len(), order.len(), "asked for once each");
+    }
+
+    /// A device that is still making the thumbnails is not asked for all there is: after a request's worth of them the
+    /// turn ends. Files it says it hasn't got at all don't end it.
+    #[test]
+    fn a_device_still_making_files_is_not_asked_for_all_of_them() {
+        for (later, asked) in [(true, AHEAD), (false, 300)] {
+            let dir = lcc_testkit::TempDir::new("lc-sync-ahead-making");
+            let (mut mine, mut theirs) = channels();
+            let sender = std::thread::spawn(move || {
+                let mut named = 0;
+                loop {
+                    match recv(&mut theirs).unwrap() {
+                        Msg::Gets { wants } => {
+                            named += wants.len();
+                            for g in wants {
+                                send(&mut theirs, &Msg::NotHere { key: g.key, depth: g.depth, later }).unwrap();
+                            }
+                        }
+                        Msg::Turn => return named,
+                        m => panic!("out of turn: {m:?}"),
+                    }
+                }
+            });
+            let files = fetch_for(&noting(Vec::new).0, &peer(), &mut mine, thumbs(&dir, 300), Duration::from_secs(60)).unwrap();
+            send(&mut mine, &Msg::Turn).unwrap();
+            assert_eq!((files, sender.join().unwrap()), (0, asked), "later: {later}");
+        }
     }
 }

@@ -336,7 +336,7 @@ impl Session {
         crate::focus_scan::let_go(self);
         self.people = Default::default();
         self.concepts = Default::default();
-        self.device_sync.lib = None;
+        crate::device_sync::drop_replica(self);
     }
 
     /// Restore the open library in place from `backup`, the whole of it: close (step 4), plan and stage, apply, open again with

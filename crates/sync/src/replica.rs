@@ -1053,14 +1053,15 @@ impl Replica {
             e.on.merge(&o.on);
             self.touch_member(&coll, new, None);
         }
+        // (looked up, not searched for: a cursor may wait to send every photo, and a start asks this of each one)
         for c in self.cursors.values_mut() {
-            let stale: Vec<Ref> = c.resend.iter().filter(|r| matches!(r, Ref::Photo(k) | Ref::Member(_, k) if k == old)).cloned().collect();
-            for r in stale {
-                c.resend.remove(&r);
-                c.resend.insert(match r {
-                    Ref::Member(coll, _) => Ref::Member(coll, new.to_string()),
-                    _ => Ref::Photo(new.to_string()),
-                });
+            if c.resend.remove(&Ref::Photo(old.to_string())) {
+                c.resend.insert(Ref::Photo(new.to_string()));
+            }
+            for coll in self.members.keys() {
+                if c.resend.remove(&Ref::Member(coll.clone(), old.to_string())) {
+                    c.resend.insert(Ref::Member(coll.clone(), new.to_string()));
+                }
             }
         }
         moved

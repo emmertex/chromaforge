@@ -735,6 +735,11 @@ fn pairing_box(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, p: &Value) {
 fn catalogue(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, st: &Value) {
     super::settings::heading(ui, t, "This Catalog");
     let cat = st.get("catalogue").filter(|c| !c.is_null()).cloned();
+    if cat.as_ref().is_some_and(|c| c.field("opening") == true) && !crate::settings_search::off_screen(ui.ctx()) {
+        // (whether this catalog syncs, and with what, isn't read yet)
+        ui.label(tr("Opening your catalog"));
+        return;
+    }
     let Some(cat) = cat else {
         super::settings::hint(ui, t, "Open a catalog saved on this computer to sync it.");
         return;

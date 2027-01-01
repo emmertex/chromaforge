@@ -331,7 +331,7 @@ pub(super) fn close(s: &mut Session, lib: &mut Lib) {
 /// The library in `dir` is opening, its catalogue at change `seq`: the one that is left is let go (written whole if its
 /// catalogue is), and lines the catalogue never got are cut off.
 pub(crate) fn library_opening(s: &mut Session, dir: &Path, seq: u64) {
-    s.device_sync.unread = None;
+    (s.device_sync.unread, s.device_sync.opening) = (None, None);
     if let Some(mut lib) = s.device_sync.lib.take() {
         if s.pending_log.is_empty() {
             close(s, &mut lib);
