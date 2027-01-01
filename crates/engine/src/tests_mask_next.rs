@@ -53,3 +53,33 @@ fn new_masks_get_what_was_dialed_with_no_mask_and_edits_never_travel() {
     s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
     assert_eq!(exposure_of_last(&s, b), 0.0);
 }
+
+#[test]
+fn a_stroke_may_bring_its_masks_name_and_settings() {
+    let mut s = Session::with_demo();
+    let a = s.visible_cloned()[0];
+    s.execute("library.select", &json!({"ids": [a.0]})).unwrap();
+    s.execute("mask.next", &json!({"resetNew": true})).unwrap();
+    s.execute("mask.adjust", &json!({"values": {"contrast": 20}})).unwrap();
+    let next = s.mask_next;
+    let stroke = |name: serde_json::Value, values: serde_json::Value| json!({"points": [[0.2, 0.2], [0.3, 0.2]], "name": name, "values": values});
+    for (name, values) in [(json!(7), json!({})), (json!("Dodge"), json!("bright")), (json!("Dodge"), json!({"exposure": "a lot"}))] {
+        assert!(s.execute("mask.brushStroke", &stroke(name.clone(), values.clone())).is_err(), "{name} {values}");
+    }
+    assert!(s.develop_of(a).unwrap_or_default().masks.is_empty());
+    s.execute("mask.brushStroke", &stroke(json!("Dodge"), json!({"exposure": 1e9}))).unwrap();
+    let m = s.develop_of(a).unwrap().masks[0].clone();
+    assert_eq!((m.name.as_str(), m.adjust.contrast), ("Dodge", 0.0));
+    assert!(m.adjust.exposure > 0.0 && m.adjust.exposure < 100.0, "kept within the slider's range: {}", m.adjust.exposure);
+    assert_eq!((s.mask_next, s.mask_next_set), (next, true), "the next mask's settings are neither taken nor used up");
+    // into a mask there is: neither is taken
+    s.execute("mask.brushStroke", &stroke(json!("Burn"), json!({"exposure": -1}))).unwrap();
+    let d = s.develop_of(a).unwrap();
+    assert_eq!((d.masks.len(), d.masks[0].name.as_str(), d.masks[0].adjust), (1, "Dodge", m.adjust));
+    // a blank name is none
+    s.execute("mask.select", &json!({"id": null})).unwrap();
+    s.execute("mask.brushStroke", &stroke(json!("  "), json!(null))).unwrap();
+    let last = s.develop_of(a).unwrap().masks.last().cloned().unwrap();
+    assert_eq!(last.name, "Brush", "the name any brush mask gets");
+    assert_eq!(last.adjust, next);
+}

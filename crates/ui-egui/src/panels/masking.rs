@@ -798,7 +798,10 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         }
         // the brush or object tool armed for a new mask: its settings before the first stroke
         armed_tool_block(app, ui, lay.is_none());
-        next_mask_settings(app, ui, !d.masks.is_empty());
+        // (a brush with settings of its own does not take these)
+        if own_mask(app).is_none() {
+            next_mask_settings(app, ui, !d.masks.is_empty());
+        }
         return;
     };
     let Some(m) = d.masks.iter().find(|m| m.id == mid).cloned() else { return };
@@ -3557,6 +3560,7 @@ pub(crate) fn start_new(app: &mut LccApp, ctx: &egui::Context, kind: &str) {
 /// and a tool waiting for a new one are never at once).
 pub(crate) fn arm_new(app: &mut LccApp, kind: &str) -> Result<serde_json::Value, String> {
     let photo = app.session.active().ok_or_else(|| format!("tool.{kind}: no photo"))?;
+    app.mask_landing.own = None;
     cancel_mask_gestures(app);
     app.run("mask.select", json!({"id": null}))?;
     app.ui.active_mask_component = None;
@@ -3567,6 +3571,50 @@ pub(crate) fn arm_new(app: &mut LccApp, kind: &str) -> Result<serde_json::Value,
     app.ui.right = crate::state::RightPanel::Masking;
     app.ui.view = crate::state::ViewMode::Detail;
     Ok(json!({"armed": kind}))
+}
+
+/// A brush armed to make a mask with a name and settings of its own (the Modern layout's Dodge and Burn). They go with
+/// the stroke that makes it; `Session::mask_next` is left alone.
+pub(crate) struct OwnMask {
+    photo: u64,
+    name: &'static str,
+    values: serde_json::Value,
+}
+
+/// Arm the brush to paint a new mask called `name` with the settings `values`. Nothing is made until the first stroke.
+pub(crate) fn arm_own_mask(app: &mut LccApp, name: &'static str, values: serde_json::Value) -> Result<(), String> {
+    arm_new(app, "brush")?;
+    app.ui.brush_erase = false;
+    let photo = app.session.active().ok_or("tool.brush: no photo")?.0;
+    app.mask_landing.own = Some(OwnMask { photo, name, values });
+    Ok(())
+}
+
+/// The name and settings for the mask the next stroke makes; none when it paints into a mask there is. (After an undo of
+/// the first stroke the selection names no mask, so the next stroke makes one with them again.)
+pub(crate) fn own_mask(app: &LccApp) -> Option<(&'static str, &serde_json::Value)> {
+    let makes = app.ui.mask_new.is_some() || app.session.selected_mask_adjust().is_none();
+    app.mask_landing.own.as_ref().filter(|_| makes).map(|own| (own.name, &own.values))
+}
+
+/// Put away a brush from [`arm_own_mask`], and the tool with it when it has made nothing.
+pub(crate) fn drop_own_mask(app: &mut LccApp) {
+    if app.mask_landing.own.take().is_some() && app.ui.mask_new.is_some() {
+        disarm(app);
+    }
+}
+
+/// Each frame: such a brush lasts while its own card is open with the brush in hand.
+fn settle_own_mask(app: &mut LccApp) {
+    let Some(own) = &app.mask_landing.own else { return };
+    let here = app.session.active().is_some_and(|p| p.0 == own.photo)
+        && app.ui.right == crate::state::RightPanel::Masking
+        && app.ui.view == crate::state::ViewMode::Detail
+        && app.ui.tool == "brush"
+        && app.ui.modern.group.is_some_and(|g| g.label() == own.name);
+    if !here {
+        app.mask_landing.own = None;
+    }
 }
 
 /// The context of the frame in the making, for the panel code that runs outside a `Ui` (the app keeps the last one): where a
@@ -3714,6 +3762,7 @@ pub(crate) fn put_tools_away(app: &mut LccApp) {
         (true, Some(_)) => {}
     }
     keep_selection(app);
+    settle_own_mask(app);
 }
 
 /// What Masks remembers of the masks picked in this visit (OneSlips 0d9d4fb7d, test notes 2026-10-25 notes 8 and 9;
@@ -3732,6 +3781,8 @@ pub(crate) struct Landing {
     point_color_for: Option<(u64, u32)>,
     /// The photo the Describe field was opened on: another photo closes it.
     describe_for: Option<u64>,
+    /// A brush armed for a mask with its own name and settings ([`arm_own_mask`]).
+    own: Option<OwnMask>,
 }
 
 /// Which mask Masks has selected, worked out every frame:
