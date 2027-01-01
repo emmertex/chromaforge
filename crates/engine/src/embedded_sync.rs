@@ -826,6 +826,18 @@ fn replaceable(path: &Path) -> std::result::Result<(), Refusal> {
     }
 }
 
+/// Refuses, for a look that replaces nothing, the file whose owner or group a write would change, which only the replace
+/// finds out otherwise.
+fn owner_kept(work: &Work) -> std::result::Result<(), Refusal> {
+    // (the leave to write beside the original: asking can take an empty file there for a moment)
+    let Some(_staged) = work.permit.stage() else { return Err(Refusal::passing("the work was stopped")) };
+    match lcc_catalog::safe_file::would_keep_owner(Path::new(&work.path)) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(Refusal::standing(EmbeddedProblem::ReadOnly, reasons::OTHER_OWNER)),
+        Err(e) => Err(Refusal::passing(e.to_string())),
+    }
+}
+
 /// A packet that states photo `p`'s values of the categories in `wanted` (and the stars when `stars`), where it has
 /// any, and nothing else: no program name, no develop settings.
 fn fresh_packet(p: &Photo, labels: &LabelNames, wanted: u16, stars: bool) -> String {
@@ -1661,6 +1673,12 @@ impl Work {
         let prepared = replaceable(original)
             .and_then(|()| read_whole(original, look))
             .and_then(|bytes| prepare(&bytes, &self.photo, &self.labels, look, wanted, self.how.mask, false));
+        let prepared = prepared.and_then(|prepared| {
+            if prepared.new.is_some() {
+                owner_kept(self)?;
+            }
+            Ok(prepared)
+        });
         match prepared {
             Ok(prepared) if prepared.held == 0 => Ok(()),
             Ok(_) => Err(Some(EmbeddedProblem::Held)),
@@ -1684,6 +1702,9 @@ impl Work {
         replaceable(original)?;
         let bytes = read_whole(original, look)?;
         let Prepared { wrote, held, new } = prepare(&bytes, &self.photo, &self.labels, look, wanted, self.how.mask, self.how.overwrite)?;
+        if new.is_some() {
+            owner_kept(self)?;
+        }
         Ok(Made { wrote, held, after: new.map(|(_, after)| Box::new(after.snapshot)), file: None })
     }
 

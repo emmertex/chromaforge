@@ -402,6 +402,39 @@ pub fn replace_verified_same_owner_if(
     replace_checked(path, data, keep_owner, progress, unchanged)
 }
 
+/// Whether a new version of the file at `path` could be given its owner and group, as [`replace_verified_same_owner_if`]
+/// asks of it; the file is not changed. Where both are the user's own, nothing is written for the answer. Elsewhere an
+/// empty file is made beside it, asked, and taken away again: which ids a new file gets, and may be given, is up to the
+/// folder and the volume.
+pub fn would_keep_owner(path: &Path) -> io::Result<bool> {
+    if FOREIGN_OWNER.with(Cell::get) {
+        return Ok(false);
+    }
+    let real = replace_target(path)?;
+    probe_owner(&real)
+}
+
+#[cfg(unix)]
+fn probe_owner(path: &Path) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let old = fs::metadata(path)?;
+    if (old.uid(), old.gid()) == (rustix::process::geteuid().as_raw(), rustix::process::getegid().as_raw()) {
+        return Ok(true);
+    }
+    let (tmp, file) = create_temp_for(path)?;
+    drop(file);
+    let kept = keep_owner(&tmp, path);
+    match remove_temp(&tmp) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(discard_temp(&tmp, e)),
+        _ => kept,
+    }
+}
+
+#[cfg(not(unix))]
+fn probe_owner(_: &Path) -> io::Result<bool> {
+    Ok(true)
+}
+
 /// Why a file was not replaced: `unchanged` said no.
 pub const CHANGED_MEANWHILE: &str = "it changed while the new file was being made, so it was left as it is now; try again";
 /// Why a file was not replaced: the new one can't be given the old one's owner.
@@ -1365,6 +1398,20 @@ mod tests {
         assert_eq!((fs::read(&p).unwrap(), names(d.path())), (b"old".to_vec(), vec!["IMG_1.jpg".to_string()]));
         assert!(replace_verified_same_owner_if(&p, b"new", &NoProgress, &mut |_| Ok(true)).unwrap());
         assert_eq!((fs::read(&p).unwrap(), names(d.path())), (b"new".to_vec(), vec!["IMG_1.jpg".to_string()]));
+    }
+
+    /// Asking whether the owner would be kept changes nothing and leaves nothing beside the file.
+    #[test]
+    fn asking_about_the_owner_changes_nothing() {
+        let d = lcc_testkit::TempDir::new("safe-file-would-keep");
+        let p = d.path().join("IMG_1.jpg");
+        fs::write(&p, b"old").unwrap();
+        assert!(would_keep_owner(&p).unwrap());
+        {
+            let _foreign = foreign_owner();
+            assert!(!would_keep_owner(&p).unwrap());
+        }
+        assert_eq!((fs::read(&p).unwrap(), names(d.path())), (b"old".to_vec(), vec!["IMG_1.jpg".to_string()]));
     }
 
     /// The owner is the new file's own after `chown`, whatever the call answered.

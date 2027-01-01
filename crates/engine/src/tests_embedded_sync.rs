@@ -1744,6 +1744,29 @@ fn a_file_that_would_change_its_owner_is_refused() {
     assert_eq!(write_selected(&mut s)["written"].as_u64(), Some(1));
 }
 
+/// Only a replace finds out that a file would change its owner: a preview asks the same before it says the file is
+/// written, and neither it nor a check lifts such a refusal while it holds.
+#[test]
+fn a_preview_and_a_check_say_that_a_file_would_change_its_owner() {
+    let (_src, file, mut s, id) = imported("owner-looked-at", Some(&packet(2, "Before")), None);
+    assert_eq!(state(&check(&mut s)), "inSync");
+    edit(&mut s, id, |m| m.title = "After".into());
+    let dir = file.parent().unwrap().to_path_buf();
+    let foreign = lcc_catalog::safe_file::foreign_owner();
+    let r = write(&mut s, json!({}));
+    let row = &r["photos"][0];
+    let why = Some(crate::embedded_sync::reasons::OTHER_OWNER);
+    assert_eq!((r["plan"]["write"].as_u64(), row["problem"].as_str(), row["why"].as_str()), (Some(0), Some("readOnly"), why), "{r}");
+    refused(&mut s, id, &file, "readOnly");
+    still_refused(&mut s, id, "readOnly");
+    write(&mut s, json!({}));
+    assert_eq!((problem(&mut s, id).as_deref(), status(&mut s, id).1), (Some("readOnly"), false));
+    assert_eq!(listing(&dir), ["photo.jpg"]);
+    drop(foreign);
+    check(&mut s);
+    assert_eq!((problem(&mut s, id), status(&mut s, id).1), (None, true));
+}
+
 #[test]
 fn multi_picture_trailing_data_and_extended_xmp_are_refused_and_untouched() {
     const EXTENDED: &str = "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description rdf:about=\"\" xmlns:xmpNote=\"http://ns.adobe.com/xmp/note/\" xmpNote:HasExtendedXMP=\"0123456789ABCDEF0123456789ABCDEF\"/></rdf:RDF></x:xmpmeta>";
