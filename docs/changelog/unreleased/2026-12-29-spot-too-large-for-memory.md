@@ -8,3 +8,4 @@
   - Only a very large spot is affected: one that needs more than half of the computer's memory (on the web, 2 GB), or more than can be had at the time. A picture without its spot is not kept as a preview or thumbnail.
   - Judged by the spot's size at the photo's full resolution, so previews and exports treat the same spots this way. An export larger than the photo needs more, and may fail on a spot the preview shows.
   - Update DNG Preview & Metadata leaves a file as it is rather than write a preview without its spot.
+  - The message under the Book toolbar and in the Web panel is shown in your language.

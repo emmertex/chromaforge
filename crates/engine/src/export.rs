@@ -9152,9 +9152,6 @@ mod tests {
         assert!(job.notes.iter().any(|n| n.contains("larger than can be written") && n.contains("512 megapixels")), "{:?}", job.notes);
     }
 
-    /// A saved spot with no room for its buffers fails the output, rather than be left out of it: nothing is written, a
-    /// file already there stays as it is, and the same export writes it once there is room. The preview on screen still
-    /// renders without the spot.
     #[test]
     fn a_reason_is_named_once_and_stays_translatable() {
         let named = super::naming("a.jpg", "a.jpg: no model".to_string());
@@ -9167,6 +9164,9 @@ mod tests {
         }
     }
 
+    /// A saved spot with no room for its buffers fails the output, rather than be left out of it: nothing is written, a
+    /// file already there stays as it is, and the same export writes it once there is room. The preview on screen still
+    /// renders without the spot.
     #[test]
     fn a_saved_spot_too_large_for_memory_fails_the_export_and_writes_nothing() {
         let mut s = crate::Session::with_demo();
