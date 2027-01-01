@@ -5,7 +5,7 @@ Per-language notes: [`localization-zh-hans.md`](localization-zh-hans.md), [`loca
 
 ## Adding a language
 
-1. **Translate catalogs:** Copy `locales/ja.json` and `locales/ja-formats.json` → `locales/<code>.json` and `locales/<code>-formats.json`. Keep English keys byte-identical. Translate every string/format non-empty (coverage tests fail on missing/empty entries, except Help ▸ What's New lines). `-formats.json` also holds date patterns (`{year}`, `{month} {year}`, `{weekday}, {day} {month} {year}`, …); weekdays go in plain JSON.
+1. **Translate catalogs:** Copy `locales/ja.json` and `locales/ja-formats.json` → `locales/<code>.json` and `locales/<code>-formats.json`. Keep English keys byte-identical. Translate every string/format non-empty (coverage tests fail on missing/empty entries, except the release notes' own lines in Help ▸ What's New). `-formats.json` also holds date patterns (`{year}`, `{month} {year}`, `{weekday}, {day} {month} {year}`, …); weekdays go in plain JSON.
 2. **Register in `crates/ui-egui/src/i18n.rs` (`language_table!`):**
    ```rust
    language_table! {
@@ -30,6 +30,9 @@ Per-language notes: [`localization-zh-hans.md`](localization-zh-hans.md), [`loca
 
 ## Lookup, contexts, formats, and placeholders
 
+- **Every language, best effort:** new on-screen text gets an entry in every catalog in the same change. A machine translation is enough; native speakers improve it later, and no one waits for their review.
+- **Text looked up later:** a string kept in a table, a `match` arm or a preset and passed to `tr` elsewhere is marked where it is written, `lcc_brand::msgid("…")`, so that the source scan asks for its translations. It returns the text unchanged.
+- **Background tasks:** an activity label or detail line that carries a value is a template with a catalog entry (`"Editing in {who}…"`, filled with `TaskGuard::name`), not a finished `format!` string. Agents get the English; the frontend translates the template.
 - **Presentation-only:** `tr("Exposure")` / `tr_format!` fall back to English when missing. Command IDs, filenames, and user-entered metadata are never translated.
 - **Contextual keys** (`"<context>|<English>"`, lowercase context, registered in `CONTEXTUAL` in `crates/ui-egui/src/i18n.rs`): override plain translation only in languages that need disambiguation (e.g. `ja`: `"smart album value|Yes": "あり"`; `sv`: `"focus|Tracking": "Spårning"`). Missing contextual entries do not fail coverage/gaps; mismatches between `CONTEXTUAL`, catalogs, and source literals fail `contextual_entries_name_a_lookup_in_the_code` or `every_contextual_lookup_is_asked_for_in_the_code`.
 
@@ -42,6 +45,7 @@ Per-language notes: [`localization-zh-hans.md`](localization-zh-hans.md), [`loca
 | `time-lapse` | Frame | Time-lapse export dialog: Fit / Fill |
 | `color wheels` | Log | Develop ▸ Primaries (Witchcraft): Color / Log switch |
 | `plug-in tab` | Log | Plug-in Manager Log tab |
+| `release notes` | Highlights | What's New and update notes: a release's main changes |
 
 - **`tr_format!` (`crates/ui-egui/build.rs`):** Generates one `macro_rules!` arm per English message and checks Rust `format!` against call-site args:
   ```rust
@@ -58,11 +62,12 @@ Per-language notes: [`localization-zh-hans.md`](localization-zh-hans.md), [`loca
 | `{cli}` | `cli_binary` | command-line hints |
 | `{env}` | `env_prefix` | environment-variable hints |
 
-## Fork catalogs (`locales/fork/`)
+## Catalog files
 
-- Upstream `locales/<code>.json` and `locales/<code>-formats.json` stay untouched. Chromaforge additions/overrides go in `locales/fork/<code>.json` and `locales/fork/<code>-formats.json` (merged at build).
+- There is one set: `locales/<code>.json` (plain messages) and `locales/<code>-formats.json` (format strings) under `crates/ui-egui/`. A new message goes there, in every language.
+- **The build fails** on a catalog that isn't a JSON object of strings, or a JSON file in a folder inside `locales/`.
 - **Formatting invariant:** Sorted by Unicode code-point order (`BTreeMap` / Python `sorted`), 2-space indent, raw UTF-8 (no `\u` escapes beyond JSON control chars), trailing `\n` (Python: `json.dumps(catalog, indent=2, ensure_ascii=False, sort_keys=True) + "\n"`).
-- **Workflow:** Add keys anywhere → `cargo xtask i18n --sort` (aborts with file/key/line/col on invalid JSON or duplicate keys) → commit. Enforced by `cargo xtask i18n --check` (part of `cargo xtask ci --fast`).
+- **Workflow:** Add keys anywhere → `cargo xtask i18n --sort` (aborts with file/key/line/col on invalid JSON or duplicate keys) → commit. Enforced by `cargo xtask i18n --check` (part of `cargo xtask ci --fast`), which also fails on a folder inside `locales/`.
 
 ## Testing and previewing
 
@@ -74,17 +79,17 @@ cargo test -p lcc-ui-egui --lib -- --exact i18n::tests::translation_gaps_report 
 
 | Fails on | Test |
 |---|---|
-| Missing/empty catalog keys, table labels (commands/controls/rules), `tr_format!`, or scanned literals (excl. What's New) | `i18n::tests::no_language_has_translation_gaps` |
+| Missing/empty catalog keys, table labels (commands/controls/rules), `tr_format!`, or scanned literals (excl. the release notes' bullets; their section names count) | `i18n::tests::no_language_has_translation_gaps` |
 | Untranslated literal in `tr`, `tr_format!`, `crate::button::Button`, `.tip(`, `section_header`/`hint`/`row`, or `trf!` | `tests_i18n_coverage::ui_text_is_in_every_catalog` |
-| Fork message (`locales/fork/`) missing from any language | `tests_i18n_coverage::every_catalog_carries_every_message` |
+| English painted on any window or toured screen in Georgian, unless the test's list allows it with a reason | `tests_i18n_english::no_window_or_screen_shows_english_in_another_script` |
 | Toured screens painting English where translation exists (missed `tr` on runtime/table strings) | `tests_i18n_sweep` |
 | `tr_format!` written with escapes or `r"…"` | `tests_i18n_coverage::format_messages_are_spelled_as_their_macro_arms` |
 | Catalog contextual key absent from `CONTEXTUAL` | `tests_i18n_coverage::contextual_entries_name_a_lookup_in_the_code` |
 | `CONTEXTUAL` entry unused in source (excl. smart-album values) or source `"ctx\|en"` unlisted | `tests_i18n_coverage::every_contextual_lookup_is_asked_for_in_the_code` |
-| Invalid JSON, duplicate key, or mismatched placeholders | `i18n::tests::catalogs_load`, `…::fork_catalogs_are_valid_json`, `…::catalogs_agree_on_placeholders` |
-| Unsorted/malformatted fork catalog | `cargo xtask i18n --check` |
+| Invalid JSON, duplicate key, or mismatched placeholders | `i18n::tests::catalogs_load`, `…::catalogs_agree_on_placeholders` |
+| Unsorted or malformatted catalog, or a second catalog folder | `cargo xtask i18n --check` |
 
-- `crates/ui-egui/src/i18n_scan.rs` inspects direct string literals; runtime/table strings are caught by `tests_i18n_sweep`. `translation_gaps_report` always passes and prints untranslated What's New lines (only allowed gap).
+- `crates/ui-egui/src/i18n_scan.rs` inspects direct string literals, texts marked with `msgid`, and activity labels and detail lines, in every crate; runtime/table strings are caught by `tests_i18n_sweep`. `translation_gaps_report` always passes and prints untranslated What's New lines (only allowed gap).
 - Preview headless or via control channel (`--control 7980`):
   ```sh
   CHROMAFORGE_LANGUAGE=zh-hans chromaforge-cli snapshot --demo --script tour.jsonl -o out.png --size 1600x1000
@@ -94,4 +99,4 @@ cargo test -p lcc-ui-egui --lib -- --exact i18n::tests::translation_gaps_report 
 ## Settings & release notes
 
 - Settings file stores BCP-47 code (never Rust enum variant). `languageSystem` marks System default; `language` then holds what it last resolved to. The desktop (`sys-locale`) and web hosts pass the system's languages to `set_default_language`; headless runs don't. `CHROMAFORGE_LANGUAGE` accepts OS locale forms (`zh_Hans`, `zh-CN`, `en_US`, `ja_JP.UTF-8`), falling back to base language.
-- Help ▸ What's New joins `docs/whats-new.md` + `docs/whats-new/` at build time; each heading or wrapped bullet line (without `- ` / `### `) is looked up by exact line match (re-wrapping invalidates translations).
+- Help ▸ What's New shows the short bullets of `docs/changelog/` (`lcc_notes::whats_new`, joined at build time). Section names (`lcc_notes::SECTIONS`) are translated in every language; bullets are looked up by their exact text and stay English unless a catalog has them (none need to).

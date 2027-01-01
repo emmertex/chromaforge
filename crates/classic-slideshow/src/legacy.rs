@@ -515,7 +515,8 @@ fn titles(s: &mut Settings, t: &Value, plate_color: [u8; 3]) {
 /// The module's settings closest to the old ones (unknowns kept at the defaults), and what did
 /// not carry over ([`Note`]s, each once). `photo_file` gives the file of a library photo by id.
 pub fn settings_from_noted(old: &OldSections<'_>, photo_file: &dyn Fn(u64) -> Option<String>) -> (Settings, Vec<Note>) {
-    let mut s = Settings::default();
+    // text converted from the retired settings keeps saying what it said
+    let mut s = Settings { text_codes: lcc_layout::tokens::TextCodes::EARLIER, ..Settings::default() };
     let mut notes = Vec::new();
     let plate_color = old.overlays.and_then(|o| o.get("identityPlate")).and_then(|p| color(p, "color")).unwrap_or([255; 3]);
     if let Some(p) = old.playback.filter(|v| v.is_object()) {
@@ -703,6 +704,11 @@ mod tests {
 
     fn sections(overlays: &Value) -> Settings {
         settings_from(&OldSections { overlays: Some(overlays), ..Default::default() }, &|_| None)
+    }
+
+    #[test]
+    fn converted_settings_keep_the_earlier_text_code_rules() {
+        assert_eq!(sections(&serde_json::json!({})).text_codes, lcc_layout::tokens::TextCodes::EARLIER);
     }
 
     fn noted(playback: Option<&Value>, layout: Option<&Value>, overlays: Option<&Value>, titles: Option<&Value>) -> (Settings, Vec<Note>) {

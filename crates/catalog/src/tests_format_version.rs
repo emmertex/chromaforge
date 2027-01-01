@@ -253,6 +253,8 @@ fn op_variants_are_versioned() {
             Op::SetMergeSources { .. } => 19,
             Op::SetCompanion { .. } => 24,
             Op::SetCullReport { .. } => 26,
+            Op::SetEmbeddedStamp { .. } | Op::SetRewritten { .. } => 34,
+            Op::ImportChunk { .. } | Op::ImportUnchunk { .. } | Op::ImportStatus { .. } | Op::ImportDrop { .. } => 33,
         }
     }
     let map = lcc_develop::EmbeddedVignettingMap::from_ev([4, 4], [2, 2], None, Default::default(), &[0.0; 4]).unwrap();
@@ -267,6 +269,18 @@ fn op_variants_are_versioned() {
     let rows = documented_versions();
     let row = rows.iter().find(|(v, _)| *v == newest).map(|(_, text)| text.as_str());
     assert!(row.is_some_and(|t| t.contains("Op::SetSensorNoise")), "the format table's row for v{newest} should list Op::SetSensorNoise");
+    // the journal of a streamed import came with v33, and its row names every op of it
+    let id = crate::ImportId(1);
+    let journal = [
+        since(&Op::ImportDrop { import: id }),
+        since(&Op::ImportStatus { import: id, status: crate::ImportStatus::Running }),
+        since(&Op::ImportUnchunk { import: id, header: None, chunk: None }),
+    ];
+    assert_eq!(journal, [33; 3]);
+    let row = rows.iter().find(|(v, _)| *v == 33).map(|(_, text)| text.as_str()).unwrap_or_default();
+    for name in ["Op::ImportChunk", "Op::ImportUnchunk", "Op::ImportStatus", "Op::ImportDrop", "Catalog.imports"] {
+        assert!(row.contains(name), "the format table's row for v33 should list {name}");
+    }
 }
 
 /// The format table in `journal`'s docs lists every version from 1 to the current one, once each, and the current

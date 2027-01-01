@@ -1,0 +1,52 @@
+# Advisory: says what a pull request's title and description are missing
+# (.github/scripts/pr-check.py, docs/ci.md). Not a required check.
+#
+# A plain pull_request run: a fork's gets a read-only token and no secrets, and
+# waits for approval like `ci`. Do not make it pull_request_target. The script
+# and template are the base branch's, and the pull request is read from the API
+# as data.
+name: pr-check
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+    branches: [staging]
+
+permissions: {}
+
+concurrency:
+  group: pr-check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  description:
+    name: PR description (advisory)
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+          sparse-checkout: .github
+      - name: Check the description
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          if [ ! -f .github/scripts/pr-check.py ]; then
+            echo "The base branch has no check script yet." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          gh api "repos/$REPO/pulls/$NUMBER" > "$RUNNER_TEMP/pr.json"
+          gh api --paginate "repos/$REPO/pulls/$NUMBER/files?per_page=100" > "$RUNNER_TEMP/files.json"
+          status=0
+          python3 -I .github/scripts/pr-check.py .github/PULL_REQUEST_TEMPLATE.md \
+            "$RUNNER_TEMP/pr.json" "$RUNNER_TEMP/files.json" > "$RUNNER_TEMP/report.md" || status=$?
+          tee -a "$GITHUB_STEP_SUMMARY" < "$RUNNER_TEMP/report.md"
+          exit "$status"

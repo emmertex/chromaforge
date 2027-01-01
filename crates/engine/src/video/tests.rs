@@ -508,3 +508,16 @@ fn frame_grids_are_total_over_hostile_input() {
     let g = Grid::Rate(25.0);
     assert_eq!((g.index(0.04), g.index(0.04 - 1e-9), g.index(0.0399)), (1, 1, 0));
 }
+
+/// Looking at a clip while an import is not over records nothing on it: it would count as changed by the user.
+#[test]
+fn video_facts_are_not_recorded_while_an_import_is_not_finished() {
+    let dir = tmp("import-unfinished");
+    let (mut s, _) = session(&dir);
+    let facts = |s: &Session| s.catalog.photo(PhotoId(900)).unwrap().video.clone();
+    s.catalog.apply(Op::SetVideoMeta { id: PhotoId(900), meta: None }).unwrap();
+    s.catalog.apply(crate::tests_import_ops::chunk()).unwrap();
+    let read = crate::video::adapter::meta(&mut s, PhotoId(900)).unwrap();
+    assert!(read.duration > 0.0, "the clip can be looked at");
+    assert_eq!(facts(&s), None);
+}

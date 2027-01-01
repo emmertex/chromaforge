@@ -1,4 +1,5 @@
 use crate::popup_typeahead::PopupItems;
+use crate::widgets::FollowFocus as _;
 use egui::{Align2, Color32, Id, Rect, Sense, Stroke, Vec2, pos2, vec2};
 use serde_json::json;
 
@@ -124,7 +125,7 @@ pub(crate) fn show(app: &mut LccApp, ctx: &egui::Context) {
             go |= options_column(app, &mut c, &mut d, true);
         } else {
             let mut c = ui.new_child(egui::UiBuilder::new().max_rect(rest.shrink(12.0)));
-            egui::ScrollArea::vertical().id_salt("import-screen-narrow").auto_shrink([false, false]).show(&mut c, |ui| {
+            egui::ScrollArea::vertical().id_salt("import-screen-narrow").auto_shrink([false, false]).show_following(&mut c, |ui| {
                 photos(app, ui, &mut d, Some((rest.height() * 0.45).max(CELL + 40.0)));
                 if !empty {
                     ui.add_space(8.0);
@@ -388,24 +389,27 @@ fn photos(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog, max_h: Opti
     let rows = shown.len().div_ceil(cols);
     let row_h = CELL + 26.0;
     let height = max_h.unwrap_or(ui.available_height()).max(row_h);
-    egui::ScrollArea::vertical().id_salt("import-screen-grid").max_height(height).auto_shrink([false, false]).show_viewport(ui, |ui, viewport| {
-        let (area, _) = ui.allocate_exact_size(vec2(avail, rows as f32 * row_h), Sense::hover());
-        register(ui.ctx(), "import:grid", area.intersect(ui.clip_rect()));
-        let mut visible = std::collections::BTreeSet::new();
-        for (k, i) in shown.iter().enumerate() {
-            let (c, r) = (k % cols, k / cols);
-            let local = Rect::from_min_size(pos2(c as f32 * (CELL + 6.0), r as f32 * row_h), vec2(CELL, CELL + 20.0));
-            if !local.intersects(viewport.expand(CELL)) {
-                continue;
+    egui::ScrollArea::vertical().id_salt("import-screen-grid").max_height(height).auto_shrink([false, false]).show_viewport_following(
+        ui,
+        |ui, viewport| {
+            let (area, _) = ui.allocate_exact_size(vec2(avail, rows as f32 * row_h), Sense::hover());
+            register(ui.ctx(), "import:grid", area.intersect(ui.clip_rect()));
+            let mut visible = std::collections::BTreeSet::new();
+            for (k, i) in shown.iter().enumerate() {
+                let (c, r) = (k % cols, k / cols);
+                let local = Rect::from_min_size(pos2(c as f32 * (CELL + 6.0), r as f32 * row_h), vec2(CELL, CELL + 20.0));
+                if !local.intersects(viewport.expand(CELL)) {
+                    continue;
+                }
+                visible.insert(*i as u32);
+                crate::import::candidate_cell(app, ui, d, *i, local.translate(area.min.to_vec2()));
             }
-            visible.insert(*i as u32);
-            crate::import::candidate_cell(app, ui, d, *i, local.translate(area.min.to_vec2()));
-        }
-        // thumbnails scrolled past aren't made, and the background reads wait for those on screen
-        app.renderer.keep_imports(&visible);
-        let waiting = visible.iter().any(|i| app.renderer.is_pending(crate::render::Slot::Import(*i)));
-        crate::import_check::hold(app, waiting);
-    });
+            // thumbnails scrolled past aren't made, and the background reads wait for those on screen
+            app.renderer.keep_imports(&visible);
+            let waiting = visible.iter().any(|i| app.renderer.is_pending(crate::render::Slot::Import(*i)));
+            crate::import_check::hold(app, waiting);
+        },
+    );
 }
 
 /// What the background check of the files is doing, for the line above the grid.
@@ -443,9 +447,12 @@ fn options_column(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog, bes
     let skips = !d.immich && !d.import_duplicates && crate::import_check::progress(app).is_some_and(|p| !p.finished);
     if beside {
         let room = ui.available_height() - button_h - 12.0 - if skips { 34.0 } else { 0.0 };
-        egui::ScrollArea::vertical().id_salt("import-screen-options").max_height(room.max(80.0)).auto_shrink([false, false]).show(ui, |ui| {
-            body(app, ui, d);
-        });
+        egui::ScrollArea::vertical().id_salt("import-screen-options").max_height(room.max(80.0)).auto_shrink([false, false]).show_following(
+            ui,
+            |ui| {
+                body(app, ui, d);
+            },
+        );
     } else if !d.immich {
         body(app, ui, d);
     }
@@ -738,9 +745,9 @@ pub(crate) fn how_rows(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog
     let r = note(
         ui,
         egui::RichText::new(crate::i18n::tr(match (d.copy, d.move_files) {
-            (true, false) => "The files are copied; the originals are left as they are.",
-            (true, true) => "Each original is removed from the source only after its copy is verified.",
-            _ => "The catalog uses the files where they are; nothing is copied or moved.",
+            (true, false) => lcc_brand::msgid("The files are copied; the originals are left as they are."),
+            (true, true) => lcc_brand::msgid("Each original is removed from the source only after its copy is verified."),
+            _ => lcc_brand::msgid("The catalog uses the files where they are; nothing is copied or moved."),
         }))
         .color(if d.copy && d.move_files { t.caution } else { t.text_dim })
         .small(),
@@ -797,7 +804,7 @@ pub(crate) fn how_rows(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog
                 register(ui.ctx(), "field:importSubfolder", r.rect);
             });
             if let Some(e) = lcc_engine::import::subfolder_error(&d.subfolder) {
-                note(ui, egui::RichText::new(e).color(t.caution));
+                note(ui, egui::RichText::new(crate::command_error::in_language(&e)).color(t.caution));
             }
         }
         form_row(ui, "Folders", |ui| {
@@ -839,7 +846,7 @@ pub(crate) fn how_rows(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog
             }
             match lcc_engine::rename::folder_template_error(&d.folder_template) {
                 Some(e) => {
-                    note(ui, egui::RichText::new(e).color(t.caution));
+                    note(ui, egui::RichText::new(crate::command_error::in_language(&e)).color(t.caution));
                 }
                 None => crate::import::unknown_tags_warning(ui, &d.folder_template, TemplateKind::Rename),
             }

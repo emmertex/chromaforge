@@ -431,6 +431,14 @@ pub fn poll_run(app: &mut LccApp, ctx: &egui::Context) {
         parts.insert(0, crate::i18n::tr("Stopped").to_string());
     }
     parts.extend(warned);
+    // (left as conflicts: the folder is not "up to date" while their sidecars say something else)
+    let conflicts = r.conflicts.as_ref().map_or(0, Vec::len);
+    if conflicts > 0 {
+        parts.push(crate::i18n::tr_format!(
+            "XMP sidecars that say something other than the catalog: {count}. Those photos are marked as metadata conflicts.",
+            count = conflicts
+        ));
+    }
     if let Some(e) = not_saved.first() {
         parts.push(format!("{}: {e}", crate::i18n::tr("Not saved")));
     }

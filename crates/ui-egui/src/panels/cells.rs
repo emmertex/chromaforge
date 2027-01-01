@@ -512,7 +512,7 @@ mod tests {
         file.set_modified(UNIX_EPOCH + Duration::from_secs_f64(1_700_000_000.75)).unwrap();
         drop(file);
         let engine = SidecarStat::at(&sidecar);
-        assert_eq!(engine, Some(SidecarStat { mtime: 1_700_000_000, size: 12 }));
+        assert_eq!(engine, Some(SidecarStat { mtime: 1_700_000_000, size: 12, nanos: 750_000_000 }));
         assert_eq!(stat_of(&original.to_string_lossy(), lcc_engine::sidecar::SidecarNaming::Stem), engine);
         // no sidecar: no look, on both sides
         std::fs::remove_file(&sidecar).unwrap();

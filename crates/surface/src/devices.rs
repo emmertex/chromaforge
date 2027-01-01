@@ -97,7 +97,7 @@ pub fn group_of(id: &str) -> PageGroup {
     match find_control(id) {
         Some(c) => c.group,
         // a MIDI controller's knobs and faders page with the dials, its notes with the keys
-        None if id.starts_with("midi.cc.") || id.starts_with("midi.pb.") => PageGroup::Dials,
+        None if matches!(crate::midi::parse_id(id), Some(("cc" | "pb" | "nrpn", _, _))) => PageGroup::Dials,
         None if id.starts_with("dial") || id.starts_with("roller") || id.starts_with("enc") || id.starts_with("knob") => PageGroup::Dials,
         None => PageGroup::Keys,
     }
@@ -138,5 +138,11 @@ mod tests {
         assert!(!is_encoder("midi.cc.1.16"), "a CC's binding says whether it turns or presses");
         assert!(is_encoder("dial") && is_encoder("roller") && is_encoder("knob.3"));
         assert!(!is_encoder("key.1") && !is_encoder("pad.1"));
+    }
+
+    #[test]
+    fn nrpn_knobs_page_with_the_dials() {
+        assert_eq!(group_of("midi.nrpn.1.258"), PageGroup::Dials);
+        assert!(!is_encoder("midi.nrpn.1.258"), "what it does is its binding's to say");
     }
 }

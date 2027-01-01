@@ -9,6 +9,8 @@
 
 - **Flags:** `--library DIR` (persistent library; `catalog.lock` prevents sharing with open desktop app — use `--connect` instead; with `--demo`, seeds demo photos), `--demo` (procedural demo library), `--compact` (helpers only, omits `cmd_*` tools).
 - **Connect transport:** Connects lazily on first call and reconnects on restart. Retries once only if request never reached app (send error or idle-close notice); mid-reply drops/malformed/oversized (> 64 MiB) replies close socket and fail with `"the outcome is unknown"` without retry. Idless `ok: false` pre-dispatch refusals trigger reconnect on next call.
+- **Leaving:** headless, a quality scan, Assisted Culling or burst-stacking run still going when the server ends is cancelled first, so what it measured is written (a stopped stacking run changes no stacks).
+- **Stdio:** a request line holds at most 16 MiB; a longer line, or one that is not UTF-8, gets a JSON-RPC error with a `null` id and the session goes on. Calls run one at a time, in order; `notifications/cancelled` also withdraws a call still waiting (it is not run and gets no reply). While a call runs stdin is read only so far ahead; during an export, requests beyond 1024 waiting lines or 32 MiB are refused with error `-32000` and can be sent again. A client has to read its replies: unread ones hold back further requests.
 
 ## Client wiring
 
@@ -48,7 +50,7 @@ All tools include title + all 4 MCP hints. `export`, `render_photo`, `screenshot
 | Helper | Semantics |
 |---|---|
 | `list_commands {filter?}` / `run_command {command, params?}` | List or run any command by ID |
-| `import {paths, album?, mode?, destination?, organize?, rename?}` | Recursive scan; validates all `paths` up front (non-string fails with `paths[i]`). `mode: "copy"\|"move"` (`destination` default `Originals/`; `move` removes source+XMP only after verified copy/catalog, reports `moved`/`kept`, undo leaves files). `organize`: `date` (`YYYY/YYYY-MM-DD`), `month`, `flat`, or template e.g. `{date:%Y}/{date:%Y%m%d}`. `rename` tags via `photo.renameTokens`. |
+| `import {paths, album?, mode?, destination?, organize?, rename?}` | Recursive scan; validates all `paths` up front (non-string fails with `paths[i]`). With `--connect`, a file list too long for one control request (4 MiB) is sent as the given folders for the app to scan; that many files named one by one are refused, not sent. `mode: "copy"\|"move"` (`destination` default `Originals/`; `move` removes source+XMP only after verified copy/catalog, reports `moved`/`kept`, undo leaves files). `organize`: `date` (`YYYY/YYYY-MM-DD`), `month`, `flat`, or template e.g. `{date:%Y}/{date:%Y%m%d}`. `rename` tags via `photo.renameTokens`. |
 | `query_photos {filter?, sort?, offset?, limit?}` | Query current view or `Filter` |
 | `select_photos {ids, active?, mode?}` | All IDs + `active` must exist (else tool error, selection unchanged) |
 | `list_controls {section?}` / `get_develop {id?}` | Slider specs/values; full develop JSON incl. `process` ([process-versions.md](process-versions.md)) |
@@ -96,8 +98,9 @@ All tools include title + all 4 MCP hints. `export`, `render_photo`, `screenshot
 ← {"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"image","data":"iVBORw0…","mimeType":"image/png"},{"type":"text","text":"{\"id\":21,\"width\":512,\"height\":768}"}],"isError":false}}
 ```
 
-- Typed errors (`cancelled`, `modelMissing`, `resourceLimit`, `needsConfirmation`, `libraryTorn`; `docs/control-protocol.md` → Error replies) also set `structuredContent: {error, errorKind, errorData?}`; `command_batch` step results and `chromaforge-cli run` output lines carry `errorKind`/`errorData` beside `error`. Other errors are the message alone.
+- Typed errors (`cancelled`, `modelMissing`, `resourceLimit`, `needsConfirmation`, `importStopped`, `libraryTorn`; `docs/control-protocol.md` → Error replies) also set `structuredContent: {error, errorKind, errorData?}`; `command_batch` step results and `chromaforge-cli run` output lines carry `errorKind`/`errorData` beside `error`. Other errors are the message alone.
 - A large print, `print.render` or contact sheet returns `needsConfirmation`: call it again with `confirmReview` set to the returned `errorData`. A `resourceLimit` whose `advice` holds `useDisk` can be run again with `spill: true`.
+- A catalog import's `needsConfirmation` has a `question` in its `errorData` (`docs/control-protocol.md` → Error replies). Taking an unfinished import back or giving it up is a person's decision: `library.startOverImport`, `library.forgetImport` and `onInterrupted: "startOver"` are always refused over MCP, whatever the variables below say, and a played action refuses them too. That is a refusal of the commands: an agent that drives the window (`--connect`, with `click`, `press_key` or `pointer_gesture`) presses its buttons as a person does, those of the unfinished-import dialog included. Set `CHROMAFORGE_MCP_DENY=click,press_key,pointer_gesture` to rule that out.
 - Command errors → `isError: true` (incl. `--library` write errors: `"saved in memory but not written to disk: <reason>; the app will retry"`). JSON-RPC errors: `-32700` parse, `-32600` invalid request, `-32601` method not found, `-32602` invalid params, `-32002` resource not found.
 
 ## CLI one-shots & subcommands
@@ -127,11 +130,13 @@ chromaforge-cli calibrate --max 300 ~/Pictures/2026
 - **Delete from Disk:** `photo.deleteFromDisk {ids?, confirm, wait?}` trashes files + XMP sidecars in 1 undo step; requires `confirm: true`; refused headless without FS or on web. In the desktop app it (and `library.deleteRejected {files: "recycle"}`) answers `{background: true, files}` at once and moves the files on a cancellable activity row (`deleteFromDisk`), 50 per trash call; the photos leave when it ends. Pass `wait: true` for the full report (`deleted`, `trashed`, `kept`, `failed`, `cancelled`, `message`) in place. A second delete while one runs is refused.
 - **Headless export progress & cancellation:** Direct `export`, `command_run`/`run_command` `app.export`, and `cmd_app_export` emit strictly increasing photo-count notifications (≤ 10 Hz + final) when `_meta.progressToken` is set. `ping` runs at photo boundaries; `notifications/cancelled` (`params.requestId`) stops before next photo (`stopped: "cancelled"`, completed files kept & passed to export hooks, not Apple Photos). Batch failures record `{photo, file, error}` in `files` + `kept` and continue; single-photo failure = `isError`. Write/flush errors exit cleanly at next photo boundary. Use `Server::serve_stdio(stdout())` once per process or `Server::serve(input, output)` with caller-managed EOF. Connect mode & `command_batch` exports are synchronous without progress/cancellation.
 
+**Paid generative fill:** no tool or command sends to an online fill service, accepts its terms or saves its API key: that needs the user's own press in the app. The model on this computer works from tools.
+
 | Variable | Effect |
 |---|---|
-| `CHROMAFORGE_MCP_SAFE=1` | Refuses `export.addToPhotos`, `ui.clipboard`, `ui.dropFiles`, `app.quit`, `folder.move`, `app.jobMemoryOverride`, `app.printConfirmArea`, `clipboard`, `import` `move`, export `addToPhotos` |
+| `CHROMAFORGE_MCP_SAFE=1` | Refuses `export.addToPhotos`, `ui.clipboard`, `ui.dropFiles`, `app.quit`, `folder.move`, `app.jobMemoryOverride`, `app.printConfirmArea`, `photo.writeMetadataToImageFiles`, `photo.syncMetadataWithImageFiles`, `library.writePendingMetadata`, `clipboard`, `import` `move`, export `addToPhotos`, `genfill.plan` `previewPath` (unless `CHROMAFORGE_MCP_EXPORT_ROOT` is set) |
 | `CHROMAFORGE_MCP_DENY=a.b,c.*` | Refuses listed command IDs (exact / `prefix.*`) & tool names |
 | `CHROMAFORGE_MCP_ALLOW_TOOLS=x,y` | Allowlist for `tools/list` and `tools/call` |
-| `CHROMAFORGE_MCP_EXPORT_ROOT=DIR` | Forces export `path`/`dir` to resolve inside `DIR` (blocks `..`, symlinks out, `sameAsOriginal`; checked at export start) |
+| `CHROMAFORGE_MCP_EXPORT_ROOT=DIR` | Forces export `path`/`dir` and `genfill.plan` `previewPath` to resolve inside `DIR` (blocks `..`, symlinks out, `sameAsOriginal`; checked at export start) |
 
 Safe mode does not make a person confirm a large print. The `needsConfirmation` reply is a prompt for the agent to tell its user, not a lock: an agent that read the reply can send it back as `confirmReview`, with or without `CHROMAFORGE_MCP_SAFE=1`. Safe mode does refuse `app.printConfirmArea`, so an agent cannot raise the size at which a print asks. To keep large prints from an agent, refuse the print commands with `CHROMAFORGE_MCP_DENY` (for example `print.render,export.contactSheet,printui.print,printui.printOne,app.print,app.contactSheet`) or leave the printer to the person.

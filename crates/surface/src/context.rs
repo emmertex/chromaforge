@@ -1,5 +1,3 @@
-use serde::Serialize;
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AppState<'a> {
     pub dialog: Option<&'a str>,
@@ -8,17 +6,6 @@ pub struct AppState<'a> {
     pub section: Option<&'a str>,
     pub mask_selected: bool,
     pub tool: Option<&'a str>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
-pub struct Context {
-    pub key: String,
-}
-
-impl Context {
-    pub fn new(key: impl Into<String>) -> Context {
-        Context { key: key.into() }
-    }
 }
 
 pub fn context_key(s: &AppState) -> String {
@@ -60,12 +47,24 @@ pub const KNOWN: &[(&str, &str)] = &[
     ("default", "Anywhere"),
     ("library", "Library (grid)"),
     ("develop", "Edit"),
-    ("develop.light", "Edit: Light"),
-    ("develop.color", "Edit: Color"),
-    ("develop.effects", "Edit: Effects"),
+    // one for each section of the Edit panel
+    ("develop.custom", "Edit: Custom"),
+    ("develop.light", "Edit: Basic"),
+    ("develop.primaries", "Edit: Primaries"),
+    ("develop.hsl", "Edit: HSL Curves"),
+    ("develop.levels", "Edit: Levels"),
+    ("develop.toneEq", "Edit: Tone Equalizer"),
+    ("develop.curve", "Edit: Tone Curve"),
+    ("develop.mixer", "Edit: Color Mixer"),
+    ("develop.grading", "Edit: Color Grading"),
     ("develop.detail", "Edit: Detail"),
-    ("develop.optics", "Edit: Optics"),
-    ("develop.geometry", "Edit: Geometry"),
+    ("develop.retouch", "Edit: Retouch"),
+    ("develop.optics", "Edit: Lens Corrections"),
+    ("develop.lensBlur", "Edit: Lens Blur"),
+    ("develop.geometry", "Edit: Transform"),
+    ("develop.effects", "Edit: Effects"),
+    ("develop.calibration", "Edit: Calibration"),
+    ("develop.pluginFilters", "Edit: Plug-in Filters"),
     ("crop", "Crop & Rotate"),
     ("remove", "Remove"),
     ("redeye", "Red Eye"),
@@ -91,8 +90,8 @@ mod tests {
         assert_eq!(context_key(&s), "develop");
         assert_eq!(context_key(&AppState { library: true, ..s }), "library");
         assert_eq!(context_key(&AppState { dialog: Some("export"), library: true, ..s }), "dialog.export", "a dialog wins");
-        assert_eq!(context_key(&AppState { panel: Some("edit"), section: Some("color"), ..s }), "develop.color");
-        assert_eq!(context_key(&AppState { panel: Some("crop"), section: Some("color"), ..s }), "crop");
+        assert_eq!(context_key(&AppState { panel: Some("edit"), section: Some("mixer"), ..s }), "develop.mixer");
+        assert_eq!(context_key(&AppState { panel: Some("crop"), section: Some("mixer"), ..s }), "crop");
         assert_eq!(context_key(&AppState { panel: Some("masking"), ..s }), "masking");
         assert_eq!(context_key(&AppState { panel: Some("masking"), mask_selected: true, ..s }), "masking");
         assert_eq!(context_key(&AppState { panel: Some("masking"), mask_selected: true, tool: Some("brush"), ..s }), "masking.mask.brush");

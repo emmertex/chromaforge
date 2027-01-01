@@ -96,47 +96,6 @@ mod tests {
         v
     }
 
-    /// `defects::same_colour_offsets` as it was before the finders were shared: a hand-padded coordinate (8 periods) cast
-    /// to `usize`, radius 3, sorted by (squared distance, row, column).
-    fn legacy_defects_finder(cfa: &Cfa, px: usize, py: usize) -> Vec<(isize, isize)> {
-        let r = 3isize;
-        let (bw, bh) = (cfa.width as isize * 8, cfa.height as isize * 8);
-        let own = cfa.color_at(px, py);
-        let mut v: Vec<(isize, isize)> = Vec::new();
-        for dy in -r..=r {
-            for dx in -r..=r {
-                if (dx, dy) == (0, 0) {
-                    continue;
-                }
-                let (x, y) = ((px as isize + dx + bw) as usize, (py as isize + dy + bh) as usize);
-                if cfa.color_at(x, y) == own {
-                    v.push((dx, dy));
-                }
-            }
-        }
-        v.sort_by_key(|&(dx, dy)| (dx * dx + dy * dy, dy, dx));
-        v.truncate(MAX_NEIGHBOURS);
-        v
-    }
-
-    /// The shared finder at radius 3 gives, for every phase of every layout, exactly what `defects` computed before
-    /// (same offsets, same order). (At radius 2 it gave exactly what `hotpixel::phases` computed, until that call was
-    /// replaced by this finder; the hot-pixel pass's own tests now pin what it does with them.)
-    #[test]
-    fn the_shared_finder_reproduces_the_legacy_defects_finder_bit_for_bit() {
-        let mut compared = 0;
-        for (name, cfa) in layouts() {
-            for py in 0..cfa.height {
-                for px in 0..cfa.width {
-                    assert_eq!(same_colour_offsets(&cfa, px, py, 3), legacy_defects_finder(&cfa, px, py), "{name} ({px}, {py}) radius 3");
-                    compared += 1;
-                }
-            }
-        }
-        // 4 Bayer phases x 4 layouts + 36 X-Trans phases
-        assert_eq!(compared, 4 * 4 + 36);
-    }
-
     /// The windowed scan: scan order, any colour, the origin only when asked for, no cap; the same-colour finder is its
     /// sorted and capped form.
     #[test]
@@ -157,13 +116,14 @@ mod tests {
         // a radius of 2 reads 25 photosites: every colour's offsets together are the whole window
         let all: usize = (0..3).map(|c| colour_offsets(&cfa, 1, 0, c, 2, true).len()).sum();
         assert_eq!(all, 25);
-        // the finder is the same photosites, nearest first and capped, without the origin
-        for (px, py) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-            let own = cfa.color_at(px, py);
-            let mut scan = colour_offsets(&cfa, px, py, own, 3, false);
-            scan.sort_by_key(|&(dx, dy)| (dx * dx + dy * dy, dy, dx));
-            scan.truncate(MAX_NEIGHBOURS);
-            assert_eq!(same_colour_offsets(&cfa, px, py, 3), scan);
+        // the finder is the same photosites, nearest first and capped, without the origin, in every phase of every layout
+        for (name, cfa) in layouts() {
+            for (px, py) in (0..cfa.height).flat_map(|y| (0..cfa.width).map(move |x| (x, y))) {
+                let mut scan = colour_offsets(&cfa, px, py, cfa.color_at(px, py), 3, false);
+                scan.sort_by_key(|&(dx, dy)| (dx * dx + dy * dy, dy, dx));
+                scan.truncate(MAX_NEIGHBOURS);
+                assert_eq!(same_colour_offsets(&cfa, px, py, 3), scan, "{name} ({px}, {py})");
+            }
         }
     }
 

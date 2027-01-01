@@ -1,3 +1,4 @@
+use crate::widgets::FollowFocus as _;
 use egui::{Rect, Response, RichText, Ui, vec2};
 
 use crate::icons::Icon;
@@ -238,7 +239,7 @@ impl<'a> AlbumPicker<'a> {
                     }
                 });
             };
-            egui::ScrollArea::vertical().max_height(320.0).auto_shrink([false, true]).show(ui, |ui| {
+            egui::ScrollArea::vertical().max_height(320.0).auto_shrink([false, true]).show_following(ui, |ui| {
                 if state.query.trim().is_empty() {
                     for i in visible_tree(entries, &state.open) {
                         let Some(e) = entries.get(i) else { continue };

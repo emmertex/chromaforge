@@ -444,9 +444,14 @@ fn corpus_raws(n: usize) -> Vec<PathBuf> {
     if n == 0 {
         return vec![];
     }
-    let dir = std::env::var_os("SIL_CORPUS").map(PathBuf::from).unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/raw"));
-    let mut files = vec![];
-    collect_files(&dir, &mut files, 0);
+    let files = match std::env::var_os("SIL_CORPUS") {
+        Some(dir) => {
+            let mut files = vec![];
+            collect_files(Path::new(&dir), &mut files, 0);
+            files
+        }
+        None => lcc_testkit::corpus::files("raw"),
+    };
     let mut by_ext: std::collections::BTreeMap<String, (u64, PathBuf)> = Default::default();
     for f in files {
         let ext = f.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
@@ -786,7 +791,7 @@ fn sil_workflow() {
 
 /// Raws from the corpus (skipped without one): import, develop, export JPEG and DNG.
 #[test]
-fn sil_raw_workflow() {
+fn sil_raw_corpus_workflow() {
     if corpus_raws(1).is_empty() {
         lcc_testkit::skip!(Corpus, "no corpus raws (cargo xtask corpus --download, or SIL_CORPUS)");
         return;
@@ -992,53 +997,9 @@ fn sil_monkey() {
 }
 // ---------------------------------------------------------------- flat field
 
-/// A Bayer DNG of an even grey field seen through a lens's fall-off (about 1.3 EV to the corners), at `level` of
-/// white in the centre: a flat-field reference, or a photo of the same setup.
-fn diffuser_dng(level: f64, seed: u64) -> Vec<u8> {
-    use lcc_raw::{BlackLevel, Cfa, ColorData, DngWriteOptions, OpcodeLists, RawData, RawFormat, RawImage, Rect};
-    let (w, h) = (960usize, 640usize);
-    let falloff = |x: f64, y: f64| {
-        let (dx, dy) = (x / w as f64 - 0.5, (y / h as f64 - 0.5) * h as f64 / w as f64);
-        let d2 = (dx * dx + dy * dy) / (0.25 + 0.25 * (h as f64 / w as f64).powi(2));
-        1.1 * d2 * d2 + 0.25 * d2
-    };
-    let mut state = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-    let data = (0..w * h)
-        .map(|i| {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            let noise = ((state >> 40) as f64 / (1u64 << 24) as f64 - 0.5) * 0.004;
-            let v = level * (-falloff((i % w) as f64 + 0.5, (i / w) as f64 + 0.5)).exp2() + noise;
-            (v.clamp(0.0, 1.0) * 4000.0 + 64.0).min(4095.0) as u16
-        })
-        .collect();
-    let raw = RawImage {
-        format: RawFormat::Dng,
-        width: w,
-        height: h,
-        cpp: 1,
-        data: RawData::U16(data),
-        cfa: Cfa::bayer("RGGB"),
-        bits: 12,
-        black: BlackLevel::uniform(64.0),
-        white: vec![4095.0],
-        active_area: Rect::new(0, 0, w, h),
-        crop: Rect::new(0, 0, w, h),
-        orientation: lcc_geom::Orientation::Normal,
-        color: ColorData {
-            illuminant: [21, 0],
-            color_matrix: [Some(lcc_color::Mat3::IDENTITY), None],
-            as_shot_neutral: Some([1.0, 1.0, 1.0]),
-            ..Default::default()
-        },
-        wb_multipliers: None,
-        linearized: false,
-        pixel_aspect: 1.0,
-        opcodes: OpcodeLists::default(),
-        metadata: lcc_meta::Metadata { make: Some("Test".into()), model: Some("Flat Cam".into()), ..Default::default() },
-        lens_metadata: Default::default(),
-    };
-    lcc_raw::write_dng(&raw, &DngWriteOptions::default()).unwrap()
-}
+#[path = "support/flat_field.rs"]
+mod flat_field;
+use flat_field::diffuser_dng;
 
 /// Skin-tone uniformity on Point Color (completion plan 7.9): a sample picked on the photo, its three uniformity
 /// sliders set through the develop controls (a hostile value clamped, an unknown field refused), the same on a mask's

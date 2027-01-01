@@ -52,10 +52,11 @@ impl TargetSpec {
 
     pub fn value_at(&self, p: f64) -> f64 {
         let p = if p.is_finite() { p.clamp(0.0, 1.0) } else { 0.0 };
-        let v = match controls::find(&self.id) {
-            Some(spec) => spec.value_at(p),
-            None => self.min + p * (self.max - self.min),
-        };
+        // a develop value lands on its own steps, as a slider drag does (Temp's 50, the Tone Equalizer's 0.05)
+        if let Some(spec) = controls::find(&self.id) {
+            return spec.snap(spec.value_at(p));
+        }
+        let v = self.min + p * (self.max - self.min);
         let scale = 10f64.powi(i32::from(self.decimals.min(6)));
         self.clamp((v * scale).round() / scale)
     }
@@ -116,7 +117,7 @@ const UI: &[Static] = &[
     st("ui.removeSize", "Remove Size", "Remove", 1.0, 250.0, 20.0, 1.0, 0),
     st("ui.removeFeather", "Remove Feather", "Remove", 0.0, 100.0, 50.0, 1.0, 0),
     st("ui.removeOpacity", "Remove Opacity", "Remove", 0.0, 100.0, 100.0, 1.0, 0),
-    st("ui.zoom", "Zoom", "View", 5.0, 800.0, 100.0, 1.0, 0),
+    st("ui.zoom", "Zoom", "View", 5.0, 1600.0, 100.0, 1.0, 0),
 ];
 
 fn from_static(s: &Static, kind: TargetKind) -> TargetSpec {
@@ -240,5 +241,16 @@ mod tests {
         assert_eq!(b.format(60.0), "60");
         assert_eq!(b.position(f64::INFINITY), (b.default - b.min) / (b.max - b.min));
         assert_eq!(b.max_delta(), 99.0);
+    }
+
+    #[test]
+    fn a_position_lands_on_the_values_own_steps() {
+        for t in all_targets().into_iter().filter(|t| t.kind == TargetKind::Develop) {
+            let Some(spec) = controls::find(&t.id) else { continue };
+            for i in 0..=200 {
+                let v = t.value_at(f64::from(i) / 200.0);
+                assert_eq!(v, spec.snap(v), "{} at {i}/200", t.id);
+            }
+        }
     }
 }

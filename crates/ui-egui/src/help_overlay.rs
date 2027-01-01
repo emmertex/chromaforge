@@ -1,3 +1,4 @@
+use crate::widgets::FollowFocus as _;
 use egui::{Align2, Color32, RichText, Sense, vec2};
 use serde_json::{Value, json};
 
@@ -106,25 +107,28 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             }
             ui.add_space(10.0);
         };
-        egui::ScrollArea::vertical().id_salt("module-help-scroll").auto_shrink([false, false]).max_height(ui.available_height()).show(ui, |ui| {
-            let n = 3usize;
-            let per = global.len().div_ceil(n).max(1);
-            ui.columns(n, |cols| {
-                if let Some(c) = cols.first_mut() {
-                    if own.is_empty() {
-                        c.label(RichText::new(tr("This module has no keys of its own.")).size(12.0).color(Color32::from_gray(160)));
-                        c.add_space(10.0);
-                    } else {
-                        section(c, "This Module", &own);
+        egui::ScrollArea::vertical().id_salt("module-help-scroll").auto_shrink([false, false]).max_height(ui.available_height()).show_following(
+            ui,
+            |ui| {
+                let n = 3usize;
+                let per = global.len().div_ceil(n).max(1);
+                ui.columns(n, |cols| {
+                    if let Some(c) = cols.first_mut() {
+                        if own.is_empty() {
+                            c.label(RichText::new(tr("This module has no keys of its own.")).size(12.0).color(Color32::from_gray(160)));
+                            c.add_space(10.0);
+                        } else {
+                            section(c, "This Module", &own);
+                        }
                     }
-                }
-                for (i, chunk) in global.chunks(per).enumerate() {
-                    if let Some(c) = cols.get_mut(i) {
-                        section(c, if i == 0 { "Everywhere" } else { " " }, chunk);
+                    for (i, chunk) in global.chunks(per).enumerate() {
+                        if let Some(c) = cols.get_mut(i) {
+                            section(c, if i == 0 { "Everywhere" } else { " " }, chunk);
+                        }
                     }
-                }
-            });
-        });
+                });
+            },
+        );
         if !fresh {
             let key = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. })));
             dismissed = veil.clicked() || key;

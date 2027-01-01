@@ -133,7 +133,9 @@ fn ipps_untrusted_then_trusted_by_fingerprint_and_on_first_use() {
     assert!(ipp::printer_info(&uri).is_ok());
     assert_eq!(ipp::trusted_certificates(), vec![(format!("localhost:{port}"), leaf_fingerprint())]);
     // a changed certificate is not trusted on "first use" again
-    ipp::set_trusted_certificates(&[(format!("localhost:{port}"), "00".repeat(32))]);
+    // a saved entry that can't be used is counted, not silently lost
+    let saved = [(format!("localhost:{port}"), "00".repeat(32)), ("other:631".to_string(), "12:34".to_string())];
+    assert_eq!(ipp::set_trusted_certificates(&saved), 1);
     assert!(matches!(ipp::printer_info(&uri), Err(PrintError::UntrustedCertificate { .. })));
     ipp::set_trust_on_first_use(false);
     ipp::set_trusted_certificates(&[]);
@@ -142,7 +144,7 @@ fn ipps_untrusted_then_trusted_by_fingerprint_and_on_first_use() {
     let pins = vec![leaf_fingerprint()];
     assert_eq!(ipp::printer_info_pinned(&uri, &pins).unwrap().name, "Test");
     let d = DriverOptions { media_type: Some("photographic-glossy".into()), ..Default::default() };
-    let t = ipp::JobTicket { user: "plug-in", name: "pinned", format: "image/jpeg", copies: 2, driver: &d };
+    let t = ipp::JobTicket { user: "plug-in", name: "pinned", format: "image/jpeg", copies: 2, driver: &d, media: None };
     let sent = crate::send::submit_document(&uri, &t, b"\xFF\xD8\xFF jpeg", &pins).unwrap();
     assert!(sent.job > 0 && sent.warnings.is_empty(), "{sent:?}");
     assert_eq!(ipp::job_state_pinned(&uri, "plug-in", sent.job, &pins).unwrap().state, ipp::JobState::COMPLETED);
@@ -162,7 +164,7 @@ fn ipps_untrusted_then_trusted_by_fingerprint_and_on_first_use() {
 fn ready_made_documents_are_submitted_as_they_are() {
     let printer = TestPrinter::start(TestPrinterConfig { formats: vec!["application/pdf".into()], ..TestPrinterConfig::default() }).unwrap();
     let d = DriverOptions { media_type: Some("canvas".into()), print_quality: Some(5), ..Default::default() };
-    let t = ipp::JobTicket { user: "u", name: "doc", format: "application/pdf", copies: 5000, driver: &d };
+    let t = ipp::JobTicket { user: "u", name: "doc", format: "application/pdf", copies: 5000, driver: &d, media: None };
     let sent = crate::send::submit_document(printer.uri(), &t, b"%PDF-1.7 x", &[]).unwrap();
     assert!(sent.warnings.iter().any(|w| w.contains("canvas")), "{sent:?}");
     let j = &printer.jobs()[0];
@@ -246,7 +248,8 @@ fn driver_options_survive_settings_round_trip_and_hostile_keywords_are_dropped()
     // a job with a keyword containing a line break or a space is not sent that keyword
     let printer = TestPrinter::start(TestPrinterConfig::default()).unwrap();
     let d = DriverOptions { media_type: Some("bad\r\nkey".into()), sides: Some("one sided".into()), print_quality: Some(42), ..Default::default() };
-    ipp::print_job_with(printer.uri(), "t", "j", "application/pdf", 1, &d, b"%PDF").unwrap();
+    let t = ipp::JobTicket { user: "t", name: "j", format: "application/pdf", copies: 1, driver: &d, media: None };
+    ipp::print_job_pinned(printer.uri(), &t, b"%PDF".to_vec(), &[]).unwrap();
     let j = &printer.jobs()[0];
     assert_eq!((j.media_type.clone(), j.sides.clone(), j.print_quality), (None, None, None));
 }

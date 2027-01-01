@@ -1,5 +1,9 @@
 //! The filter manifest (`pc_manifest`) and parameter schema (ported from the PhotoCraft plug-in host).
 
+pub use lcc_pluginkit::picture::{Header, MAX_PICTURE_BYTES};
+use lcc_pluginkit::picture::{dropped_pictures, svg_document};
+use lcc_pluginkit::text::printable;
+pub use lcc_pluginkit::text::{humanise, valid_id};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -128,7 +132,7 @@ pub struct Manifest {
     #[serde(skip)]
     pub remember: Vec<String>,
     /// Header picture at the top of the filter's controls (`"header": "<svg…>"` or `{"dark", "light"}`).
-    /// Read by [`Manifest::parse`]; anything but an SVG document of at most [`MAX_HEADER_BYTES`] is
+    /// Read by [`Manifest::parse`]; anything but an SVG document of at most [`MAX_PICTURE_BYTES`] is
     /// dropped.
     #[serde(skip)]
     pub header: Option<Header>,
@@ -144,7 +148,7 @@ pub struct Manifest {
     #[serde(skip)]
     pub shortcut: Option<String>,
     /// Optional square SVG icon, drawn on the host's own background. Read by [`Manifest::parse`];
-    /// anything but an SVG document of at most [`MAX_HEADER_BYTES`] is dropped.
+    /// anything but an SVG document of at most [`MAX_PICTURE_BYTES`] is dropped.
     #[serde(skip)]
     pub icon: Option<String>,
     /// Where the filter comes from (`homepage`, `repository`, `changelog`, `license`; ABI v1.1). Read
@@ -155,6 +159,12 @@ pub struct Manifest {
     #[serde(skip)]
     pub dropped: Vec<String>,
 }
+
+/// Longest choice option, in bytes: what a develop setting (and a sidecar) holds as a parameter's text.
+pub const MAX_OPTION_BYTES: usize = 256;
+
+/// The parameter the host fills in itself on every call: the pixels' encoding.
+pub const ENCODING_PARAM: &str = "encoding";
 
 /// Most parameter sections a manifest may declare.
 pub const MAX_SECTIONS: usize = 16;
@@ -172,11 +182,10 @@ pub struct ParamSection {
 /// `v` as parameter sections, for a manifest with parameters `params`.
 fn param_sections(v: Option<&Value>, params: &[(String, ParamSpec)]) -> Vec<ParamSection> {
     let Some(list) = v.and_then(Value::as_array) else { return Vec::new() };
-    let printable = |l: &str| l.chars().count() <= 64 && l.chars().all(|c| !c.is_control() && !hidden_format(c)) && l.chars().any(visible);
     let mut placed: Vec<&str> = Vec::new();
     let mut out = Vec::new();
     for sec in list.iter().take(MAX_SECTIONS) {
-        let Some(label) = sec.get("label").and_then(Value::as_str).map(str::trim).filter(|l| printable(l)) else { continue };
+        let Some(label) = sec.get("label").and_then(Value::as_str).map(str::trim).filter(|l| printable(l, 64)) else { continue };
         let Some(names) = sec.get("params").and_then(Value::as_array) else { continue };
         let mut mine = Vec::new();
         for n in names.iter().filter_map(Value::as_str) {
@@ -191,38 +200,6 @@ fn param_sections(v: Option<&Value>, params: &[(String, ParamSpec)]) -> Vec<Para
         out.push(ParamSection { label: label.to_string(), params: mine, collapsed: sec.get("collapsed").and_then(Value::as_bool).unwrap_or(false) });
     }
     out
-}
-
-/// Largest header SVG kept (a logo drawn as paths is a few kilobytes).
-pub const MAX_HEADER_BYTES: usize = 24 * 1024;
-
-/// A filter's header picture: SVG documents for dark and light themes, at least one.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Header {
-    pub dark: Option<String>,
-    pub light: Option<String>,
-}
-
-/// `v` as an SVG document of at most [`MAX_HEADER_BYTES`], or `None`.
-fn svg_document(v: Option<&Value>) -> Option<String> {
-    let t = v?.as_str()?.trim();
-    (t.len() <= MAX_HEADER_BYTES && (t.starts_with("<svg") || t.starts_with("<?xml")) && t.contains("</svg>")).then(|| t.to_string())
-}
-
-impl Header {
-    fn parse(v: &Value) -> Option<Header> {
-        let h = match v {
-            Value::String(_) => Header { dark: svg_document(Some(v)), light: None },
-            _ => Header { dark: svg_document(v.get("dark")), light: svg_document(v.get("light")) },
-        };
-        (h.dark.is_some() || h.light.is_some()).then_some(h)
-    }
-
-    /// The picture for a dark (`true`) or light theme, falling back to the other one.
-    pub fn for_theme(&self, dark: bool) -> &str {
-        let (want, other) = if dark { (&self.dark, &self.light) } else { (&self.light, &self.dark) };
-        want.as_deref().or(other.as_deref()).unwrap_or_default()
-    }
 }
 
 /// The pipeline stage a filter asks for (see [`Manifest::stage`]).
@@ -274,8 +251,7 @@ pub const MAX_STATUS_CHARS: usize = 120;
 /// Anything else (another type, control or hidden formatting characters, too long, blank) is none.
 pub fn analysis_status(analysis: &Value) -> Option<&str> {
     let t = analysis.get(STATUS_KEY)?.as_str()?.trim();
-    let ok = t.chars().count() <= MAX_STATUS_CHARS && t.chars().all(|c| !c.is_control() && !hidden_format(c)) && t.chars().any(visible);
-    ok.then_some(t)
+    printable(t, MAX_STATUS_CHARS).then_some(t)
 }
 
 /// How the image is cut into bands (see [`Manifest::bands`]).
@@ -354,35 +330,6 @@ fn lenient_stage<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<
     })
 }
 
-/// Names in `dropped` each picture of `raw` (`icon`, `header`, or a header's `dark` / `light`) that
-/// is present but not an SVG document of at most [`MAX_HEADER_BYTES`].
-fn dropped_pictures(raw: &Value, dropped: &mut Vec<String>) {
-    let why = "not an SVG document of at most {} KiB";
-    let why = why.replace("{}", &(MAX_HEADER_BYTES / 1024).to_string());
-    if raw.get("icon").is_some_and(|v| !v.is_null() && svg_document(Some(v)).is_none()) {
-        dropped.push(format!("icon: {why}"));
-    }
-    match raw.get("header") {
-        None | Some(Value::Null) => {}
-        Some(h @ Value::String(_)) => {
-            if svg_document(Some(h)).is_none() {
-                dropped.push(format!("header: {why}"));
-            }
-        }
-        Some(h) => {
-            let named = ["dark", "light"].into_iter().filter_map(|k| h.get(k).map(|v| (k, v))).collect::<Vec<_>>();
-            if named.is_empty() {
-                dropped.push("header: neither `dark` nor `light` given".to_string());
-            }
-            for (k, v) in named {
-                if svg_document(Some(v)).is_none() {
-                    dropped.push(format!("header.{k}: {why}"));
-                }
-            }
-        }
-    }
-}
-
 impl Manifest {
     /// Parses and validates manifest JSON.
     pub fn parse(bytes: &[u8]) -> Result<Manifest> {
@@ -408,20 +355,14 @@ impl Manifest {
             }
             keep
         });
-        man.shortcut = raw
-            .get("shortcut")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|t| !t.is_empty() && t.chars().count() <= 32 && t.chars().all(|c| !c.is_control() && !hidden_format(c)) && t.chars().any(visible))
-            .map(str::to_string);
+        man.shortcut = raw.get("shortcut").and_then(Value::as_str).map(str::trim).filter(|t| printable(t, 32)).map(str::to_string);
         if let Some(ps) = raw.get("params").and_then(Value::as_object) {
             man.labels = man
                 .params
                 .iter()
                 .filter_map(|(k, _)| {
                     let l = ps.get(k)?.get("label")?.as_str()?.trim();
-                    let ok = l.chars().count() <= 64 && l.chars().all(|c| !c.is_control() && !hidden_format(c)) && l.chars().any(visible);
-                    ok.then(|| (k.clone(), l.to_string()))
+                    printable(l, 64).then(|| (k.clone(), l.to_string()))
                 })
                 .collect();
             man.groups = man
@@ -431,10 +372,8 @@ impl Manifest {
                     let ParamSpec::Choice { options, .. } = spec else { return None };
                     let names: Vec<String> =
                         ps.get(k)?.get("groups")?.as_array()?.iter().map(|g| g.as_str().map(|s| s.trim().to_string())).collect::<Option<_>>()?;
-                    let printable = |g: &String| {
-                        g.is_empty() || (g.chars().count() <= 64 && g.chars().all(|c| !c.is_control() && !hidden_format(c)) && g.chars().any(visible))
-                    };
-                    (names.len() == options.len() && names.iter().all(printable) && names.iter().any(|g| !g.is_empty())).then(|| (k.clone(), names))
+                    let shows = |g: &String| g.is_empty() || printable(g, 64);
+                    (names.len() == options.len() && names.iter().all(shows) && names.iter().any(|g| !g.is_empty())).then(|| (k.clone(), names))
                 })
                 .collect();
             man.remember = man
@@ -452,8 +391,7 @@ impl Manifest {
             return Err(Error::Manifest(format!("invalid id {:?}: use 1-64 characters from A-Z a-z 0-9 . _ -", self.id)));
         }
         let name = self.name.trim();
-        let printable = name.chars().all(|c| !c.is_control() && !hidden_format(c)) && name.chars().any(visible);
-        if !printable || name.chars().count() > 64 {
+        if !printable(name, 64) {
             return Err(Error::Manifest("`name` must be 1-64 printable characters".into()));
         }
         if self.version.len() > 32 || self.description.len() > 1024 || self.author.len() > 128 {
@@ -472,8 +410,13 @@ impl Manifest {
                 }
                 ParamSpec::Int { min, max, .. } if min > max => return Err(Error::Manifest(format!("parameter `{k}`: bad range"))),
                 ParamSpec::Choice { options, default } => {
-                    if options.is_empty() || options.len() > 64 || options.iter().any(|o| o.is_empty() || o.contains(['|', '"'])) {
-                        return Err(Error::Manifest(format!("parameter `{k}`: choices must be 1-64 non-empty strings without | or \"")));
+                    if options.is_empty()
+                        || options.len() > 64
+                        || options.iter().any(|o| o.is_empty() || o.len() > MAX_OPTION_BYTES || o.contains(['|', '"']))
+                    {
+                        return Err(Error::Manifest(format!(
+                            "parameter `{k}`: choices must be 1-64 strings of 1 to {MAX_OPTION_BYTES} bytes without | or \""
+                        )));
                     }
                     if default.as_ref().is_some_and(|d| !options.contains(d)) {
                         return Err(Error::Manifest(format!("parameter `{k}`: default is not one of the options")));
@@ -584,6 +527,9 @@ fn ordered_params<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result
         fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> std::result::Result<Self::Value, A::Error> {
             let mut out = Vec::new();
             while let Some((k, v)) = map.next_entry::<String, ParamSpec>()? {
+                if out.iter().any(|(name, _)| *name == k) {
+                    return Err(serde::de::Error::custom(format!("parameter `{k}` is declared twice")));
+                }
                 if out.len() >= MAX_PARAMS {
                     return Err(serde::de::Error::custom(format!("too many parameters (limit {MAX_PARAMS})")));
                 }
@@ -604,111 +550,11 @@ fn params_as_object<S: serde::Serializer>(p: &[(String, ParamSpec)], s: S) -> st
     m.end()
 }
 
-/// A parameter name as a label: words split at `_` and lower→upper case changes, the first capitalised.
-pub fn humanise(key: &str) -> String {
-    let mut words: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    let mut prev_lower = false;
-    for c in key.chars() {
-        if c == '_' || c == '-' || c == ' ' {
-            if !cur.is_empty() {
-                words.push(std::mem::take(&mut cur));
-            }
-            prev_lower = false;
-            continue;
-        }
-        if c.is_uppercase() && prev_lower && !cur.is_empty() {
-            words.push(std::mem::take(&mut cur));
-        }
-        prev_lower = c.is_lowercase() || c.is_ascii_digit();
-        cur.push(c);
-    }
-    if !cur.is_empty() {
-        words.push(cur);
-    }
-    let mut out = String::new();
-    for (i, w) in words.iter().enumerate() {
-        if i > 0 {
-            out.push(' ');
-        }
-        // keep acronyms (`ISO`); lower-case the rest after the first word
-        let lowered = if w.chars().all(|c| !c.is_lowercase()) && w.chars().count() > 1 { w.clone() } else { w.to_lowercase() };
-        if i == 0 {
-            let mut cs = lowered.chars();
-            if let Some(f) = cs.next() {
-                out.extend(f.to_uppercase());
-                out.push_str(cs.as_str());
-            }
-        } else {
-            out.push_str(&lowered);
-        }
-    }
-    if out.is_empty() { key.to_string() } else { out }
-}
-
-/// `[A-Za-z0-9._-]{1,64}`.
-pub fn valid_id(id: &str) -> bool {
-    (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-}
-
-/// The Unicode format characters (general category Cf, Unicode 15.1). Most draw nothing, and the bidi
-/// controls among them (U+061C, U+200E-200F, U+202A-202E, U+2066-2069) reorder surrounding text.
-const FORMAT: &[(char, char)] = &[
-    ('\u{AD}', '\u{AD}'),
-    ('\u{600}', '\u{605}'),
-    ('\u{61C}', '\u{61C}'),
-    ('\u{6DD}', '\u{6DD}'),
-    ('\u{70F}', '\u{70F}'),
-    ('\u{890}', '\u{891}'),
-    ('\u{8E2}', '\u{8E2}'),
-    ('\u{180E}', '\u{180E}'),
-    ('\u{200B}', '\u{200F}'),
-    ('\u{202A}', '\u{202E}'),
-    ('\u{2060}', '\u{2064}'),
-    ('\u{2066}', '\u{206F}'),
-    ('\u{FEFF}', '\u{FEFF}'),
-    ('\u{FFF9}', '\u{FFFB}'),
-    ('\u{110BD}', '\u{110BD}'),
-    ('\u{110CD}', '\u{110CD}'),
-    ('\u{13430}', '\u{1343F}'),
-    ('\u{1BCA0}', '\u{1BCA3}'),
-    ('\u{1D173}', '\u{1D17A}'),
-    ('\u{E0001}', '\u{E0001}'),
-    ('\u{E0020}', '\u{E007F}'),
-];
-
-/// Default-ignorable characters outside Cf (fillers, variation selectors): allowed in a name, but
-/// they draw nothing on their own.
-const BLANK: &[(char, char)] = &[
-    ('\u{34F}', '\u{34F}'),
-    ('\u{115F}', '\u{1160}'),
-    ('\u{17B4}', '\u{17B5}'),
-    ('\u{180B}', '\u{180D}'),
-    ('\u{180F}', '\u{180F}'),
-    ('\u{3164}', '\u{3164}'),
-    ('\u{FE00}', '\u{FE0F}'),
-    ('\u{FFA0}', '\u{FFA0}'),
-    ('\u{E0100}', '\u{E01EF}'),
-];
-
-fn in_ranges(c: char, ranges: &[(char, char)]) -> bool {
-    ranges.iter().any(|&(lo, hi)| (lo..=hi).contains(&c))
-}
-
-/// A format character a label must not carry: it hides in the label or reorders it. The zero-width
-/// non-joiner and joiner stay allowed: Persian, Indic scripts and emoji sequences need them, and they
-/// cannot reorder text.
-fn hidden_format(c: char) -> bool {
-    !matches!(c, '\u{200C}' | '\u{200D}') && in_ranges(c, FORMAT)
-}
-
-/// A character that draws something on its own.
-fn visible(c: char) -> bool {
-    !c.is_whitespace() && !c.is_control() && !in_ranges(c, FORMAT) && !in_ranges(c, BLANK)
-}
-
 fn valid_key(k: &str) -> bool {
-    (1..=64).contains(&k.len()) && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') && !k.starts_with('_') && k != "id" && k != "layer"
+    (1..=64).contains(&k.len())
+        && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !k.starts_with('_')
+        && !matches!(k, "id" | "layer" | ENCODING_PARAM)
 }
 
 #[cfg(test)]
@@ -792,7 +638,7 @@ mod tests {
             let m = Manifest::parse(with(&format!(",{bad}")).as_bytes()).unwrap();
             assert!(m.icon.is_none() && m.header.is_none(), "{bad}");
         }
-        let huge = format!("<svg>{}</svg>", "x".repeat(MAX_HEADER_BYTES));
+        let huge = format!("<svg>{}</svg>", "x".repeat(MAX_PICTURE_BYTES));
         assert!(Manifest::parse(with(&format!(r#","icon":"{huge}""#)).as_bytes()).unwrap().icon.is_none());
     }
 
@@ -939,6 +785,116 @@ mod tests {
         }
         assert!(Manifest::parse(&[0xff, 0xfe]).is_err());
         assert!(Manifest::parse(&vec![b' '; MAX_MANIFEST_BYTES + 1]).is_err());
+    }
+
+    /// A minimal manifest with `extra` members (each starting with a comma).
+    fn with(extra: &str) -> Result<Manifest> {
+        Manifest::parse(format!(r#"{{"id":"a.b","name":"A","kind":"filter"{extra}}}"#).as_bytes())
+    }
+
+    #[test]
+    fn param_overlap_and_choice_limits_hold_at_the_cap_and_one_over() {
+        let params = |n: usize| {
+            let list: Vec<String> = (0..n).map(|i| format!(r#""p{i}":{{"type":"bool"}}"#)).collect();
+            format!(r#","params":{{{}}}"#, list.join(","))
+        };
+        assert_eq!(with(&params(MAX_PARAMS)).unwrap().params.len(), 64);
+        assert!(with(&params(MAX_PARAMS + 1)).is_err(), "65 parameters");
+
+        assert_eq!(with(r#","overlap":256"#).unwrap().overlap, MAX_OVERLAP);
+        assert!(with(r#","overlap":257"#).is_err());
+
+        let choice = |options: &[String]| with(&format!(r#","params":{{"c":{{"type":"choice","options":{}}}}}"#, json!(options)));
+        let numbered = |n: usize| (0..n).map(|i| i.to_string()).collect::<Vec<_>>();
+        choice(&numbered(64)).expect("64 options");
+        assert!(choice(&numbered(65)).is_err(), "65 options");
+        assert!(choice(&[]).is_err(), "no option");
+        for bad in ["", "a|b", "a\"b"] {
+            assert!(choice(&["ok".into(), bad.into()]).is_err(), "option {bad:?}");
+        }
+    }
+
+    #[test]
+    fn parameter_names_the_host_uses_are_refused() {
+        let named = |key: &str| with(&format!(r#","params":{{"{key}":{{"type":"bool"}}}}"#));
+        for reserved in ["id", "layer", "_image", "_analysis", "_"] {
+            assert!(named(reserved).is_err(), "{reserved}");
+        }
+        for free in ["ids", "layers", "Id", "a_"] {
+            assert!(named(free).is_ok(), "{free}");
+        }
+    }
+
+    #[test]
+    fn a_choice_option_is_held_to_the_length_a_setting_keeps() {
+        let option = |n: usize| with(&format!(r#","params":{{"c":{{"type":"choice","options":["a","{}"]}}}}"#, "x".repeat(n)));
+        option(256).expect("256 bytes");
+        assert!(option(257).is_err(), "257 bytes");
+    }
+
+    #[test]
+    fn a_parameter_declared_twice_is_refused() {
+        let e = with(r#","params":{"a":{"type":"bool"},"b":{"type":"bool"},"a":{"type":"int"}}"#).expect_err("twice");
+        assert!(e.to_string().contains("declared twice"), "{e}");
+    }
+
+    #[test]
+    fn the_encoding_parameter_is_the_hosts() {
+        assert!(with(r#","params":{"encoding":{"type":"choice","options":["a"]}}"#).is_err());
+        assert!(with(r#","params":{"Encoding":{"type":"bool"},"encodings":{"type":"bool"}}"#).is_ok());
+    }
+
+    /// The text limits are inclusive: at the limit is kept, one over is dropped or refused.
+    #[test]
+    fn section_shortcut_label_and_group_limits_hold_at_the_cap_and_one_over() {
+        let parse = |extra: &str| with(extra).unwrap();
+        let text = |n: usize| "é".repeat(n);
+        let params = r#","params":{"c":{"type":"choice","options":["a"]}}"#;
+        let section = |label: &str| parse(&format!(r#"{params},"sections":[{{"label":"{label}","params":["c"]}}]"#)).sections.len();
+        assert_eq!((section(&text(64)), section(&text(65))), (1, 0), "section label");
+
+        let names: Vec<String> = (0..=MAX_SECTIONS).map(|i| format!("p{i}")).collect();
+        let sections = |n: usize| {
+            let declared: Vec<String> = names.iter().map(|k| format!(r#""{k}":{{"type":"bool"}}"#)).collect();
+            let listed: Vec<String> = names.iter().take(n).map(|k| format!(r#"{{"label":"{k}","params":["{k}"]}}"#)).collect();
+            parse(&format!(r#","params":{{{}}},"sections":[{}]"#, declared.join(","), listed.join(","))).sections.len()
+        };
+        assert_eq!((sections(16), sections(17)), (16, 16), "sections");
+
+        let shortcut = |n: usize| parse(&format!(r#","shortcut":"{}""#, text(n))).shortcut.is_some();
+        assert_eq!((shortcut(32), shortcut(33)), (true, false), "shortcut");
+
+        let label = |n: usize| parse(&format!(r#","params":{{"c":{{"type":"bool","label":"{}"}}}}"#, text(n))).labels.len();
+        assert_eq!((label(64), label(65)), (1, 0), "label");
+
+        let group = |n: usize| parse(&format!(r#","params":{{"c":{{"type":"choice","options":["a"],"groups":["{}"]}}}}"#, text(n))).groups.len();
+        assert_eq!((group(64), group(65)), (1, 0), "group");
+
+        let header = |n: usize| {
+            let svg = format!("<svg>{}</svg>", "x".repeat(n - 11));
+            let m = parse(&format!(r#","header":"{svg}","icon":"{svg}""#));
+            (m.header.is_some(), m.icon.is_some())
+        };
+        assert_eq!((header(24 * 1024), header(24 * 1024 + 1)), ((true, true), (false, false)), "pictures");
+    }
+
+    #[test]
+    fn version_description_and_author_limits_hold_at_the_cap_and_one_over() {
+        for (field, max) in [("version", 32), ("description", 1024), ("author", 128)] {
+            let of = |n: usize| with(&format!(r#","{field}":"{}""#, "x".repeat(n)));
+            of(max).unwrap_or_else(|e| panic!("{field} of {max}: {e}"));
+            assert!(of(max + 1).is_err(), "{field} of {}", max + 1);
+        }
+    }
+
+    #[test]
+    fn ids_and_parameter_names_hold_at_64_and_not_65() {
+        let id = |n: usize| Manifest::parse(format!(r#"{{"id":"{}","name":"A","kind":"filter"}}"#, "a".repeat(n)).as_bytes());
+        id(64).expect("an id of 64");
+        assert!(id(65).is_err() && id(0).is_err());
+        let key = |n: usize| with(&format!(r#","params":{{"{}":{{"type":"bool"}}}}"#, "k".repeat(n)));
+        key(64).expect("a name of 64");
+        assert!(key(65).is_err() && key(0).is_err());
     }
 
     fn with_name(name: &str) -> Result<Manifest> {

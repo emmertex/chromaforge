@@ -125,6 +125,66 @@ fn a_damaged_older_catalog_is_refused_before_anything_is_written() {
     }
 }
 
+/// A v3 snapshot whose header doesn't read can't be opened, so the failed open writes no copy into the library (and
+/// would write another at every try).
+#[test]
+fn a_v3_snapshot_that_does_not_read_is_refused_before_anything_is_copied() {
+    let s = Scratch::new("keep-v3-unread");
+    let snap = v3_library(&s);
+    for bad in [&snap[..snap.len() / 2], "{\"format\":\"lcc-catalog\",\"version\":\"3\"}", "", "not json"] {
+        std::fs::write(s.path().join(SNAPSHOT), bad).unwrap();
+        let e = open(s.path()).err().expect("refused");
+        assert!(matches!(e, CatalogError::Corrupt(_)), "{bad:?}: {e:?}");
+        assert!(kept(s.path(), "before-v").is_empty() && kept(s.path(), ".before-v").is_empty(), "{bad:?}: nothing copied");
+        assert_eq!(std::fs::read_to_string(s.path().join(SNAPSHOT)).unwrap(), bad, "the snapshot is left as it was");
+    }
+}
+
+/// A log that starts past its first change, with no snapshot before it, is only the newest changes of a library whose
+/// store is gone: an empty library is not made of it.
+#[test]
+fn a_log_with_no_start_and_no_snapshot_is_refused_and_left_as_it_was() {
+    let s = Scratch::new("keep-v3-no-start");
+    let mut c = Catalog::new();
+    let p = photo(&mut c, 0);
+    let line = format!("{}\n", crate::journal::encode_record(7, &Op::AddPhoto { photo: Box::new(p) }));
+    std::fs::write(s.path().join(LOG), &line).unwrap();
+    let e = open(s.path()).err().expect("refused");
+    assert!(matches!(e, CatalogError::Corrupt(_)), "{e:?}");
+    assert!(e.to_string().contains(DB_FILE), "it names what is missing: {e}");
+    assert!(!s.path().join(DB_FILE).exists() && !s.path().join(SNAPSHOT).exists(), "nothing was made");
+    assert!(kept(s.path(), "before-v").is_empty(), "nothing copied");
+    assert_eq!(std::fs::read_to_string(s.path().join(LOG)).unwrap(), line);
+    // an import reads no more of it than an open does
+    let e = crate::transfer::load_readonly(s.path()).expect_err("refused");
+    assert!(e.to_string().contains(DB_FILE), "{e}");
+    // a first line that doesn't read, or an empty one, says nothing about where the log starts: the next one does
+    for head in ["not a record", ""] {
+        let damaged = format!("{head}\n{line}");
+        std::fs::write(s.path().join(LOG), &damaged).unwrap();
+        let e = open(s.path()).err().expect("refused");
+        assert!(e.to_string().contains(DB_FILE), "{head:?}: {e}");
+        assert!(!s.path().join(DB_FILE).exists() && !s.path().join(SNAPSHOT).exists(), "{head:?}: nothing was made");
+        assert_eq!(std::fs::read_to_string(s.path().join(LOG)).unwrap(), damaged);
+    }
+}
+
+/// A log that does start at its first change is not refused: not when a failed append and its retry share the first
+/// line, and not when the first line is longer than is checked (the replay reads it).
+#[test]
+fn a_log_that_starts_at_its_start_is_not_taken_for_one_that_does_not() {
+    let mut c = Catalog::new();
+    let record = |c: &mut Catalog, seq: u64, i: u64| crate::journal::encode_record(seq, &Op::AddPhoto { photo: Box::new(photo(c, i)) });
+    let (one, two) = (record(&mut c, 1, 0), record(&mut c, 2, 1));
+    let torn = one.get(..one.len() / 2).unwrap();
+    let s = Scratch::new("keep-v3-retried");
+    std::fs::write(s.path().join(LOG), format!("{torn}{one}\n{two}\n")).unwrap();
+    assert_eq!(crate::transfer::load_readonly(s.path()).unwrap().photos().count(), 2);
+    let long = "x".repeat(crate::journal::MAX_CHECKED_LINE);
+    std::fs::write(s.path().join(LOG), format!("{long}\n{two}\n")).unwrap();
+    crate::library::refuse_log_without_its_start(s.path()).unwrap();
+}
+
 /// `library::prepare_upgrade` upgrades off-thread with monotonic byte-level progress.
 #[test]
 fn an_older_store_is_bumped_with_progress_before_the_open() {

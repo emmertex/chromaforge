@@ -1,5 +1,6 @@
 //! [`hidden`] on layouts of plain egui widgets.
 
+use crate::widgets::FollowFocus as _;
 use egui::{Context, Pos2, Rect, Sense, pos2, vec2};
 
 use super::{Gesture, hidden};
@@ -30,7 +31,7 @@ fn scrolled() -> (Context, Rect) {
     let r = at([10.0, 90.0], [100.0, 40.0]);
     let ctx = laid_out(|ui| {
         ui.scope_builder(egui::UiBuilder::new().max_rect(at([0.0, 0.0], [200.0, 100.0])), |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show_following(ui, |ui| {
                 put(ui, r, "w", Sense::click_and_drag());
                 ui.allocate_space(vec2(10.0, 300.0));
             });
@@ -113,7 +114,7 @@ fn paint_in_a_window_is_not_judged_by_a_widget_below() {
     let painted = at([20.0, 110.0], [40.0, 10.0]);
     let ctx = laid_out(|ui| {
         ui.scope_builder(egui::UiBuilder::new().max_rect(at([0.0, 0.0], [200.0, 100.0])), |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show_following(ui, |ui| {
                 put(ui, at([10.0, 80.0], [100.0, 60.0]), "below", Sense::click());
                 ui.allocate_space(vec2(10.0, 300.0));
             });
@@ -149,7 +150,7 @@ fn hostile_rectangles_and_points_are_answered_without_a_panic() {
     let gone = at([10.0, 200.0], [100.0, 40.0]);
     let ctx = laid_out(|ui| {
         ui.scope_builder(egui::UiBuilder::new().max_rect(at([0.0, 0.0], [200.0, 100.0])), |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| put(ui, gone, "gone", Sense::click()));
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show_following(ui, |ui| put(ui, gone, "gone", Sense::click()));
         });
     });
     assert!(hidden(&ctx, gone, gone.center(), Gesture::Click).is_some());

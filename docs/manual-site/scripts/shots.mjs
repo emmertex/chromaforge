@@ -41,7 +41,12 @@ for (const s of all) { if (names.has(s.name)) throw new Error(`duplicate shot na
 for (const name of only) { if (!names.has(name)) throw new Error(`no such shot: ${name}`); }
 const shots = all.filter((s) => only.length === 0 || only.includes(s.name));
 const work = mkdtempSync(join(tmpdir(), 'manual-shots-'));
-const settle = { method: 'ui.settle', params: { timeoutMs: 30000 } };
+// How long to wait for the app to finish one step. A quick computer moves on as soon as it's done; a build server
+// can take minutes to draw its first demo photos.
+const settleMs = 600_000;
+const settle = { method: 'ui.settle', params: { timeoutMs: settleMs } };
+// The longest one picture's app run may take.
+const runMs = 900_000;
 
 const todo = [];
 for (const [layout, cfg] of Object.entries(spec.layouts)) {
@@ -71,7 +76,8 @@ try {
         await take(job);
         done++;
       } catch (e) {
-        failure ??= `${job.shot.name} (${job.layout}): ${e.message}`;
+        // Said at once: the runs still going can take long enough for a build server to stop the script first.
+        if (!failure) console.error(`failed: ${failure = `${job.shot.name} (${job.layout}): ${e.message}`}`);
       }
     }
   };
@@ -79,10 +85,7 @@ try {
 } finally {
   rmSync(work, { recursive: true, force: true });
 }
-if (failure) {
-  console.error(`failed: ${failure}`);
-  process.exit(1);
-}
+if (failure) process.exit(1);
 console.log(`${done} pictures written to ${outRoot}`);
 if (only.length === 0) listUnused();
 
@@ -99,7 +102,7 @@ async function take({ layout, cfg, shot }) {
   // The screen is redrawn after every step, so the next one finds what the last one opened.
   const lines = [...cfg.steps, ...steps].flatMap((step) => [step, settle]);
   // Then twenty seconds of frames: messages that pop up and go again are gone, however fast this computer is.
-  lines.push({ method: 'ui.settle', params: { frames: 1200, timeoutMs: 30000 } });
+  lines.push({ method: 'ui.settle', params: { frames: 1200, timeoutMs: settleMs } });
   lines.push({ method: 'ui.screenshot', params: { path: png } });
   const script = join(dir, 'script.jsonl');
   writeFileSync(script, lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
@@ -107,17 +110,24 @@ async function take({ layout, cfg, shot }) {
   const argv = ['snapshot', '--demo', '--example-machine', '--script', script, '--size', cfg.size];
   const env = { ...process.env, ...isolatedEnv(dir) };
   const { error, stdout, stderr } = await new Promise((done) => {
-    const child = execFile(cli, argv, { cwd: repo, env, maxBuffer: 64 << 20, timeout: 300_000 }, (error, stdout, stderr) => {
+    const child = execFile(cli, argv, { cwd: repo, env, maxBuffer: 64 << 20, timeout: runMs }, (error, stdout, stderr) => {
       running.delete(child);
       done({ error, stdout, stderr });
     });
     running.add(child);
   });
   // The run carries on past a failed step, so look at every reply: a picture after one is wrong.
-  for (const [n, line] of stdout.split('\n').filter((l) => l.startsWith('{')).map((l, i) => [i, JSON.parse(l)])) {
+  // (a run that was stopped may end in half a line)
+  const replies = stdout.split('\n').slice(0, -1).filter((l) => l.startsWith('{')).map((l) => JSON.parse(l));
+  for (const [n, line] of replies.entries()) {
     const step = JSON.stringify(lines[n]);
     if (line.ok !== true) throw new Error(`${line.error ?? 'request failed'}\n  step: ${step}`);
     if (line.result?.settled === false) throw new Error(`the app didn't settle\n  step: ${step}`);
+  }
+  // Stopped for taking too long: the step without a reply is the one it was on.
+  if (error?.killed && error.code !== 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
+    const step = JSON.stringify(lines[replies.length]);
+    throw new Error(`the app run took more than ${runMs / 60_000} minutes\n  step: ${step}`);
   }
   if (error) throw new Error(`${error.message}\n${stderr.slice(-2000)}`);
   const out = join(outRoot, layout);

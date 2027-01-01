@@ -26,7 +26,8 @@ use lcc_layout::{Cell, CellKind, CreationKind, Document, Fit, GraphicCell, Page,
 
 use crate::{
     BLEED_PT, Book, BookCell, BookError, BookPage, BookSize, CellContent, CoverType, HAlign, NRect, Padding, PageRef, TypeStyle, clamp_pan,
-    clamp_zoom, render::graphic_rects,
+    clamp_zoom,
+    render::{graphic_rects, into_bleed},
 };
 
 /// The key of [`Document::settings`] holding the book.
@@ -61,7 +62,7 @@ fn fill_cell(rect: Rect, rgb: [u8; 3], alpha: u8) -> Cell {
 
 /// A page's background as layout cells, bottom first: its own colour (when it differs from the
 /// book's, which is the document page's), its photo at the background's opacity, its graphic.
-fn background_cells(book: &Book, r: PageRef) -> Vec<Cell> {
+fn background_cells(book: &Book, r: PageRef, grow: f32) -> Vec<Cell> {
     let trim = book.trim();
     let bg = book.background_of(r);
     let b = book.settings.bleed;
@@ -84,29 +85,65 @@ fn background_cells(book: &Book, r: PageRef) -> Vec<Cell> {
         }
     }
     let alpha = (bg.graphic_opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
-    cells.extend(graphic_rects(bg.graphic, trim.w, trim.h).into_iter().map(|g| fill_cell(g, bg.graphic_color, alpha)));
+    cells.extend(
+        graphic_rects(bg.graphic, trim.w, trim.h).into_iter().map(|g| fill_cell(into_bleed(g, trim.w, trim.h, grow), bg.graphic_color, alpha)),
+    );
     cells
 }
 
-/// Book → layout document (front cover, pages, back cover).
+/// Book → layout document (front cover, pages, back cover), as a saved book stores it.
 pub fn to_layout(book: &Book) -> Document {
+    build_layout(book, 0.0, true)
+}
+
+/// The layout document a render of `book` draws from, never stored: its cells sit where the book's own
+/// renderer ([`crate::render`]) puts them. With `bleed`, photos and graphics that reach the trim edge
+/// run on into the bleed; without `empty_slots` a cell holding no photo is left out, not drawn as a
+/// grey slot. What no layout cell can say is still missing: see [`not_in_layout`].
+pub fn render_layout(book: &Book, bleed: bool, empty_slots: bool) -> Document {
+    build_layout(book, if bleed { book.settings.bleed } else { 0.0 }, empty_slots)
+}
+
+/// What [`render_layout`] leaves out that the book's own pages show, in words, or `None` for a book it
+/// draws whole (but for the finer type controls of text cells).
+pub fn not_in_layout(book: &Book) -> Option<String> {
+    let (mut captions, mut texts, mut numbers) = (0usize, 0usize, 0usize);
+    for r in book.all_pages() {
+        let Some(p) = book.page(r) else { continue };
+        captions += p.cells.iter().filter(|c| matches!(&c.content, CellContent::Photo { text: Some(t), .. } if !t.text.trim().is_empty())).count();
+        texts += usize::from(p.text.as_ref().is_some_and(|t| !t.text.trim().is_empty()));
+        numbers += usize::from(crate::render::page_number(book, r).is_some());
+    }
+    let parts: Vec<String> = [(captions, "photo caption(s)"), (texts, "page text(s)"), (numbers, "page number(s)")]
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, what)| format!("{n} {what}"))
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(", "))
+}
+
+/// `grow` is how far past the trim a photo or graphic that touches it runs on (a page's background colour and photo
+/// always fill the bleed).
+fn build_layout(book: &Book, grow: f32, empty_slots: bool) -> Document {
     let trim = book.trim();
     let mut page = Page::new(trim);
     page.bleed = book.settings.bleed;
     page.background = [book.background.color[0], book.background.color[1], book.background.color[2], 255];
     let mut doc = Document::new(CreationKind::Book, page);
     doc.settings = serde_json::to_value(book).ok().map(|b| json!({ SETTINGS_KEY: b }));
+    doc.text_codes = book.text_codes;
     for r in book.all_pages() {
         let Some(p) = book.page(r) else { continue };
-        let mut cells = background_cells(book, r);
+        let mut cells = background_cells(book, r, grow);
+        let kept: Vec<&BookCell> = p.cells.iter().filter(|c| empty_slots || !matches!(c.content, CellContent::Photo { photo: None, .. })).collect();
         // tokens in text cells describe the page's first photo, as on the book's own pages; the
         // background photo (drawn first) is no such photo
-        let first_photo = p.cells.iter().position(|c| c.photo_id().is_some()).map(|i| i + cells.len());
-        for c in &p.cells {
-            let rect = c.rect.to_points(trim).inset(&c.padding.insets());
+        let first_photo = kept.iter().position(|c| c.photo_id().is_some()).map(|i| i + cells.len());
+        for c in kept {
+            let rect = c.content_rect(trim);
             cells.push(match &c.content {
                 CellContent::Photo { photo, fill, zoom, pan, .. } => Cell {
-                    rect,
+                    rect: into_bleed(rect, trim.w, trim.h, grow),
                     kind: CellKind::Photo(PhotoCell {
                         photo: photo.clone(),
                         fit: if *fill { Fit::Fill } else { Fit::Fit },
@@ -151,6 +188,11 @@ fn carried(doc: &Document) -> Option<Result<Book, BookError>> {
     Some(serde_json::from_value::<Book>(v.clone()).map_err(|e| BookError::Json(e.to_string())).and_then(|b| b.validate().map(|()| b)))
 }
 
+/// The rules the text codes of the book a layout carries follow; `None` when it carries no book this build reads.
+pub fn carried_text_codes(doc: &Document) -> Option<lcc_layout::tokens::TextCodes> {
+    carried(doc)?.ok().map(|b| b.text_codes)
+}
+
 /// Layout doc → book. See the module docs: [`Fidelity::Exact`] when the carried book and the
 /// cells agree, else the book is rebuilt from the cells (size, bleed, pages, photo and text cells,
 /// a page's background photo).
@@ -159,9 +201,11 @@ fn carried(doc: &Document) -> Option<Result<Book, BookError>> {
 /// and saving would replace the richer document.
 pub fn restore(doc: &Document, name: &str) -> crate::Result<Restored> {
     doc.validate()?;
+    let mut codes = None;
     let hint = match carried(doc) {
         Some(Ok(mut b)) => {
             b.name = name.to_string();
+            codes = Some(b.text_codes);
             let again = to_layout(&b);
             if again.page == doc.page && again.pages == doc.pages {
                 return Ok(Restored { book: b, fidelity: Fidelity::Exact });
@@ -171,7 +215,9 @@ pub fn restore(doc: &Document, name: &str) -> crate::Result<Restored> {
         Some(Err(e)) if doc.settings.as_ref().and_then(|s| s.get(SETTINGS_KEY)).is_some_and(is_newer_book) => return Err(e),
         Some(Err(_)) | None => None,
     };
-    let book = rebuild(doc, name, hint)?;
+    let mut book = rebuild(doc, name, hint)?;
+    // cells rebuilt into a book say what they said: the carried book's rules, else the earlier ones
+    book.text_codes = codes.unwrap_or(lcc_layout::tokens::TextCodes::EARLIER);
     Ok(Restored { book, fidelity: if hint.is_some() { Fidelity::Rebuilt } else { Fidelity::Guessed } })
 }
 
@@ -602,7 +648,7 @@ mod tests {
         let mut e = lcc_text::TextEngine::new();
         let opt = crate::render::Options { dpi: 36.0, bleed: true, text: false, ..crate::render::Options::default() };
         let direct = crate::render::render_page(book, r, &Solid, &mut e, &opt).unwrap().image;
-        let ro = RenderOptions { dpi: 36.0, include_bleed: true, show_guides: false, page: 1, pages: 1 };
+        let ro = RenderOptions { dpi: 36.0, include_bleed: true, show_guides: false, page: 1, pages: 1, text_codes: doc.text_codes };
         let layer = lcc_layout::render::render_page(&doc.page, &doc.pages[index], &Solid, &PlaceholderText, &ro).unwrap().image;
         (direct, layer)
     }
@@ -662,8 +708,60 @@ mod tests {
         }
         let doc = to_layout(&b);
         let seen = Seen::default();
-        let ro = RenderOptions { dpi: 36.0, include_bleed: false, show_guides: false, page: 1, pages: 1 };
+        let ro = RenderOptions { dpi: 36.0, include_bleed: false, show_guides: false, page: 1, pages: 1, text_codes: doc.text_codes };
         lcc_layout::render::render_page(&doc.page, &doc.pages[0], &Solid, &seen, &ro).unwrap();
         assert_eq!(*seen.0.borrow(), ["main"]);
+    }
+
+    /// What is stored keeps each cell where the book has it, empty slots included; a render grows what touches the trim
+    /// into the bleed, as the book's own pages do, and can leave the empty slots out.
+    #[test]
+    fn a_render_layout_grows_into_the_bleed_and_the_stored_one_does_not() {
+        let mut b = photo_book(CoverType::None, 1);
+        b.settings.bleed = 9.0;
+        let trim = b.trim();
+        let full = BookCell {
+            rect: NRect::FULL,
+            padding: Default::default(),
+            content: CellContent::Photo { photo: Some("1".into()), fill: true, zoom: 1.0, pan: [0.0, 0.0], text: None },
+        };
+        b.pages[0].cells = vec![BookCell::photo(NRect::new(0.4, 0.4, 0.2, 0.2)), full, BookCell::text(NRect::FULL, TypeStyle::default())];
+        let rects = |d: &Document| d.pages[0].cells.iter().filter(|c| c.as_photo().is_some()).map(|c| c.rect).collect::<Vec<_>>();
+        let on_trim = Rect::new(0.0, 0.0, trim.w, trim.h);
+        let in_bleed = Rect::new(-9.0, -9.0, trim.w + 18.0, trim.h + 18.0);
+
+        let stored = to_layout(&b);
+        assert_eq!(rects(&stored).len(), 2);
+        assert_eq!(rects(&stored)[1], on_trim);
+        assert_eq!(render_layout(&b, false, true), stored, "without bleed it is the stored one");
+
+        let printed = render_layout(&b, true, false);
+        assert_eq!(rects(&printed), [in_bleed], "grown, and the empty slot is left out");
+        // the text cell stays put, and its tokens still name the photo cell, wherever that now is in the list
+        let text = printed.pages[0].cells.iter().find_map(|c| match &c.kind {
+            CellKind::Text(t) => Some((c.rect, t.source)),
+            _ => None,
+        });
+        let at = printed.pages[0].cells.iter().position(|c| c.as_photo().is_some_and(|p| p.photo.as_deref() == Some("1")));
+        assert_eq!(text, Some((on_trim, at)));
+        assert_eq!(rects(&render_layout(&b, true, true)).len(), 2, "slots kept when asked for");
+    }
+
+    #[test]
+    fn what_a_layout_leaves_out_is_named() {
+        let mut b = photo_book(CoverType::None, 2);
+        assert_eq!(not_in_layout(&b), None);
+        let caption = |text: &str| Some(crate::PhotoText { text: text.into(), ..Default::default() });
+        if let CellContent::Photo { text, .. } = &mut b.pages[0].cells[0].content {
+            *text = caption("  ");
+        }
+        assert_eq!(not_in_layout(&b), None, "a blank caption draws nothing");
+        if let CellContent::Photo { text, .. } = &mut b.pages[0].cells[0].content {
+            *text = caption("{Title}");
+        }
+        assert_eq!(not_in_layout(&b).as_deref(), Some("1 photo caption(s)"));
+        b.pages[1].text = Some(crate::PageText { text: "Words".into(), ..Default::default() });
+        b.numbers.show = true;
+        assert_eq!(not_in_layout(&b).as_deref(), Some("1 photo caption(s), 1 page text(s), 2 page number(s)"));
     }
 }

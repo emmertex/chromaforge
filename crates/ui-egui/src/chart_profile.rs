@@ -1,4 +1,5 @@
 use crate::popup_typeahead::PopupItems;
+use crate::widgets::FollowFocus as _;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -968,9 +969,12 @@ fn picker(app: &mut LccApp, ui: &mut egui::Ui, opts: &mut ChartProfileDialog) {
         ui.label(egui::RichText::new(crate::i18n::tr("Looking for color charts…")).color(t.text_dim));
     }
     let mut chosen = None;
-    egui::ScrollArea::vertical().id_salt("chartProfilePicker").max_height(VIEW_SIZE.y - 60.0).max_width(width).auto_shrink([true, false]).show(
-        ui,
-        |ui| {
+    egui::ScrollArea::vertical()
+        .id_salt("chartProfilePicker")
+        .max_height(VIEW_SIZE.y - 60.0)
+        .max_width(width)
+        .auto_shrink([true, false])
+        .show_following(ui, |ui| {
             if list.is_empty() {
                 ui.label(egui::RichText::new(crate::i18n::tr("No other raw photos from this camera in the catalog.")).color(t.text_dim));
             }
@@ -1020,8 +1024,7 @@ fn picker(app: &mut LccApp, ui: &mut egui::Ui, opts: &mut ChartProfileDialog) {
                     }
                 }
             });
-        },
-    );
+        });
     if let Some(c) = chosen {
         opts.corners[1] = None;
         opts.slot = 1;

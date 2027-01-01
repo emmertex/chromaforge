@@ -2,9 +2,11 @@
 
 pub mod limits;
 pub mod pressure;
+mod sync;
 
 pub use limits::{available, effective_total, mem_available};
 pub use pressure::{Pressure, PressureReading, Trust, pressure, watch_pressure};
+pub use sync::{NoFullSync, full_sync_unsupported, plain_fsyncs_in_process, plain_fsyncs_on_this_thread, sync_file, sync_folder, sync_folder_with};
 
 /// The memory this computer has (bytes), read once per process without native calls: physical RAM, held on Linux and
 /// Android to the memory limit of the process's cgroup when that is smaller (a container, a Flatpak, a systemd scope).

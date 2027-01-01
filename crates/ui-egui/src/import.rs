@@ -11,6 +11,7 @@
 
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
+use crate::widgets::FollowFocus as _;
 use egui::{Align2, Color32, Rect, Sense, Stroke, StrokeKind, Vec2, pos2, vec2};
 use lcc_engine::import::{ImportCandidate, ImportWarning, ScanInput, ScanOutput, ScanProgress};
 use lcc_engine::rename::TemplateKind;
@@ -695,7 +696,11 @@ impl ImportRun {
             drop(streamed);
             ctx.request_repaint();
         };
-        std::thread::Builder::new().name("lc-import".into()).spawn(work).map(|_| Runner::Thread(rx)).map_err(|e| format!("could not start: {e}"))
+        std::thread::Builder::new()
+            .name("lc-import".into())
+            .spawn(work)
+            .map(|_| Runner::Thread(rx))
+            .map_err(|e| lcc_engine::said::message(lcc_brand::msgid("could not start: {e}"), &[("e", &e)]))
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -778,7 +783,7 @@ pub struct ScanTask {
 
 /// The activity row of a scan: the review's ("Scanning folder") or the Local view's ("Reading folder").
 fn scan_guard(app: &LccApp, progress: &ScanProgress, browse: bool) -> lcc_engine::activity::TaskGuard {
-    let label = if browse { "Reading folder" } else { "Scanning folder" };
+    let label = if browse { lcc_brand::msgid("Reading folder") } else { "Scanning folder" };
     app.session.activity.start("scan", label, lcc_engine::activity::Cancel::Flag(progress.cancel.clone()))
 }
 
@@ -818,10 +823,10 @@ pub fn open(app: &mut LccApp, paths: Vec<String>) -> Result<Value, String> {
 /// Scan `paths` in the background with `subfolders` option, then open the review dialog.
 pub fn open_with_subfolders(app: &mut LccApp, paths: Vec<String>, subfolders: bool) -> Result<Value, String> {
     if app.scan.is_some() {
-        return Err("a scan is already running".into());
+        return Err(lcc_brand::msgid("a scan is already running").into());
     }
     if app.review_pending.is_some() {
-        return Err("an import review is waiting for the open dialog to close".into());
+        return Err(lcc_brand::msgid("an import review is waiting for the open dialog to close").into());
     }
     let sources = paths.clone();
     let (input, paths) = ScanInput::new(&mut app.session, &paths);
@@ -901,10 +906,10 @@ pub fn browse(app: &mut LccApp, path: &str, subfolders: Option<bool>, show: Opti
     let mut lap = crate::now_ms();
     let dir = std::path::absolute(std::path::Path::new(path)).map_err(|e| e.to_string())?;
     if !dir.is_dir() {
-        return Err(format!("{path}: not a folder"));
+        return Err(lcc_engine::said::message(lcc_brand::msgid("{path}: not a folder"), &[("path", &path)]));
     }
     if app.scan.as_ref().is_some_and(|t| !t.browse) || app.import.as_ref().is_some_and(|t| !t.browse) {
-        return Err("an import is running".into());
+        return Err(lcc_brand::msgid("an import is running").into());
     }
     let dir_s = lcc_engine::import::browse_folder_string(&dir);
     // subfolders: given, it wins; left out, a re-browse of the same folder keeps the choice and a
@@ -1047,7 +1052,7 @@ pub fn poll_scan(app: &mut LccApp, ctx: &egui::Context) {
             && let [c] = out.candidates.as_slice()
             && let Some(e) = &c.error
         {
-            app.toast_error(ctx, crate::i18n::tr_format!("Could not read {name}: {e}", name = c.path, e = e));
+            app.toast_error(ctx, crate::i18n::tr_format!("Could not read {name}: {e}", name = c.path, e = crate::command_error::in_language(e)));
             return;
         }
         let mut lap = crate::now_ms();
@@ -1231,7 +1236,7 @@ pub fn start(app: &mut LccApp, d: &ImportDialog) -> Result<Value, String> {
         return crate::panels::connections::start_import(app);
     }
     if !d.in_library(app) {
-        return Err("another catalog was opened since the photos were scanned: nothing was imported".into());
+        return Err(lcc_brand::msgid("another catalog was opened since the photos were scanned: nothing was imported").into());
     }
     // a browse scan that finishes starts its own import, replacing this one
     if app.import.is_some() || app.scan.as_ref().is_some_and(|t| t.browse) {
@@ -1239,7 +1244,7 @@ pub fn start(app: &mut LccApp, d: &ImportDialog) -> Result<Value, String> {
     }
     let queue = d.selected_paths();
     if queue.is_empty() {
-        return Err("no photos selected".into());
+        return Err(lcc_brand::msgid("no photos selected").into());
     }
     let undo0 = app.session.undo.len();
     let mut album = d.album;
@@ -1387,7 +1392,7 @@ pub fn drop_paths(app: &mut LccApp, ctx: &egui::Context, paths: Vec<String>) {
     };
     if let Err(e) = r {
         log::warn!("drop: {e}");
-        app.toast_error(ctx, crate::i18n::tr_format!("Import failed: {e}", e = e));
+        app.toast_error(ctx, crate::i18n::tr_format!("Import failed: {e}", e = crate::command_error::in_language(&e.to_string())));
     }
 }
 
@@ -1419,7 +1424,7 @@ pub fn take_drop_on_dialog(app: &mut LccApp, ctx: &egui::Context, dropped: &[Str
     };
     if let Err(e) = app.run("file.addPhotos", json!({"paths": drop.photos, "subfolders": subfolders})) {
         log::warn!("drop: {e}");
-        app.toast_error(ctx, crate::i18n::tr_format!("Import failed: {e}", e = e));
+        app.toast_error(ctx, crate::i18n::tr_format!("Import failed: {e}", e = crate::command_error::in_language(&e.to_string())));
     }
     true
 }
@@ -1462,7 +1467,8 @@ pub fn tick(app: &mut LccApp, ctx: &egui::Context) {
                 // (reading a folder to browse it is not the user's own work the way an import is:
                 // the photos being culled meanwhile are prepared, and their neighbours made ahead;
                 // as an "import" it held all of that back for the whole read, 90 s for a wedding)
-                let (kind, label) = if task.browse { (BROWSE_READ_KIND, "Reading folder") } else { ("import", "Importing") };
+                let (kind, label) =
+                    if task.browse { (BROWSE_READ_KIND, lcc_brand::msgid("Reading folder")) } else { ("import", lcc_brand::msgid("Importing")) };
                 task.guard = Some(app.session.activity.start(kind, label, lcc_engine::activity::Cancel::Flag(run.cancel.clone())));
                 task.run = Some(run);
             }
@@ -1472,7 +1478,7 @@ pub fn tick(app: &mut LccApp, ctx: &egui::Context) {
                 if task.auto {
                     app.session.auto_import_retry(&task.auto_paths);
                 }
-                app.toast_error(ctx, crate::i18n::tr_format!("Import failed: {e}", e = e));
+                app.toast_error(ctx, crate::i18n::tr_format!("Import failed: {e}", e = crate::command_error::in_language(&e.to_string())));
                 return;
             }
         }
@@ -1650,7 +1656,7 @@ fn interruptions(task: &ImportTask) -> String {
         });
     }
     if task.not_added > 0 {
-        let e = task.not_added_why.as_deref().unwrap_or_default();
+        let e = crate::command_error::in_language(task.not_added_why.as_deref().unwrap_or_default());
         msg.push_str(&crate::i18n::tr_format!(" · {n} not added to the library: {e}", n = task.not_added, e = e));
     }
     msg
@@ -1977,7 +1983,7 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
     let cols = ((avail + 6.0) / (cell + 6.0)).floor().max(1.0) as usize;
     let rows = n.div_ceil(cols);
     let grid_h = grid_height(ui.available_height(), DEFAULT_BELOW_GRID, cell + 26.0);
-    egui::ScrollArea::vertical().id_salt("import-grid").max_height(grid_h).auto_shrink([false, false]).show_viewport(ui, |ui, viewport| {
+    egui::ScrollArea::vertical().id_salt("import-grid").max_height(grid_h).auto_shrink([false, false]).show_viewport_following(ui, |ui, viewport| {
         let (area, _) = ui.allocate_exact_size(vec2(avail, rows as f32 * (cell + 26.0)), Sense::hover());
         for i in 0..n {
             let (c, r) = (i % cols, i / cols);
@@ -2073,7 +2079,7 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
         if d.into_subfolder
             && let Some(e) = lcc_engine::import::subfolder_error(&d.subfolder)
         {
-            ui.label(egui::RichText::new(e).color(Tokens::get(ui.ctx()).caution).small());
+            ui.label(egui::RichText::new(crate::command_error::in_language(&e)).color(Tokens::get(ui.ctx()).caution).small());
         }
         field(ui, "Folders", |ui| {
             let opts = [
@@ -2113,7 +2119,7 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
             let t = Tokens::get(ui.ctx());
             match lcc_engine::rename::folder_template_error(&d.folder_template) {
                 Some(e) => {
-                    ui.label(egui::RichText::new(e).color(t.caution));
+                    ui.label(egui::RichText::new(crate::command_error::in_language(&e)).color(t.caution));
                 }
                 None => unknown_tags_warning(ui, &d.folder_template, TemplateKind::Rename),
             }
@@ -2300,7 +2306,14 @@ pub(crate) fn recipe_section(app: &mut LccApp, ui: &mut egui::Ui, d: &mut Import
     let mut open = ui.ctx().data(|m| m.get_temp::<bool>(open_id)).unwrap_or(false);
     field(ui, "Batch edits", |ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
-        if crate::widgets::text_button(ui, "importRecipeToggle", if open { "Hide adjustments" } else { "Adjust…" }, open).clicked() {
+        if crate::widgets::text_button(
+            ui,
+            "importRecipeToggle",
+            if open { lcc_brand::msgid("Hide adjustments") } else { lcc_brand::msgid("Adjust…") },
+            open,
+        )
+        .clicked()
+        {
             open = !open;
         }
         let n = d.recipe.len();
@@ -2707,7 +2720,7 @@ pub(crate) fn tag_help(ui: &mut egui::Ui, key: &str, text: &mut String, edit_id:
                 .color(t.text_dim)
                 .small(),
         );
-        egui::ScrollArea::vertical().id_salt((key, "tags")).max_height(170.0).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt((key, "tags")).max_height(170.0).show_following(ui, |ui| {
             egui::Grid::new((key, "tag-grid")).num_columns(3).spacing([10.0, 2.0]).show(ui, |ui| {
                 for (i, tok) in kind.tokens().iter().enumerate() {
                     let r = ui.add(egui::Button::new(egui::RichText::new(tok.tag).monospace().color(t.text)).small()).on_hover_text(
@@ -2889,7 +2902,7 @@ fn profile_combo(ui: &mut egui::Ui, id: &str, options: &[(String, String)], valu
         let width = rect.width();
         egui::Popup::menu(&r).show(|ui| {
             ui.set_min_width(width);
-            egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().max_height(300.0).show_following(ui, |ui| {
                 for (o, name) in options {
                     ui.selectable_value(value, o.clone(), name);
                 }
@@ -3146,14 +3159,14 @@ pub(crate) fn preset_stack_section(app: &mut LccApp, ui: &mut egui::Ui, d: &mut 
         }
     };
     if d.presets.len() > 1 {
-        help(ui, "Applied in this order: each sets its settings on top of the one before, as its own History step.");
+        help(ui, lcc_brand::msgid("Applied in this order: each sets its settings on top of the one before, as its own History step."));
     }
     if !d.presets.is_empty() {
         let text = crate::i18n::tr("Presets may change the camera profile").to_string();
         let r = if screen { crate::dialog_frame::checkbox(ui, &mut d.preset_profile, text) } else { ui.checkbox(&mut d.preset_profile, text) };
         register(ui.ctx(), "check:importPresetProfile", r.rect);
         if !d.preset_profile {
-            help(ui, "Each raw keeps its camera body's profile, whatever profile a preset names.");
+            help(ui, lcc_brand::msgid("Each raw keeps its camera body's profile, whatever profile a preset names."));
         }
     }
 }
@@ -3263,6 +3276,12 @@ mod tests {
         not_added(&mut task, 3, "another error");
         assert_eq!((task.failed, task.not_added), (3, 67), "not counted as unreadable");
         assert!(interruptions(&task).ends_with(" · 67 not added to the library: disk full"), "{}", interruptions(&task));
+        // the reason the library gave is said in the app's language
+        task.not_added_why = Some("a backup of the catalog is being made".into());
+        crate::i18n::set_language(crate::i18n::Locale::De);
+        let german = interruptions(&task);
+        crate::i18n::set_language(crate::i18n::Locale::En);
+        assert!(german.ends_with("eine Sicherung des Katalogs wird gerade erstellt"), "{german}");
     }
 
     /// Six candidates, all checked; candidate 3 is a duplicate (unchecked, not importable).

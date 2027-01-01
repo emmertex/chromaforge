@@ -297,9 +297,9 @@ pub(crate) fn batch_row(done: usize, total: usize, mine_running: bool, other_run
 }
 
 /// What an AI-mask batch row says while the worker finishes the import's background work first.
-pub const WAITING_FOR_PREP: &str = "Waiting for Getting photos ready";
+pub const WAITING_FOR_PREP: &str = lcc_brand::msgid("Waiting for Getting photos ready");
 /// What an AI-mask batch row says while other AI masks run first.
-pub const WAITING_FOR_MASKS: &str = "Waiting for other AI masks";
+pub const WAITING_FOR_MASKS: &str = lcc_brand::msgid("Waiting for other AI masks");
 
 impl Segmenter {
     /// Whether a Recompute AI Masks batch is computing.

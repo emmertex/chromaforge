@@ -22,6 +22,8 @@ A WebAssembly module with **no imports** that exports:
 The manifest: `{"id", "name", "version", "kind": "filter", "description", "author", "params":
 {name: spec}, "overlap", "area"}`, where a spec is `number {min,max,default}`, `int`, `bool` or
 `choice {options, default}`. The full ABI is in PhotoCraft's `docs/plugins.md`.
+A manifest is refused when a parameter is declared twice, is named `id`, `layer` or `encoding`
+(the host's) or starts with `_`, or a choice option is over 256 bytes (what a setting keeps).
 
 The host hands over interleaved, linear **RGB `f32`** (3 channels, no alpha; `format` = depth 32
 \| mode 3 << 16) and the resolved parameters as JSON with an `_image` object: `x`, `y` (the

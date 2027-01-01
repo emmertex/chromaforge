@@ -282,6 +282,10 @@ pub struct Duplicate {
     /// That photo is in Recently Deleted (see [`OnDeleted`]).
     #[serde(rename = "existingDeleted", skip_serializing_if = "std::ops::Not::not")]
     pub existing_deleted: bool,
+    /// The content hash (without a mark) and the size of the file at `path`, when the import read it: a `"content"`
+    /// duplicate may be what `existing`'s file was before metadata was written into it, and not what it is.
+    #[serde(skip)]
+    pub file: Option<(String, u64)>,
 }
 
 /// A JPEG imported as its raw's companion, not a photo of its own (issue #1692).
@@ -697,75 +701,97 @@ impl ImportDefaults {
     }
 }
 
-/// Whether import's defaults would turn lens corrections on for `p` without a camera's own correction (a default
-/// preset). Such a photo gets no stand-in record ([`crate::files::unread_camera_lens`]): the switch is not the
-/// camera's, so reading the file must not take it back.
-pub(crate) fn lens_on_without_camera(s: &Session, p: &Photo) -> bool {
-    let mut plain = p.clone();
-    plain.embedded_lens = None;
-    apply_import_defaults(s, &mut plain);
-    plain.develop.optics.lens_profile
+/// What a new photo starts with: the import defaults, and what they name. Borrowed, so that whoever imports in several
+/// steps can keep the values the import began with.
+#[derive(Clone, Copy)]
+pub struct NewPhotoLook<'a> {
+    pub(crate) defaults: &'a ImportDefaults,
+    pub(crate) metadata_presets: &'a [crate::cmd::metadata::MetadataPreset],
+    pub(crate) presets: &'a crate::presets::PresetList,
+    pub(crate) bodies: crate::profile_bodies::Bodies<'a>,
 }
 
-/// Give a freshly imported photo its default settings: the camera defaults, then the matching
-/// default preset ([`ImportDefaults::preset_for`]), remembered as the photo's import look.
-pub fn apply_import_defaults(s: &Session, p: &mut Photo) {
-    // metadata defaults fill gaps only: the file's own copyright / creator win
-    let d = &s.import_defaults;
-    if p.meta.copyright.trim().is_empty() && !d.copyright.trim().is_empty() {
-        p.meta.copyright = d.copyright.trim().to_string();
+impl<'a> NewPhotoLook<'a> {
+    /// As the session has them now.
+    pub fn of(s: &'a Session) -> NewPhotoLook<'a> {
+        NewPhotoLook { defaults: &s.import_defaults, metadata_presets: &s.metadata_presets, presets: &s.presets, bodies: s.bodies() }
     }
-    if p.meta.creator.trim().is_empty() && !d.creator.trim().is_empty() {
-        p.meta.creator = d.creator.trim().to_string();
+
+    /// Whether import's defaults would turn lens corrections on for `p` without a camera's own correction (a default
+    /// preset). Such a photo gets no stand-in record ([`crate::files::unread_camera_lens`]): the switch is not the
+    /// camera's, so reading the file must not take it back.
+    pub(crate) fn lens_on_without_camera(&self, p: &Photo) -> bool {
+        let mut plain = p.clone();
+        plain.embedded_lens = None;
+        self.apply_to(&mut plain);
+        plain.develop.optics.lens_profile
     }
-    if let Some(mp) = d.metadata_preset.as_ref().and_then(|n| s.metadata_presets.iter().find(|m| m.name.eq_ignore_ascii_case(n))) {
-        crate::cmd::metadata::apply_to(&mut p.meta, &mp.fields);
-    }
-    // a new photo starts with Constrain Crop as the preference says (on unless turned off); it is
-    // part of the photo's defaults, like its process, so it is not an edit
-    if p.develop.geometry.constrain_crop == d.crop_unconstrained {
-        let mut fresh = (*p.develop).clone();
-        fresh.geometry.constrain_crop = !d.crop_unconstrained;
-        p.develop = std::sync::Arc::new(fresh);
-    }
-    let base = p.camera_defaults();
-    // a raw shown from its embedded JPEG gets the rendered-file default, not the raw one
-    let raw = p.develops_raw();
-    let preset = s.import_defaults.preset_for(raw, &p.meta.camera).and_then(|id| s.presets.iter().find(|x| x.id == id));
-    match preset {
-        Some(pr) => {
-            // (a preset naming one white balance number is resolved on the photo's scale: issue #2910)
-            let info = crate::cmd::develop::wb_partial_names_one_number(&pr.settings).then(|| crate::media::source_info(p));
-            let look = std::sync::Arc::new(crate::presets::apply_preset_to_photo(pr, &base, None, 1.0, info.as_ref()));
+
+    /// Give a freshly imported photo its default settings: the camera defaults, then the matching
+    /// default preset ([`ImportDefaults::preset_for`]), remembered as the photo's import look.
+    pub fn apply_to(&self, p: &mut Photo) {
+        // metadata defaults fill gaps only: the file's own copyright / creator win
+        let d = self.defaults;
+        if p.meta.copyright.trim().is_empty() && !d.copyright.trim().is_empty() {
+            p.meta.copyright = d.copyright.trim().to_string();
+        }
+        if p.meta.creator.trim().is_empty() && !d.creator.trim().is_empty() {
+            p.meta.creator = d.creator.trim().to_string();
+        }
+        if let Some(mp) = d.metadata_preset.as_ref().and_then(|n| self.metadata_presets.iter().find(|m| m.name.eq_ignore_ascii_case(n))) {
+            crate::cmd::metadata::apply_to(&mut p.meta, &mp.fields);
+        }
+        // a new photo starts with Constrain Crop as the preference says (on unless turned off); it is
+        // part of the photo's defaults, like its process, so it is not an edit
+        if p.develop.geometry.constrain_crop == d.crop_unconstrained {
+            let mut fresh = (*p.develop).clone();
+            fresh.geometry.constrain_crop = !d.crop_unconstrained;
+            p.develop = std::sync::Arc::new(fresh);
+        }
+        let base = p.camera_defaults();
+        // a raw shown from its embedded JPEG gets the rendered-file default, not the raw one
+        let raw = p.develops_raw();
+        let preset = self.defaults.preset_for(raw, &p.meta.camera).and_then(|id| self.presets.iter().find(|x| x.id == id));
+        match preset {
+            Some(pr) => {
+                // (a preset naming one white balance number is resolved on the photo's scale: issue #2910)
+                let info = crate::cmd::develop::wb_partial_names_one_number(&pr.settings).then(|| crate::media::source_info(p));
+                let look = std::sync::Arc::new(crate::presets::apply_preset_to_photo(pr, &base, None, 1.0, info.as_ref()));
+                p.develop = look.clone();
+                p.import_look = (*look != base).then_some(look);
+            }
+            None => {
+                p.develop = std::sync::Arc::new(base);
+                p.import_look = None;
+            }
+        }
+        // AI Denoise above the ISO chosen (Settings ▸ Import): part of the look the photo starts from
+        if self.defaults.denoise_on_import(p) && !p.develop.enhance.denoise_enabled() {
+            let mut d = (*p.develop).clone();
+            d.enhance.denoise_on = Some(true);
+            if !(d.enhance.denoise.is_finite() && d.enhance.denoise > 0.0) {
+                d.enhance.denoise = 50.0;
+            }
+            let look = std::sync::Arc::new(d);
             p.develop = look.clone();
-            p.import_look = (*look != base).then_some(look);
+            p.import_look = Some(look);
         }
-        None => {
-            p.develop = std::sync::Arc::new(base);
-            p.import_look = None;
+        // the body's own camera profile, while the photo is on the camera's default (OneSlips, LR-PROF-BODY)
+        if p.develop.profile.camera.is_empty()
+            && let Some(id) = self.bodies.default_for(p, false).map(str::to_string)
+        {
+            let mut d = (*p.develop).clone();
+            d.profile.camera = id;
+            let look = std::sync::Arc::new(d);
+            p.develop = look.clone();
+            p.import_look = Some(look);
         }
     }
-    // AI Denoise above the ISO chosen (Settings ▸ Import): part of the look the photo starts from
-    if s.import_defaults.denoise_on_import(p) && !p.develop.enhance.denoise_enabled() {
-        let mut d = (*p.develop).clone();
-        d.enhance.denoise_on = Some(true);
-        if !(d.enhance.denoise.is_finite() && d.enhance.denoise > 0.0) {
-            d.enhance.denoise = 50.0;
-        }
-        let look = std::sync::Arc::new(d);
-        p.develop = look.clone();
-        p.import_look = Some(look);
-    }
-    // the body's own camera profile, while the photo is on the camera's default (OneSlips, LR-PROF-BODY)
-    if p.develop.profile.camera.is_empty()
-        && let Some(id) = s.body_default(p).map(str::to_string)
-    {
-        let mut d = (*p.develop).clone();
-        d.profile.camera = id;
-        let look = std::sync::Arc::new(d);
-        p.develop = look.clone();
-        p.import_look = Some(look);
-    }
+}
+
+/// [`NewPhotoLook::apply_to`] with the session's defaults.
+pub fn apply_import_defaults(s: &Session, p: &mut Photo) {
+    NewPhotoLook::of(s).apply_to(p);
 }
 
 /// The web file picker's accept list, derived from [`EXTENSIONS`]. Each extension
@@ -1009,7 +1035,12 @@ pub fn launch_path(arg: &str, cwd: Option<&Path>, home: Option<&Path>, dcim: imp
     } else {
         match cwd {
             Some(c) => c.join(given),
-            None => return Some(LaunchPath::Refused { path: arg.to_string(), why: "a relative path, and the working folder is unknown".into() }),
+            None => {
+                return Some(LaunchPath::Refused {
+                    path: arg.to_string(),
+                    why: lcc_brand::msgid("a relative path, and the working folder is unknown").into(),
+                });
+            }
         }
     };
     // `.` and `..` resolved by name (no file-system access)
@@ -1027,12 +1058,12 @@ pub fn launch_path(arg: &str, cwd: Option<&Path>, home: Option<&Path>, dcim: imp
     if abs.parent().is_none() {
         return Some(match dcim(&abs) {
             Some(d) => LaunchPath::Import(d.to_string_lossy().to_string()),
-            None => LaunchPath::Refused { path: shown, why: "a whole drive".into() },
+            None => LaunchPath::Refused { path: shown, why: lcc_brand::msgid("a whole drive").into() },
         });
     }
     let key = lcc_catalog::query::folder_key;
     if home.is_some_and(|h| key(&h.to_string_lossy()) == key(&shown)) {
-        return Some(LaunchPath::Refused { path: shown, why: "the whole home folder".into() });
+        return Some(LaunchPath::Refused { path: shown, why: lcc_brand::msgid("the whole home folder").into() });
     }
     if let Some(dir) = library_dir_of(&abs) {
         return Some(LaunchPath::Library(dir.to_string_lossy().to_string()));
@@ -1380,22 +1411,34 @@ fn note_content<V>(by_hash: &mut HashMap<String, (bool, V)>, key: &str, value: V
     }
 }
 
+/// [`note_content`] for what photo `id`'s file was before the app wrote metadata into it
+/// ([`Photo::earlier_content_hash`]): the card's file is still that, and is the same photo. A photo whose file has
+/// this content now comes first, whichever is noted first.
+fn note_earlier_content<V>(by_hash: &mut HashMap<String, (bool, V)>, key: &str, value: V) {
+    by_hash.entry(crate::sync::base_hash(key).to_string()).or_insert((false, value));
+}
+
 /// Which photo of the library has each of the contents `hashes` (the later one where several
-/// have it; a copy that was only browsed in Local isn't in the library). One pass over the
-/// library, and an entry only for a content that was asked about.
+/// have it; a copy that was only browsed in Local isn't in the library), or had it before metadata was written into
+/// its file. One pass over the library, and an entry only for a content that was asked about.
 fn library_hashes<'a>(library: &lcc_catalog::Catalog, hashes: impl Iterator<Item = &'a str>, lib_dir: Option<&Path>) -> HashMap<String, PhotoId> {
     let wanted: std::collections::HashSet<&str> = hashes.collect();
     let mut by_hash = HashMap::new();
     if wanted.is_empty() {
         return HashMap::new();
     }
-    for p in library.photos() {
-        if let Some(h) = &p.content_hash
-            && !p.local
-            && wanted.contains(crate::sync::base_hash(h))
-            && !trashed_file_still_there(p, lib_dir)
-        {
+    let asked = |h: &&str| wanted.contains(crate::sync::base_hash(h));
+    for p in library.photos().filter(|p| !p.local) {
+        let earlier = p.earlier_content_hash();
+        let (now, earlier) = (p.content_hash.as_deref().filter(asked), earlier.as_deref().filter(asked));
+        if (now.is_none() && earlier.is_none()) || trashed_file_still_there(p, lib_dir) {
+            continue;
+        }
+        if let Some(h) = now {
             note_content(&mut by_hash, h, p.id);
+        }
+        if let Some(h) = earlier {
+            note_earlier_content(&mut by_hash, h, p.id);
         }
     }
     by_hash.into_iter().map(|(h, (_, id))| (h, id)).collect()
@@ -1897,6 +1940,8 @@ enum PreparedItem {
         existing: Option<PhotoId>,
         reason: &'static str,
         hash: Option<String>,
+        /// The file's size, when this import read it.
+        size: Option<u64>,
     },
     Failed(String, String),
     /// Failed for a reason outside the file (and its message).
@@ -1928,6 +1973,9 @@ struct ReadyFile {
     stored: String,
     info: ProbeInfo,
     sidecar: Option<crate::sidecar::SidecarData>,
+    /// The import read the XMP packet in the file itself: there is no sidecar beside it, which takes its place even when it
+    /// can't be read.
+    own_packet: bool,
     placed: Option<crate::import_move::Placed>,
     /// A Local (browsed) record whose file was copied or moved: the record follows the copy and
     /// joins the library, keeping its culling and edits, instead of a new photo being added.
@@ -2055,6 +2103,12 @@ impl Prepared {
                 (Some(hash), _) => note_content(&mut hashes, hash, photo.id),
                 _ => {}
             }
+            if let Some(earlier) = photo.earlier_content_hash() {
+                match &photo.source {
+                    Source::File { path } if photo.deleted => note_earlier_content(&mut trashed, &earlier, (photo.id, path.as_str())),
+                    _ => note_earlier_content(&mut hashes, &earlier, photo.id),
+                }
+            }
         }
         let mut items = Vec::with_capacity(self.items.len());
         for item in std::mem::take(&mut self.items) {
@@ -2062,7 +2116,8 @@ impl Prepared {
                 items.push(item);
                 continue;
             };
-            let ReadyFile { path, stored, info, sidecar, placed, promote, dng_not_made, companion, companion_failed, companion_from } = *ready;
+            let ReadyFile { path, stored, info, sidecar, own_packet, placed, promote, dng_not_made, companion, companion_failed, companion_from } =
+                *ready;
             let existing_path = paths.get(&normalize_import_path(&stored)).copied().or_else(|| paths.get(&normalize_import_path(&path)).copied());
             let existing_hash = info.content_hash.as_ref().and_then(|hash| {
                 let base = crate::sync::base_hash(hash);
@@ -2079,6 +2134,7 @@ impl Prepared {
                     existing: Some(existing),
                     reason: if existing_path.is_some() { "path" } else { "content" },
                     hash: info.content_hash,
+                    size: Some(info.file_size),
                 });
             } else {
                 items.push(PreparedItem::Ready(Box::new(ReadyFile {
@@ -2086,6 +2142,7 @@ impl Prepared {
                     stored,
                     info,
                     sidecar,
+                    own_packet,
                     placed,
                     promote,
                     dng_not_made,
@@ -2104,13 +2161,13 @@ impl Prepared {
 pub fn subfolder_error(name: &str) -> Option<String> {
     let n = name.trim();
     if n.is_empty() {
-        return Some("the subfolder has no name".into());
+        return Some(lcc_brand::msgid("the subfolder has no name").into());
     }
     if n.contains(['/', '\\']) {
-        return Some("the subfolder is one folder name (for more levels, choose Folders ▸ Custom…)".into());
+        return Some(lcc_brand::msgid("the subfolder is one folder name (for more levels, choose Folders ▸ Custom…)").into());
     }
     if matches!(n, "." | "..") || subfolder_name(Some(n)).is_none() {
-        return Some("the subfolder needs a name a folder can have".into());
+        return Some(lcc_brand::msgid("the subfolder needs a name a folder can have").into());
     }
     None
 }
@@ -2147,7 +2204,7 @@ impl ImportJob {
         let transfer = matches!(mode, ImportMode::Copy | ImportMode::Move);
         let mode = if transfer && s.library.as_ref().is_some_and(|l| !l.on_disk) { ImportMode::Add } else { mode };
         if mode == ImportMode::Move && opts.local {
-            return Err(crate::EngineError::Other("browsing a folder never moves its files".into()));
+            return Err(crate::EngineError::Other(lcc_brand::msgid("browsing a folder never moves its files").into()));
         }
         let lib_dir = s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.clone());
         // where copies go: the chosen folder, else the library's Originals/
@@ -2162,7 +2219,7 @@ impl ImportJob {
                 None => root,
             });
         if matches!(mode, ImportMode::Copy | ImportMode::Move) && copy_root.is_none() {
-            return Err(crate::EngineError::Other("copying or moving needs a destination folder or an open catalog".into()));
+            return Err(crate::EngineError::Other(lcc_brand::msgid("copying or moving needs a destination folder or an open catalog").into()));
         }
         let fresh = opts.on_deleted == OnDeleted::Fresh;
         // browsing a folder shows its files (Local records for every one of them): no companions
@@ -2357,6 +2414,13 @@ impl ImportJob {
                 match &p.source {
                     Source::File { path } if p.deleted => note_content(&mut trashed, h, (p.id, path.clone())),
                     _ => note_content(&mut by_hash, h, Some(p.id)),
+                }
+                // (and what its file was before the app wrote metadata into it)
+                if let Some(earlier) = p.earlier_content_hash() {
+                    match &p.source {
+                        Source::File { path } if p.deleted => note_earlier_content(&mut trashed, &earlier, (p.id, path.clone())),
+                        _ => note_earlier_content(&mut by_hash, &earlier, Some(p.id)),
+                    }
                 }
             }
         }
@@ -2601,7 +2665,7 @@ impl ImportJob {
                 if let Some(h) = &hash {
                     if let Some(existing) = self.content_holder(h, &f) {
                         self.done.fetch_add(1, Relaxed);
-                        return Sorted::Item(PreparedItem::Duplicate { path: f, existing, reason: "content", hash });
+                        return Sorted::Item(PreparedItem::Duplicate { path: f, existing, reason: "content", hash, size: None });
                     }
                     self.by_hash.insert(h.clone(), Some(id));
                 }
@@ -2613,7 +2677,7 @@ impl ImportJob {
             }
             Known::Library(id) => {
                 self.done.fetch_add(1, Relaxed);
-                Sorted::Item(PreparedItem::Duplicate { path: f, existing: Some(id), reason: "path", hash: None })
+                Sorted::Item(PreparedItem::Duplicate { path: f, existing: Some(id), reason: "path", hash: None, size: None })
             }
         }
     }
@@ -2675,7 +2739,8 @@ impl ImportJob {
             && !(promote.is_some() && existing == promote)
         {
             self.done.fetch_add(1, Relaxed);
-            return Planned::item(PreparedItem::Duplicate { path, existing, reason: "content", hash: Some(h.clone()) });
+            let (hash, size) = (Some(h.clone()), Some(info.file_size));
+            return Planned::item(PreparedItem::Duplicate { path, existing, reason: "content", hash, size });
         }
         // a JPEG with no raw beside it (those with one never get here) that the library already holds as a raw's
         // companion (a Move stopped between the raw and its JPEG leaves one on the card): not a photo of its own, and
@@ -2686,7 +2751,7 @@ impl ImportJob {
             && let Some(raw) = self.held.holds(Path::new(&path), cancel)
         {
             self.done.fetch_add(1, Relaxed);
-            return Planned::item(PreparedItem::Duplicate { path, existing: Some(raw), reason: "companion", hash: None });
+            return Planned::item(PreparedItem::Duplicate { path, existing: Some(raw), reason: "companion", hash: None, size: None });
         }
         // the XMP sidecar (or the XMP embedded in a raw or a JPEG, as the probe found it), read before
         // copying: its capture time files and names the copy when the file itself has none. A sidecar
@@ -2699,14 +2764,20 @@ impl ImportJob {
         // (beside the file the import found: a plug-in's replacement may be in a scratch folder)
         let found = self.found(&path).to_string();
         let companion = if self.companions && (raw || is_raw_pair_name(&found)) { self.claim_companion(&found) } else { None };
-        let packet = match crate::sidecar::find_sidecar_for_import(stems, self.naming, &found, listing).filter(|_| !self.opts.ignore_xmp) {
-            Some(f) => std::fs::read_to_string(&f).inspect_err(|e| log::warn!("import {path}: sidecar {}: {e}", f.display())).ok(),
-            None if self.opts.ignore_xmp => None,
-            None => info.xmp.clone(),
+        let beside = crate::sidecar::find_sidecar_for_import(stems, self.naming, &found, listing).filter(|_| !self.opts.ignore_xmp);
+        let own_packet = beside.is_none() && !self.opts.ignore_xmp;
+        let packet = match beside {
+            Some(f) => {
+                std::fs::read_to_string(&f).inspect_err(|e| log::warn!("import {path}: sidecar {}: {e}", f.display())).ok().map(|x| (x, Some(f)))
+            }
+            None => info.xmp.as_ref().filter(|_| own_packet).map(|x| (x.clone(), None)),
         };
         let target = crate::crs::Target::for_file(info.kind, &info.format, info.preview_only.is_some(), &info.meta.camera);
-        let sidecar = packet.and_then(|x| match crate::sidecar::parse_sidecar(&x, target) {
+        let sidecar = packet.and_then(|(x, file)| match crate::sidecar::parse_sidecar(&x, target) {
             Ok(mut sc) => {
+                if let Some(file) = &file {
+                    sc = sc.read_from(file);
+                }
                 // (the context string is made only for a sidecar that has something to say)
                 sc.warnings.extend(sc.settings_warning(|| format!("import {path}")));
                 Some(sc)
@@ -2771,7 +2842,10 @@ impl ImportJob {
                 };
                 // Copy as DNG: the copied raw becomes a DNG (the copy is ours to replace)
                 let dng = self.opts.convert_dng && mode == ImportMode::Copy && raw && !info.format.eq_ignore_ascii_case("DNG");
-                return Planned { kept, next: Next::Transfer(Box::new(Transfer { path, info, sidecar, dir, how, dng, promote, family, companion })) };
+                return Planned {
+                    kept,
+                    next: Next::Transfer(Box::new(Transfer { path, info, sidecar, own_packet, dir, how, dng, promote, family, companion })),
+                };
             }
             (ImportMode::Move, _) => {
                 let reason = "already inside the destination or the library: added where it is";
@@ -2801,6 +2875,7 @@ impl ImportJob {
                     stored,
                     info,
                     sidecar,
+                    own_packet,
                     placed: None,
                     promote: None,
                     dng_not_made: None,
@@ -3153,6 +3228,8 @@ struct Transfer {
     path: String,
     info: ProbeInfo,
     sidecar: Option<crate::sidecar::SidecarData>,
+    /// [`ReadyFile::own_packet`].
+    own_packet: bool,
     dir: PathBuf,
     how: How,
     /// Copy as DNG.
@@ -3364,7 +3441,7 @@ fn transfer_ok(item: &PreparedItem) -> bool {
 
 /// Copy or move one planned file (and Copy as DNG); its item.
 fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> PreparedItem {
-    let Transfer { path, mut info, sidecar, dir, how, dng, promote, companion, .. } = t;
+    let Transfer { path, mut info, sidecar, own_packet, dir, how, dng, promote, companion, .. } = t;
     // a raw with a companion takes a name that is free for both
     let pair_free = |name: &str| match companion.as_deref() {
         Some(c) => crate::import_move::pair_name(Path::new(&dir), name, Path::new(c)),
@@ -3445,6 +3522,7 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
         stored,
         info,
         sidecar,
+        own_packet,
         placed,
         promote,
         dng_not_made,
@@ -3490,6 +3568,24 @@ fn trashed_file_is_gone(cat: &lcc_catalog::Catalog, id: PhotoId) -> bool {
             Some(Source::File { path }) => !Path::new(path).exists(),
             _ => false,
         }
+}
+
+/// The ops that make photo `id` describe the file at `path`, of content `hash`, which it follows from now on, when that is
+/// its file as it was before the app wrote metadata into it: the size and the content, and no embedded-metadata baseline
+/// (it was of the file that is gone, and would call the metadata this one has a change). None for any other file.
+fn earlier_file_ops(cat: &lcc_catalog::Catalog, id: PhotoId, path: &str, hash: &str) -> Vec<Op> {
+    let Some(p) = cat.photo(id) else { return Vec::new() };
+    let Some(earlier) = p.earlier_content_hash().filter(|h| crate::sync::base_hash(h) == hash) else { return Vec::new() };
+    let content = Op::SetContent {
+        id,
+        width: p.width,
+        height: p.height,
+        file_size: std::fs::metadata(path).map_or(p.file_size, |m| m.len()),
+        content_hash: Some(earlier),
+        preview_only: p.preview_only.clone(),
+        preview_checked: p.preview_checked.clone(),
+    };
+    vec![content, Op::SetEmbeddedStamp { id, stamp: None }]
 }
 
 /// Deletes temporary replacements a plug-in's `beforeImport` hook gave ([`Replaced::temporary`])
@@ -3574,6 +3670,8 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
     let mut placed: Vec<crate::import_move::Placed> = Vec::new();
     // plug-in fields from sidecars: into the plug-ins' data once the photos are catalogued
     let mut plugin_fields: Vec<(PhotoId, Vec<(String, String, String)>)> = Vec::new();
+    // what each new photo's sidecar states, for the stamp that records the photo in step with it
+    let mut sidecar_stated: HashMap<PhotoId, crate::sidecar::Stated> = HashMap::new();
     // photos added by this batch, by content (a duplicate of a file earlier in the import names it)
     let mut new_hash: HashMap<String, PhotoId> = HashMap::new();
     // this batch's raws by their own path (companions, issue #1692: a skipped JPEG is matched to
@@ -3588,6 +3686,9 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
             if let Some(h) = &p.content_hash {
                 note_content(&mut trash_content, h, p.id);
             }
+            if let Some(h) = p.earlier_content_hash() {
+                note_earlier_content(&mut trash_content, &h, p.id);
+            }
             if let Source::File { path } = &p.source {
                 trash_path.insert(path.clone(), p.id);
             }
@@ -3595,17 +3696,16 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
     }
     // "Don't Import Suspected Duplicates" off: contents already in the library (or earlier in this
     // import), so a copy gets its own `<hash>:dup<id>` key, as Photo > Duplicate does
-    let mut live_hash: std::collections::HashSet<String> = if opts.import_duplicates {
-        s.catalog.photos().filter(|p| !p.deleted).filter_map(|p| p.content_hash.clone()).collect()
-    } else {
-        Default::default()
-    };
+    // (with what a file was before the app wrote metadata into it: its previews are kept under that)
+    let contents = |p: &Photo| p.content_hash.clone().into_iter().chain(p.earlier_content_hash());
+    let mut live_hash: std::collections::HashSet<String> =
+        if opts.import_duplicates { s.catalog.photos().filter(|p| !p.deleted).flat_map(|p| contents(p)).collect() } else { Default::default() };
     // A photo in Recently Deleted keeps its key too (unless "Import as new" replaces it): a file
     // with its content imported as a photo of its own (issue #2016) gets a key of its own.
     let trashed_hash: std::collections::HashSet<String> = if opts.on_deleted == OnDeleted::Fresh || opts.local {
         Default::default()
     } else {
-        s.catalog.photos().filter(|p| p.deleted).filter_map(|p| p.content_hash.as_deref().map(|h| crate::sync::base_hash(h).to_string())).collect()
+        s.catalog.photos().filter(|p| p.deleted).flat_map(|p| contents(p)).map(|h| crate::sync::base_hash(&h).to_string()).collect()
     };
     let mut purge: Vec<PhotoId> = Vec::new();
     let mut purged: std::collections::HashSet<PhotoId> = Default::default();
@@ -3644,20 +3744,16 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
                     }
                 }
             }
-            PreparedItem::Duplicate { path, existing, reason, hash } => {
+            PreparedItem::Duplicate { path, existing, reason, hash, size } => {
                 let existing = existing.or_else(|| {
-                    let h = hash?;
+                    let h = hash.as_deref()?;
                     new_hash
-                        .get(&h)
+                        .get(h)
                         .copied()
-                        .or_else(|| s.catalog.photos().find(|p| !p.local && p.content_hash.as_deref() == Some(h.as_str())).map(|p| p.id))
-                        // a Duplicate's `<hash>:dup<id>` stands for its content too
-                        .or_else(|| {
-                            s.catalog
-                                .photos()
-                                .find(|p| !p.local && p.content_hash.as_deref().is_some_and(|k| crate::sync::base_hash(k) == h.as_str()))
-                                .map(|p| p.id)
-                        })
+                        .or_else(|| s.catalog.photos().find(|p| !p.local && p.content_hash.as_deref() == Some(h)).map(|p| p.id))
+                        // a Duplicate's `<hash>:dup<id>` stands for its content too, and so does what a file was before
+                        // the app wrote metadata into it
+                        .or_else(|| s.catalog.photos().find(|p| !p.local && contents(p).any(|k| crate::sync::base_hash(&k) == h)).map(|p| p.id))
                 });
                 let trashed = existing.filter(|id| s.catalog.photo(*id).is_some_and(|p| p.deleted));
                 match trashed {
@@ -3673,11 +3769,18 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
                                 && !s.catalog.photos().any(|p| matches!(&p.source, Source::File { path: held } if *held == path))
                             {
                                 ops.push(crate::cmd::missing::relink_op(id, &path));
+                                ops.extend(hash.as_deref().map(|h| earlier_file_ops(&s.catalog, id, &path, h)).unwrap_or_default());
                             }
                             report.restored.push(id.0);
                         }
                     }
-                    _ => report.duplicates.push(Duplicate { path, existing: existing.map(|i| i.0), reason, existing_deleted: trashed.is_some() }),
+                    _ => report.duplicates.push(Duplicate {
+                        path,
+                        existing: existing.map(|i| i.0),
+                        reason,
+                        existing_deleted: trashed.is_some(),
+                        file: hash.zip(size),
+                    }),
                 }
             }
             PreparedItem::Failed(path, e) => report.failed.push((path, e)),
@@ -3720,7 +3823,9 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
                 stored_of.insert(path, first);
             }
             PreparedItem::Ready(r) => {
-                let ReadyFile { path, stored, info, sidecar, placed: pl, dng_not_made, companion, companion_failed, companion_from, .. } = *r;
+                let ReadyFile {
+                    path, stored, info, sidecar, own_packet, placed: pl, dng_not_made, companion, companion_failed, companion_from, ..
+                } = *r;
                 placed.extend(pl);
                 let id = s.catalog.alloc_photo_id();
                 if origins {
@@ -3753,6 +3858,10 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
                         warning.photo = Some(id.0);
                         warning
                     }));
+                }
+                // (one that says nothing has still been read: its photo is in step with it)
+                if sidecar.as_ref().is_some_and(|sc| sc.is_blank() && sc.settings_error.is_none() && !sc.cut_off) {
+                    sidecar_stated.insert(id, Default::default());
                 }
                 let sidecar = sidecar.filter(|sc| !sc.is_blank());
                 // the photo is upright as the file's own orientation turns it, when the file states one
@@ -3800,17 +3909,28 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
                     && info.preview_only.is_some()
                     && crate::files::camera_corrects_lens(p.extension(), &p.meta.camera_model)
                     && !sidecar.as_ref().is_some_and(crate::sidecar::SidecarData::turns_lens_on)
-                    && !lens_on_without_camera(s, &p)
+                    && !NewPhotoLook::of(s).lens_on_without_camera(&p)
                 {
                     p.embedded_lens = Some(Box::new(crate::files::unread_camera_lens()));
                 }
                 // a clip's stream facts land with the photo record: one undo step with the import
                 p.video = info.video;
                 p.duration = info.duration;
+                // (before anything the file does not say: that is a change to write into it, when such changes wait. Not
+                // for a photo another app's catalog describes: taking a library over is no edit of its files)
+                if !opts.keep_sidecars {
+                    // (the file's packet only where the import read it: what it alone says is else no value the catalog had)
+                    let packet = info.xmp.as_deref().filter(|_| own_packet);
+                    p.embedded = crate::embedded_sync::baseline_of_new(s, &p, packet, info.orientation, &now);
+                }
                 apply_import_defaults(s, &mut p);
                 if let Some(sc) = &sidecar {
                     if !sc.plugin_fields.is_empty() {
                         plugin_fields.push((id, sc.plugin_fields.clone()));
+                    }
+                    // (one that is cut off is not recorded as read: an automatic write then judges it first)
+                    if !sc.cut_off {
+                        sidecar_stated.insert(id, sc.stated());
                     }
                     crate::sidecar::merge_into(&mut p, sc, &now);
                     // a flat-field map our own sidecar carried is stored ahead of the photo that uses it
@@ -3946,7 +4066,11 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
     // photos that came with an XMP sidecar start in step with it (the metadata-vs-file badge)
     // (not browsed Local records: a stamp would count as a change the user made and keep them)
     let with_xmp: Vec<PhotoId> = report.imported.iter().map(|i| PhotoId(*i)).filter(|id| s.catalog.photo(*id).is_some_and(|p| !p.local)).collect();
-    s.record_xmp_stamps(&with_xmp, true);
+    // (a sidecar that was not read, or not whole, or set aside by the import's options, does not put its photo in step:
+    // the first automatic write looks at it before writing. A catalog import keeps every stamp, since it compares each
+    // photo with its sidecar afterwards, the same whether the originals are read then or later.)
+    let read: Vec<PhotoId> = with_xmp.iter().copied().filter(|id| opts.keep_sidecars || sidecar_stated.contains_key(id)).collect();
+    s.record_xmp_stamps_stating(&read, true, Some(&sidecar_stated));
     // Edit In versions (TIFF/PSD with an xmpMM:DerivedFrom link) stack on their source again
     crate::cmd::edit_in::stack_derived(s, &with_xmp);
     if s.import_defaults.remove_dust {
@@ -4009,6 +4133,15 @@ fn joining(library: &lcc_catalog::Catalog, browsed: &HashMap<PhotoId, Vec<PhotoI
 /// and its own edits stay (the presets go on top of them). Ported from OneSlips (LR-IMP-WINDOW).
 fn promote_ops(s: &Session, id: PhotoId, opts: &ImportOptions, now: &str, ops: &mut Vec<Op>) {
     let Some(old) = s.catalog.photo(id) else { return };
+    if opts.keep_sidecars {
+        // another app's catalog describes the photo from now on, which is no edit of its file: it gets a baseline of that,
+        // in place of the one from when it was browsed
+        if old.embedded.is_some() {
+            ops.push(Op::SetEmbeddedStamp { id, stamp: None });
+        }
+    } else if let Some(stamp) = crate::embedded_sync::baseline_of_joining(s, old) {
+        ops.push(Op::SetEmbeddedStamp { id, stamp: Some(stamp) });
+    }
     let mut p = (**old).clone();
     let history0 = p.history.len();
     // browsed before the app kept serial numbers: the file's, so its body is known from now on
@@ -4052,7 +4185,7 @@ pub(crate) fn finish_moves(s: &mut Session, placed: Vec<crate::import_move::Plac
         lcc_testkit::crash::step(&p.dst);
     }
     let saved = if s.backup_running() {
-        Err(EngineError::Other("a backup of the catalog is being made".into()))
+        Err(EngineError::Other(lcc_brand::msgid("a backup of the catalog is being made").into()))
     } else {
         s.persist().and_then(|()| s.flush_catalog())
     };
@@ -4188,6 +4321,7 @@ impl Session {
             kept: None,
             placement: None,
             larger_face_keys: Vec::new(),
+            latest_max_edge: None,
         };
         let embedded = match (&self.media.preview_loader, c.kind) {
             (Some(l), MediaKind::Raw) => Some((c.path.clone(), l.clone(), edge)),
@@ -4253,6 +4387,7 @@ mod prepared_tests {
             stored: "/w/ready.jpg".into(),
             info: Default::default(),
             sidecar: None,
+            own_packet: false,
             placed: None,
             promote: None,
             dng_not_made: None,
@@ -4269,7 +4404,7 @@ mod prepared_tests {
                 interrupted("/w/reader.jpg", Interruption::SchedulerStopped),
                 interrupted("/w/half-copied.jpg", Interruption::OutcomeUnknown),
                 PreparedItem::Failed("/w/broken.jpg".into(), "bad".into()),
-                PreparedItem::Duplicate { path: "/w/dup.jpg".into(), existing: None, reason: "content", hash: None },
+                PreparedItem::Duplicate { path: "/w/dup.jpg".into(), existing: None, reason: "content", hash: None, size: None },
                 PreparedItem::Kept(Kept { path: "/w/kept.jpg".into(), reason: "…".into() }),
             ],
             ..Default::default()
@@ -4378,6 +4513,7 @@ mod prepared_tests {
             stored: path.to_string_lossy().into(),
             info: ProbeInfo { format: "JPG".into(), ..ProbeInfo::default() },
             sidecar: None,
+            own_packet: false,
             placed: None,
             promote: None,
             dng_not_made: None,
@@ -4435,6 +4571,7 @@ mod prepared_tests {
                     stored: raw,
                     info: ProbeInfo { format: "NEF".into(), ..ProbeInfo::default() },
                     sidecar: None,
+                    own_packet: false,
                     placed: None,
                     promote: None,
                     dng_not_made: Some(ImportWarningCode::DngMemoryHeld),

@@ -23,6 +23,7 @@ Sandboxed WebAssembly modules executed via `wasmi` (`crates/plugins`, `lcc-plugi
 - **Pictures (feature `pictures`):** Optional `"icon"` (square SVG) and `"header"` (`"<svg…>"` or `{"dark":…,"light":…}`) ≤ 24 KiB each within 64 KiB manifest; untrusted SVG (own shapes only, no linked/embedded images). Invalid SVGs dropped and logged (`plugin.inspectFile` `dropped`; `plugin.list` `icon`/`header` booleans; `plugin.picture {id, picture?, theme?}`).
 - **About (feature `about`):** Optional `"homepage"`, `"repository"`, `"changelog"` (`https://` plain host + optional port, no `@` userinfo, ≤ 2 KiB), `"license"` (SPDX text, ≤ 256 B); no control/invisible chars. GitHub `repository` adds `issues` (`/issues` link, *Report a Problem*). Invalid fields dropped (not install error) and listed in `dropped` / log; returned as `about: {homepage?, repository?, changelog?, license?, issues?}`.
 - **Commands:** Run via `plugin.run {plugin, command, args?, ids?, source?, wait?}`; listed via `plugin.commands`. Dialog field types: `text` (`default`), `number` (`min`, `max`, `default`), `bool` (`default`), `choice` (`options`, `default`). Host validates and clamps numbers.
+- **Names and labels:** the plug-in's `name` and the names and labels of commands, menus, dialog and setting fields, the publish service, export destinations, metadata fields and programs carry no control or invisible characters (zero-width joiners are allowed, for scripts and emoji that need them); a manifest that does is refused.
 
 ## Settings, Remembered Values & Prepare Steps (`settings`)
 

@@ -186,7 +186,7 @@ fn a_new_picture_is_never_taken_for_one_that_is_gone() {
         let d = c.disk().unwrap();
         let k = key(&format!("k{i}"));
         let img = Arc::new(img);
-        d.put_shared(k, &img);
+        assert!(d.put_shared(k, &img), "{i}");
         assert!(holds(&dir, k, &img), "{i}");
         assert!(d.remembered() <= share::MAX_RECENT);
     }
@@ -199,7 +199,7 @@ fn linking_an_already_linked_file_again_leaves_nothing_behind() {
     let d = c.disk().unwrap();
     let img = picture(10);
     for name in ["a", "b", "b", "a", "a", "b"] {
-        d.put_shared(key(name), &img);
+        assert!(d.put_shared(key(name), &img), "{name}");
         assert!(leftovers(&dir).is_empty(), "after {name}");
     }
     assert!(holds(&dir, key("a"), &img));
@@ -448,5 +448,22 @@ fn a_cleanup_stopped_between_two_names_keeps_the_picture_and_the_count() {
     assert_eq!(left.len(), 1);
     assert_eq!((d.size(), stored(&dir), counted_again(&dir)), (len, len, len));
     assert!(PreviewCache::with_disk(1 << 26, &dir, 1 << 30).get(left[0]).is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A latest picture kept with a record is still one more name of its picture's file, and the record is
+/// the one of that picture, also in the next session.
+#[test]
+fn a_latest_picture_with_a_record_is_linked_and_keeps_its_record() {
+    let (c, dir) = cache("record");
+    for (seed, record) in [(1, &b"first"[..]), (2, &b"second"[..])] {
+        let img = picture(seed);
+        assert!(c.put_at(c.generation(), key("real"), img.clone()));
+        assert!(c.put_latest_with(c.generation(), key("alias"), key("real"), img.clone(), true, Some(record)));
+        assert!(holds(&dir, key("alias"), &img));
+        assert!(one_file(&file(&dir, key("alias")), &file(&dir, key("real"))));
+        let next = PreviewCache::with_disk(1 << 26, &dir, 1 << 30);
+        assert_eq!(next.get_latest_with(key("alias")).and_then(|(_, r)| r).as_deref(), Some(record));
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

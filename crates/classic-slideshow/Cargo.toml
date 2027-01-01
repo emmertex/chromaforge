@@ -22,6 +22,7 @@ lcc-catalog = { workspace = true }
 lcc-readcap = { workspace = true }
 lcc-pipeline = { workspace = true }
 lcc-engine = { workspace = true }
+lcc-layout = { workspace = true }
 lcc-codecs = { workspace = true }
 lcc-pdf = { workspace = true }
 lcc-brand = { workspace = true }

@@ -299,7 +299,7 @@ pub fn warning_message<'a>(warning: &'a str, f: &PluginFilter) -> Option<&'a str
 /// An entry's parameters as the module gets them: its values, `encoding`, and `_analysis`.
 pub fn filter_params(f: &PluginFilter, encoding: &str) -> Value {
     let mut m = f.params.clone();
-    m.insert("encoding".into(), Value::from(encoding));
+    m.insert(lcc_filters::ENCODING_PARAM.into(), Value::from(encoding));
     if let Some(a) = &f.analysis {
         m.insert("_analysis".into(), a.clone());
     }

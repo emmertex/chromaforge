@@ -470,7 +470,7 @@ impl Store {
             let mut out = BufWriter::new(std::fs::File::create(&tmp_path).map_err(tmp_error)?);
             self.write_to(&mut out).map_err(tmp_error)?;
             let f = out.into_inner().map_err(|e| tmp_error(e.into_error()))?;
-            f.sync_all().map_err(tmp_error)?;
+            lcc_sysmem::sync_file(&f, false).map_err(tmp_error)?;
         }
         std::fs::rename(&tmp_path, path).map_err(|e| StoreError::Io { path: path.display().to_string(), message: e.to_string() })?;
         self.dirty = false;
@@ -600,6 +600,19 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("ml-embeddings-m.bin");
         (dir, path)
+    }
+
+    /// A library on an SMB share (issue #1407) refuses the full flush: the index is still saved.
+    #[test]
+    fn the_store_is_saved_where_the_full_flush_is_refused() {
+        let (_dir, path) = temp_store("ml-store-smb");
+        let mut store = Store::new("clip@1234", 3).unwrap();
+        store.insert(1, 1, vec![1.0, 0.0, 0.0]).unwrap();
+        let _smb = lcc_sysmem::full_sync_unsupported();
+        let before = lcc_sysmem::plain_fsyncs_on_this_thread();
+        store.save_atomic(&path).unwrap();
+        assert_eq!(lcc_sysmem::plain_fsyncs_on_this_thread() - before, 1);
+        assert_eq!(Store::load(&path, "clip@1234", 3, None).unwrap().len(), 1);
     }
 
     #[test]

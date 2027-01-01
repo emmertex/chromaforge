@@ -6,6 +6,10 @@ use serde_json::{Map, Value, json};
 use crate::about::About;
 use crate::permissions::Permissions;
 use crate::{Error, Result};
+pub use lcc_pluginkit::picture::{Header, MAX_PICTURE_BYTES};
+use lcc_pluginkit::picture::{dropped_pictures, svg_document};
+pub(crate) use lcc_pluginkit::text::valid_id;
+use lcc_pluginkit::text::{hidden_in_label, shows_cleanly};
 
 pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 pub const MAX_COMMANDS: usize = 64;
@@ -214,41 +218,6 @@ pub struct Manifest {
     /// What the plug-in's author should put right, though the host does without it: its log says so. Set by [`Manifest::parse`].
     #[serde(skip)]
     pub advice: Vec<String>,
-}
-
-/// The largest picture (`icon`, each `header` theme) a manifest may carry: a logo drawn as paths
-/// is a few kilobytes. The manifest as a whole stays within [`MAX_MANIFEST_BYTES`].
-pub const MAX_PICTURE_BYTES: usize = 24 * 1024;
-
-/// A plug-in's header picture (see [`Manifest::header`]): SVG documents for dark and light
-/// interface themes, at least one of them.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Header {
-    pub dark: Option<String>,
-    pub light: Option<String>,
-}
-
-/// `v` as an SVG document of at most [`MAX_PICTURE_BYTES`], or `None`.
-fn svg_document(v: Option<&serde_json::Value>) -> Option<String> {
-    let t = v?.as_str()?.trim();
-    (t.len() <= MAX_PICTURE_BYTES && (t.starts_with("<svg") || t.starts_with("<?xml")) && t.contains("</svg>")).then(|| t.to_string())
-}
-
-impl Header {
-    fn parse(v: &serde_json::Value) -> Option<Header> {
-        let h = match v {
-            serde_json::Value::String(_) => Header { dark: svg_document(Some(v)), light: None },
-            _ => Header { dark: svg_document(v.get("dark")), light: svg_document(v.get("light")) },
-        };
-        (h.dark.is_some() || h.light.is_some()).then_some(h)
-    }
-
-    /// The picture for a dark (`true`) or light interface theme, or the other one when the
-    /// plug-in gives only one.
-    pub fn for_theme(&self, dark: bool) -> &str {
-        let (want, other) = if dark { (&self.dark, &self.light) } else { (&self.light, &self.dark) };
-        want.as_deref().or(other.as_deref()).unwrap_or_default()
-    }
 }
 
 /// An export destination ("Upload to my server").
@@ -609,42 +578,9 @@ fn show_path(path: &[Step]) -> String {
     s
 }
 
-pub(crate) fn valid_id(id: &str) -> bool {
-    (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-}
-
 /// Plug-in manifest fields read leniently (a picture the host can't use is dropped, not an
 /// error): never reported as unknown.
 const LENIENT: &[&str] = &["icon", "header", "homepage", "repository", "changelog", "license", "updateUrl", "commands.*.dialogKeeps"];
-
-/// Names in `dropped` each picture of `raw` (`icon`, `header`, or a header's `dark` / `light`)
-/// that is there but isn't an SVG document of at most [`MAX_PICTURE_BYTES`], so `parse` kept none of it.
-fn dropped_pictures(raw: &Value, dropped: &mut Vec<String>) {
-    let why = "not an SVG document of at most {} KiB";
-    let why = why.replace("{}", &(MAX_PICTURE_BYTES / 1024).to_string());
-    if raw.get("icon").is_some_and(|v| !v.is_null() && svg_document(Some(v)).is_none()) {
-        dropped.push(format!("icon: {why}"));
-    }
-    match raw.get("header") {
-        None | Some(Value::Null) => {}
-        Some(h @ Value::String(_)) => {
-            if svg_document(Some(h)).is_none() {
-                dropped.push(format!("header: {why}"));
-            }
-        }
-        Some(h) => {
-            let named = ["dark", "light"].into_iter().filter_map(|k| h.get(k).map(|v| (k, v))).collect::<Vec<_>>();
-            if named.is_empty() {
-                dropped.push("header: neither `dark` nor `light` given".to_string());
-            }
-            for (k, v) in named {
-                if svg_document(Some(v)).is_none() {
-                    dropped.push(format!("header.{k}: {why}"));
-                }
-            }
-        }
-    }
-}
 
 /// The commands of `raw` whose `dialogKeeps` isn't one the host knows, and those whose dialog names none: a line for each
 /// of the two that there is.
@@ -697,8 +633,8 @@ impl Manifest {
         if !valid_id(&self.id) {
             return bad(format!("id {:?} must be 1-64 characters of A-Z a-z 0-9 . _ -", self.id));
         }
-        if self.name.trim().is_empty() || self.name.len() > 128 {
-            return bad("name must be 1-128 bytes".into());
+        if !shows_cleanly(&self.name) || self.name.len() > 128 {
+            return bad("name must be 1-128 bytes of text with no control or invisible characters".into());
         }
         if self.requires.len() > MAX_REQUIRES {
             return bad(format!("at most {MAX_REQUIRES} names in requires"));
@@ -718,8 +654,8 @@ impl Manifest {
             if !valid_id(&c.id) || !seen.insert(c.id.as_str()) {
                 return bad(format!("command id {:?} is invalid or repeated", c.id));
             }
-            if c.label.trim().is_empty() || c.label.len() > 128 || c.menu.len() > 256 {
-                return bad(format!("command {:?}: label must be 1-128 bytes, menu at most 256", c.id));
+            if !shows_cleanly(&c.label) || c.label.len() > 128 || c.menu.len() > 256 || c.menu.chars().any(hidden_in_label) {
+                return bad(format!("command {:?}: label must be 1-128 bytes, menu at most 256, neither with invisible characters", c.id));
             }
             if c.dialog.len() > MAX_FIELDS {
                 return bad(format!("command {:?}: at most {MAX_FIELDS} dialog fields", c.id));
@@ -761,7 +697,7 @@ impl Manifest {
             return bad(format!("at most {MAX_QUICK_ACTIONS} commands with `quickAction`"));
         }
         if let Some(p) = &self.publish
-            && (!valid_id(&p.id) || p.name.trim().is_empty())
+            && (!valid_id(&p.id) || !shows_cleanly(&p.name))
         {
             return bad("publish service needs an id and a name".into());
         }
@@ -776,7 +712,7 @@ impl Manifest {
         }
         let mut seen = std::collections::BTreeSet::new();
         for d in &self.export_destinations {
-            if !valid_id(&d.id) || !seen.insert(d.id.as_str()) || d.name.trim().is_empty() || d.name.len() > 128 {
+            if !valid_id(&d.id) || !seen.insert(d.id.as_str()) || !shows_cleanly(&d.name) || d.name.len() > 128 {
                 return bad(format!("export destination {:?}: needs a unique id and a 1-128 byte name", d.id));
             }
             if d.dialog.len() > MAX_FIELDS {
@@ -801,7 +737,7 @@ impl Manifest {
         }
         let mut seen = std::collections::BTreeSet::new();
         for f in &self.metadata_fields {
-            if !seen.insert(f.key.as_str()) || f.label.trim().is_empty() {
+            if !seen.insert(f.key.as_str()) || !shows_cleanly(&f.label) {
                 return bad(format!("metadata field {:?}: needs a unique key and a label", f.key));
             }
             f.as_field().validate(false).map_err(|e| Error::Manifest(format!("metadata field: {e}")))?;
@@ -814,7 +750,7 @@ impl Manifest {
         }
         let mut seen = std::collections::BTreeSet::new();
         for f in &self.settings {
-            if !seen.insert(f.key.as_str()) || f.label.trim().is_empty() {
+            if !seen.insert(f.key.as_str()) || !shows_cleanly(&f.label) {
                 return bad(format!("setting {:?}: needs a unique key and a label", short(&f.key)));
             }
             f.validate(f.prepare).map_err(|e| Error::Manifest(format!("setting: {e}")))?;
@@ -868,7 +804,7 @@ impl Manifest {
 impl Field {
     /// `run_time`: the plug-in may give a choice's options at run time, so it may declare none.
     fn validate(&self, run_time: bool) -> std::result::Result<(), String> {
-        if !valid_id(&self.key) || self.label.len() > 128 {
+        if !valid_id(&self.key) || self.label.len() > 128 || self.label.chars().any(hidden_in_label) {
             return Err(format!("field {:?}: bad key or label", short(&self.key)));
         }
         match &self.kind {
@@ -1076,6 +1012,36 @@ mod tests {
         }
         let huge = format!("<svg>{}</svg>", "x".repeat(MAX_PICTURE_BYTES));
         assert!(with(json!({"icon": huge})).icon.is_none());
+    }
+
+    /// A name or label the user reads carries no character that draws nothing or reorders it, and draws something.
+    #[test]
+    fn names_and_labels_show_as_they_read() {
+        let manifest = |at: &str, text: &str| {
+            let t = |here: &str| if here == at { text } else { "Plain" };
+            json!({
+                "id": "a", "name": t("name"),
+                "requires": ["publishServices", "programRun"],
+                "commands": [{"id": "c", "label": t("command"), "menu": t("menu"), "dialog": [{"key": "d", "label": t("dialog"), "type": "bool"}]}],
+                "publish": {"id": "p", "name": t("publish")},
+                "exportDestinations": [{"id": "e", "name": t("destination")}],
+                "metadataFields": [{"key": "m", "label": t("field"), "type": "text"}],
+                "settings": [{"key": "s", "label": t("setting"), "type": "bool"}],
+                "permissions": {"programs": [{"id": "g", "name": t("program"), "linuxExe": "tool"}]}
+            })
+        };
+        let parse = |at: &str, text: &str| Manifest::parse(manifest(at, text).to_string().as_bytes());
+        for at in ["name", "command", "menu", "dialog", "publish", "destination", "field", "setting", "program"] {
+            for good in ["Plain", "نمی\u{200C}شود", "👩\u{200D}🚀"] {
+                parse(at, good).unwrap_or_else(|e| panic!("{at} {good:?}: {e}"));
+            }
+            for bad in ["exe\u{202E}txt", "a\u{200B}b", "a\u{2028}b", "a\u{E0041}"] {
+                assert!(parse(at, bad).is_err(), "{at} {bad:?}");
+            }
+        }
+        for at in ["name", "command", "publish", "destination", "field", "setting", "program"] {
+            assert!(parse(at, "\u{3164}").is_err(), "{at}: nothing to see");
+        }
     }
 
     #[test]

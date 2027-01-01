@@ -8,11 +8,7 @@
 //! (row-major, little-endian) pin the decode; the renders were inspected by eye at 100 %. Missing files are skipped.
 
 use lcc_raw::{RawData, decode, probe_info};
-use std::path::{Path, PathBuf};
-
-fn corpus() -> PathBuf {
-    lcc_brand::env_os("CORPUS").map(PathBuf::from).unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
-}
+use lcc_testkit::corpus;
 
 /// Correlation of the two greens of each 2×2 cell, averaged over a `gw × gh` grid of the image.
 fn green_pair_correlation(raw: &lcc_raw::RawImage, gw: usize, gh: usize) -> f64 {
@@ -52,13 +48,7 @@ fn gopro_gpr_bodies_decode() {
         ("gpr-hero11-7319.gpr", (5568, 4872), (0, 1), 4095.0, 0x0583_4b55_ae70_56f7),
         ("gpr-fusion-7370.gpr", (3104, 3000), (0, 0), 16383.0, 0x9f34_c7b9_74a9_85e6),
     ];
-    let mut seen = 0;
-    for &(name, sensor, red, white, hash) in cases {
-        let path = corpus().join("raw").join(name);
-        let Ok(bytes) = std::fs::read(&path) else {
-            lcc_testkit::skip!(Corpus, "{} absent", path.display());
-            continue;
-        };
+    let seen = corpus::each_case("raw", cases, |name, bytes, &(_, sensor, red, white, hash)| {
         let t0 = std::time::Instant::now();
         let raw = decode(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
         let ms = t0.elapsed().as_secs_f64() * 1e3;
@@ -77,7 +67,6 @@ fn gopro_gpr_bodies_decode() {
         eprintln!("{name:24} {}x{} in {ms:.0} ms: greens r = {r:.5}, hash {actual:#018x}", raw.width, raw.height);
         assert!(r > 0.99, "{name}: the two greens of each cell disagree (r = {r:.5})");
         assert_eq!(actual, hash, "{name}: sensor pixels differ from the pinned decode");
-        seen += 1;
-    }
+    });
     eprintln!("GoPro GPR bodies checked on {seen} files");
 }
