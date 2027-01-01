@@ -19,7 +19,7 @@ reasons! {
     READ_ONLY = "the file is read-only";
     NOT_PERMITTED = "you do not have permission to change the file";
     READ_ONLY_VOLUME = "the file is on a read-only volume";
-    OTHER_OWNER = "the file belongs to another user or group, which a rewrite would change";
+    OTHER_OWNER = lcc_catalog::safe_file::OWNER_NOT_KEPT;
     TOO_LARGE = "the file is too large to be rewritten";
     EXTENDED_XMP = "its XMP continues in an extended packet, which is not supported";
     NEW_HEADER = "its new JPEG header would not be readable";
