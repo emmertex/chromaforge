@@ -966,6 +966,7 @@ fn a_position_off_the_globe_is_held() {
             stars_unstated: false,
             regions_partial: false,
             regions_extra: false,
+            header_short: false,
         };
         catalog_ops(&p, &file, gps, gps, &s.catalog.label_names(), &path, false)
     };
@@ -3902,4 +3903,114 @@ fn a_read_of_a_partly_unreadable_region_list_takes_added_names() {
     let r = read_selected(&mut s);
     assert_eq!((r["read"].as_u64(), r["held"].as_u64()), (Some(1), Some(0)), "{r}");
     assert_eq!(people_of(&s.catalog.photo(id).unwrap().meta.regions), ["face\u{1f}Ada", "face\u{1f}Cara"]);
+}
+
+// ---- a packet that is not all there, and headers an import reads ----
+
+#[test]
+fn a_cut_off_packet_is_unreadable_and_clears_nothing() {
+    let whole = lcc_meta::write_xmp(
+        &lcc_meta::Metadata {
+            rating: Some(4),
+            title: Some("Dunes at dawn".into()),
+            caption: Some("Sand".into()),
+            keywords: vec!["Beach".into()],
+            ..Default::default()
+        },
+        None,
+    );
+    let (_src, file, mut s, id) = imported("cut-packet", Some(&whole), None);
+    assert_eq!(state(&check(&mut s)), "inSync");
+    let before = s.catalog.photo(id).unwrap().meta.clone();
+    // cut after the title, inside it, and before any property
+    for cut in [whole.find("</dc:title>").unwrap() + "</dc:title>".len(), whole.find("at dawn").unwrap(), whole.find("<rdf:Description").unwrap()] {
+        jpeg(&file, Some(&whole[..cut]), None);
+        for r in [check(&mut s), read_selected(&mut s), sync(&mut s, json!({"confirm": true}))] {
+            assert_eq!(state(&r), "unreadable", "cut at {cut}: {r}");
+            assert_eq!(r["photos"][0]["why"], json!("its XMP packet is cut off or too large to be read whole"), "{r}");
+        }
+        assert_eq!(s.catalog.photo(id).unwrap().meta, before, "cut at {cut}");
+        assert_eq!(s.catalog.photo(id).unwrap().rating, 4);
+    }
+    jpeg(&file, Some(&whole), None);
+    assert_eq!(state(&check(&mut s)), "inSync");
+}
+
+/// Keys so long that the reader leaves properties out: what is left out is not a value that was removed.
+#[test]
+fn a_packet_too_large_to_read_whole_is_unreadable() {
+    let name = "n".repeat(2000);
+    let open: String = (0..12).map(|i| format!("<xmp:{name}{i} rdf:parseType=\"Resource\">")).collect();
+    let close: String = (0..12).rev().map(|i| format!("</xmp:{name}{i}>")).collect();
+    let leaves: String = (0..60).map(|i| format!("<xmp:leaf{i}>v</xmp:leaf{i}>")).collect();
+    let xmp = with_element(&format!("{open}{leaves}{close}\n"));
+    assert!(lcc_meta::parse_xmp(&xmp).unwrap().properties_truncated, "the fixture");
+    let (_src, _file, mut s, _id) = imported("huge-packet", Some(&xmp), None);
+    assert_eq!(state(&check(&mut s)), "unreadable");
+}
+
+/// A packet of blanks says nothing, and is no damaged one.
+#[test]
+fn a_blank_packet_is_no_cut_off_one() {
+    let (_src, file, mut s, _id) = imported("blank-packet", None, None);
+    let plain = std::fs::read(&file).unwrap();
+    std::fs::write(&file, with_segment(&plain, 0xe1, b"http://ns.adobe.com/xap/1.0/\0    \0")).unwrap();
+    assert_eq!(state(&check(&mut s)), "inSync");
+}
+
+/// `bytes` with `extra` put in at `at`.
+fn inserted(bytes: &[u8], at: usize, extra: &[u8]) -> Vec<u8> {
+    [&bytes[..at], extra, &bytes[at..]].concat()
+}
+
+/// Where the segment that holds the XMP packet ends.
+fn after_xmp(bytes: &[u8]) -> usize {
+    let signature = b"http://ns.adobe.com/xap/1.0/\0";
+    let at = bytes.windows(signature.len()).position(|w| w == signature).unwrap();
+    at - 2 + usize::from(u16::from_be_bytes([bytes[at - 2], bytes[at - 1]]))
+}
+
+#[test]
+fn a_header_the_import_reads_is_compared_and_not_written() {
+    let (_src, file, mut s, id) = imported("odd-header", Some(&packet(2, "Before")), None);
+    assert_eq!(state(&check(&mut s)), "inSync");
+    let plain = std::fs::read(&file).unwrap();
+    // a second start-of-image marker, and a byte that is no marker after the packet
+    for bytes in [inserted(&plain, 2, &[0xff, 0xd8]), inserted(&plain, after_xmp(&plain), &[0x00])] {
+        std::fs::write(&file, &bytes).unwrap();
+        assert_eq!(lcc_meta::extract(&bytes).title.as_deref(), Some("Before"), "the import reads it");
+        let r = check(&mut s);
+        assert_eq!(state(&r), "inSync", "{r}");
+    }
+    // a new value before such a byte is taken only when told to
+    let changed = jpeg(&file, Some(&packet(2, "There")), None);
+    std::fs::write(&file, inserted(&changed, after_xmp(&changed), &[0x00])).unwrap();
+    let r = read_selected(&mut s);
+    assert_eq!((&r["photos"][0]["held"], title(&s, id).as_str()), (&json!(["title"]), "Before"), "{r}");
+    let r = read(&mut s, json!({"confirm": true, "overwrite": true}));
+    assert_eq!((r["read"].as_u64(), title(&s, id).as_str()), (Some(1), "There"), "{r}");
+    // the writer still refuses both
+    for bytes in [inserted(&plain, 2, &[0xff, 0xd8]), inserted(&plain, after_xmp(&plain), &[0x00])] {
+        std::fs::write(&file, &bytes).unwrap();
+        edit(&mut s, id, |m| m.title.push('!'));
+        refused(&mut s, id, &file, "unreadable");
+    }
+}
+
+/// A byte that is no marker hides everything behind it: what is not seen is not taken for removed.
+#[test]
+fn a_header_that_stops_early_clears_nothing() {
+    let (_src, file, mut s, id) = imported("early-stop", Some(&packet(2, "Before")), None);
+    assert_eq!(state(&check(&mut s)), "inSync");
+    let plain = std::fs::read(&file).unwrap();
+    // a comment, then the stray byte: the packet is behind it
+    std::fs::write(&file, inserted(&with_segment(&plain, 0xfe, b"c"), 7, &[0x00])).unwrap();
+    for p in [json!({"confirm": true}), json!({"confirm": true, "overwrite": true})] {
+        let r = read(&mut s, p);
+        assert_eq!((&r["photos"][0]["held"], r["read"].as_u64()), (&json!(["rating", "title"]), Some(0)), "{r}");
+        assert_eq!((title(&s, id).as_str(), s.catalog.photo(id).unwrap().rating), ("Before", 2));
+    }
+    // nothing at all before it: no header to compare
+    std::fs::write(&file, inserted(&plain, 2, &[0x00])).unwrap();
+    assert_eq!(state(&check(&mut s)), "unreadable");
 }

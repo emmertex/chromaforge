@@ -7447,6 +7447,7 @@
   "its JPEG header can't be read": "não é possível ler o cabeçalho JPEG dele",
   "its XMP continues in an extended packet, which is not supported": "o XMP dele continua em um pacote estendido, o que não é compatível",
   "its XMP packet can't be read:": "não é possível ler o pacote XMP dele:",
+  "its XMP packet is cut off or too large to be read whole": "o pacote XMP dele está cortado ou é grande demais para ser lido por inteiro",
   "its new JPEG header would not be readable": "o novo cabeçalho JPEG dele não poderia ser lido",
   "just now": "agora mesmo",
   "keep names": "manter nomes",

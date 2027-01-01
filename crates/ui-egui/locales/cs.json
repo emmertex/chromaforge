@@ -7447,6 +7447,7 @@
   "its JPEG header can't be read": "jeho hlavičku JPEG nelze přečíst",
   "its XMP continues in an extended packet, which is not supported": "jeho XMP pokračuje v rozšířeném paketu, což není podporováno",
   "its XMP packet can't be read:": "jeho paket XMP nelze přečíst:",
+  "its XMP packet is cut off or too large to be read whole": "jeho XMP paket je uříznutý nebo příliš velký na to, aby šel přečíst celý",
   "its new JPEG header would not be readable": "jeho novou hlavičku JPEG by nebylo možné přečíst",
   "just now": "právě teď",
   "keep names": "ponechat názvy",

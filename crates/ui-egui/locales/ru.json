@@ -7447,6 +7447,7 @@
   "its JPEG header can't be read": "не удаётся прочитать его заголовок JPEG",
   "its XMP continues in an extended packet, which is not supported": "его XMP продолжается в расширенном пакете, что не поддерживается",
   "its XMP packet can't be read:": "не удаётся прочитать его пакет XMP:",
+  "its XMP packet is cut off or too large to be read whole": "его XMP-пакет обрезан или слишком велик, чтобы прочитать его целиком",
   "its new JPEG header would not be readable": "его новый заголовок JPEG не удалось бы прочитать",
   "just now": "только что",
   "keep names": "сохранить имена",

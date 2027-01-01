@@ -7447,6 +7447,7 @@
   "its JPEG header can't be read": "sen JPEG-otsaketta ei voi lukea",
   "its XMP continues in an extended packet, which is not supported": "sen XMP jatkuu laajennetussa paketissa, jota ei tueta",
   "its XMP packet can't be read:": "sen XMP-pakettia ei voi lukea:",
+  "its XMP packet is cut off or too large to be read whole": "sen XMP-paketti on katkennut tai liian suuri luettavaksi kokonaan",
   "its new JPEG header would not be readable": "sen uutta JPEG-otsaketta ei voisi lukea",
   "just now": "juuri nyt",
   "keep names": "säilytä nimet",

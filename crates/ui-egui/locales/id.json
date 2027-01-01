@@ -7446,6 +7446,7 @@
   "its JPEG header can't be read": "header JPEG-nya tidak dapat dibaca",
   "its XMP continues in an extended packet, which is not supported": "XMP-nya berlanjut di paket yang diperluas, yang tidak didukung",
   "its XMP packet can't be read:": "paket XMP-nya tidak dapat dibaca:",
+  "its XMP packet is cut off or too large to be read whole": "paket XMP-nya terpotong atau terlalu besar untuk dibaca seluruhnya",
   "its new JPEG header would not be readable": "header JPEG barunya tidak akan dapat dibaca",
   "just now": "baru saja",
   "keep names": "pertahankan nama",

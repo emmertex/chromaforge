@@ -7447,6 +7447,7 @@
   "its JPEG header can't be read": "dess JPEG-huvud kan inte läsas",
   "its XMP continues in an extended packet, which is not supported": "dess XMP fortsätter i ett utökat paket, vilket inte stöds",
   "its XMP packet can't be read:": "dess XMP-paket kan inte läsas:",
+  "its XMP packet is cut off or too large to be read whole": "dess XMP-paket är avklippt eller för stort för att läsas i sin helhet",
   "its new JPEG header would not be readable": "dess nya JPEG-huvud skulle inte gå att läsa",
   "just now": "just nu",
   "keep names": "behåll namn",

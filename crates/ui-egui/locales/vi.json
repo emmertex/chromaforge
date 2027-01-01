@@ -7447,6 +7447,7 @@
   "its JPEG header can't be read": "không đọc được phần đầu JPEG của tệp",
   "its XMP continues in an extended packet, which is not supported": "XMP của tệp tiếp tục trong một gói mở rộng, vốn không được hỗ trợ",
   "its XMP packet can't be read:": "không đọc được gói XMP của tệp:",
+  "its XMP packet is cut off or too large to be read whole": "gói XMP của tệp bị cắt cụt hoặc quá lớn nên không đọc được trọn vẹn",
   "its new JPEG header would not be readable": "phần đầu JPEG mới của tệp sẽ không đọc được",
   "just now": "vừa xong",
   "keep names": "giữ tên",

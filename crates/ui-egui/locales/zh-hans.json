@@ -7448,6 +7448,7 @@
   "its JPEG header can't be read": "无法读取其 JPEG 文件头",
   "its XMP continues in an extended packet, which is not supported": "其 XMP 延续到扩展数据包中，不受支持",
   "its XMP packet can't be read:": "无法读取其 XMP 数据包：",
+  "its XMP packet is cut off or too large to be read whole": "其 XMP 数据包已被截断，或过大而无法完整读取",
   "its new JPEG header would not be readable": "其新的 JPEG 文件头将无法读取",
   "just now": "刚刚",
   "keep names": "保留名称",

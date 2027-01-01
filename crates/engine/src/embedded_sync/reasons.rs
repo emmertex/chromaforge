@@ -38,6 +38,7 @@ reasons! {
     NO_BASELINE = "there is no baseline to say which side is newer: read or write it";
     /// A flush leaves a change that waited: the photo had no baseline its file still agrees with.
     OTHERWISE = "the file says something else, and there is no baseline to say which side is newer: read or write the photo";
+    PACKET_CUT_OFF = "its XMP packet is cut off or too large to be read whole";
     /// The parser's words follow.
     PACKET_UNREADABLE = "its XMP packet can't be read:";
     /// The names of the categories follow.

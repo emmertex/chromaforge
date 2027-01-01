@@ -339,6 +339,9 @@ pub(crate) struct FileSide {
     /// The packet's region list states more than the app keeps ([`lcc_meta::XmpData::regions_hold_more`]): replacing
     /// it would lose that.
     pub regions_extra: bool,
+    /// The header stops at a byte that is no marker, as an import reads it too: what is behind it is not seen, so the
+    /// file does not say that a value is gone, or what it is now.
+    pub header_short: bool,
 }
 
 impl FileSide {
@@ -386,10 +389,17 @@ pub(crate) const MAX_ROWS: usize = 500;
 const HEAD_SPAN: u64 = 16 << 20;
 const HEAD_STEPS: usize = 4096;
 
-/// SOI and every whole marker segment before the first scan (or EOI), read from the start of `reader`: bytes that
-/// [`lcc_meta::extract`] and [`lcc_meta::embedded`] read like the file itself. `None` for anything else, or past
-/// `span` bytes / `steps` markers.
+/// [`jpeg_header`] without the word on whether it stopped early.
 pub(crate) fn jpeg_head(reader: &mut impl Read, span: u64, steps: usize) -> Option<Vec<u8>> {
+    jpeg_header(reader, span, steps).map(|(head, _)| head)
+}
+
+/// SOI and every whole marker segment before the first scan (or EOI), read from the start of `reader`: bytes that
+/// [`lcc_meta::extract`] and [`lcc_meta::embedded`] read like the file itself, whose walker also passes a repeated SOI
+/// and stops, keeping what it has, at a byte that is no marker (the second value says so). `None` for anything else,
+/// where nothing at all comes before such a byte, or past `span` bytes / `steps` markers.
+pub(crate) fn jpeg_header(reader: &mut impl Read, span: u64, steps: usize) -> Option<(Vec<u8>, bool)> {
+    let short = |out: Vec<u8>| (out.len() > 2).then_some((out, true));
     let mut r = reader.take(span);
     let mut out = vec![0u8; 2];
     r.read_exact(&mut out).ok()?;
@@ -401,7 +411,7 @@ pub(crate) fn jpeg_head(reader: &mut impl Read, span: u64, steps: usize) -> Opti
         r.read_exact(&mut m).ok()?;
         let [ff, mut marker] = m;
         if ff != 0xff {
-            return None;
+            return short(out);
         }
         // (fill bytes before a marker are not kept: the readers skip them)
         while marker == 0xff {
@@ -410,14 +420,14 @@ pub(crate) fn jpeg_head(reader: &mut impl Read, span: u64, steps: usize) -> Opti
             [marker] = b;
         }
         match marker {
-            0xd9 | 0xda => return Some(out),
-            0x00 | 0xd8 => return None,
-            0x01 | 0xd0..=0xd7 => continue,
+            0xd9 | 0xda => return Some((out, false)),
+            0x00 => return short(out),
+            0x01 | 0xd0..=0xd8 => continue,
             _ => {}
         }
         let mut len = [0u8; 2];
         r.read_exact(&mut len).ok()?;
-        let n = usize::from(u16::from_be_bytes(len)).checked_sub(2)?;
+        let Some(n) = usize::from(u16::from_be_bytes(len)).checked_sub(2) else { return short(out) };
         out.extend_from_slice(&[0xff, marker]);
         out.extend_from_slice(&len);
         let at = out.len();
@@ -448,13 +458,13 @@ impl<R: Read> Read for Noting<R> {
 /// The header of the original at `path`, opened without following links. An error says also whether it stands until
 /// something changes (a link, a file that is no JPEG), or may be gone the next time (a file that is offline, a failed
 /// read).
-pub(crate) fn read_head(path: &str) -> std::result::Result<Vec<u8>, (EmbeddedProblem, String, bool)> {
+pub(crate) fn read_head(path: &str) -> std::result::Result<(Vec<u8>, bool), (EmbeddedProblem, String, bool)> {
     let missing = || (EmbeddedProblem::Missing, reasons::MISSING.to_string(), false);
     match lcc_catalog::safe_file::open_regular(Path::new(path), std::fs::OpenOptions::new().read(true)) {
         Ok(Some(file)) => {
             // (the header is walked a few bytes at a time)
             let mut reader = Noting { inner: std::io::BufReader::new(file), failed: None };
-            let head = jpeg_head(&mut reader, HEAD_SPAN, HEAD_STEPS);
+            let head = jpeg_header(&mut reader, HEAD_SPAN, HEAD_STEPS);
             head.ok_or_else(|| match reader.failed {
                 Some(why) => (EmbeddedProblem::Unreadable, why, false),
                 None => (EmbeddedProblem::Unreadable, reasons::NO_HEADER.to_string(), true),
@@ -494,6 +504,11 @@ pub(crate) fn file_side(bytes: &[u8], p: &Photo, labels: &LabelNames) -> std::re
         Some(x) => {
             // (what `parse_sidecar` does, with the packet at hand for the regions)
             let packet = lcc_meta::parse_xmp(x).map_err(|why| (EmbeddedProblem::Unreadable, format!("{} {why}", reasons::PACKET_UNREADABLE)))?;
+            // what is not there was not removed (a packet of blanks and the padding's NULs says nothing at all)
+            let blank = x.trim_matches(|c: char| c.is_whitespace() || c == '\0').is_empty();
+            if !blank && (!crate::sidecar::packet_is_whole(x) || packet.properties_truncated) {
+                return Err((EmbeddedProblem::Unreadable, reasons::PACKET_CUT_OFF.to_string()));
+            }
             let sc = crate::sidecar::sidecar_from_xmp(&packet, crate::crs::Target::for_photo(p));
             let unreadable = sc.regions.is_none() && packet.values.contains_key("mwg-rs:Regions");
             let listed = packet
@@ -535,7 +550,18 @@ pub(crate) fn file_side(bytes: &[u8], p: &Photo, labels: &LabelNames) -> std::re
         gps: m.gps.map(|g| (g.latitude, g.longitude)),
     }
     .canonical();
-    Ok(FileSide { snapshot, meta: m, sidecar: sc, regions_unreadable, position_unreadable, stars_unstated, regions_partial, regions_extra })
+    let header_short = false;
+    Ok(FileSide {
+        snapshot,
+        meta: m,
+        sidecar: sc,
+        regions_unreadable,
+        position_unreadable,
+        stars_unstated,
+        regions_partial,
+        regions_extra,
+        header_short,
+    })
 }
 
 /// Whether somebody named in `before` is not named as often in `after`.
@@ -564,7 +590,12 @@ pub(crate) fn catalog_ops(
     overwrite: bool,
 ) -> (Vec<Op>, Photo, u16) {
     let mut q = p.clone();
-    let mut held = 0u16;
+    // a header that stops early is no source of truth: nothing is cleared by it, and what it does state is taken only
+    // when told to overwrite
+    let mut held = (0..EMBEDDED_CATEGORIES.len())
+        .filter(|c| file.header_short && has(read, *c) && (!overwrite || file.snapshot.is_empty(*c)))
+        .fold(0u16, |mask, c| mask | bit(c));
+    let read = read & !held;
     // (a text of blanks alone is compared as none, and stored as none)
     let text = |v: &Option<String>| v.as_deref().filter(|t| !t.trim().is_empty()).unwrap_or_default().to_string();
     if has(read, PICK) {
@@ -1501,8 +1532,8 @@ impl Work {
     fn look(&self) -> Came {
         self.permit.gate.pass(Stage::Read);
         let (p, how) = (&*self.photo, self.how);
-        let read = read_head(&self.path).and_then(|head| match file_side(&head, p, &self.labels) {
-            Ok(file) => Ok((head, file)),
+        let read = read_head(&self.path).and_then(|(head, header_short)| match file_side(&head, p, &self.labels) {
+            Ok(file) => Ok((head, FileSide { header_short, ..file })),
             Err((problem, why)) => Err((problem, why, true)),
         });
         let (head, file) = match read {

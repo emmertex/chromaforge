@@ -7447,6 +7447,7 @@
   "its JPEG header can't be read": "JPEG ヘッダーを読み取れません",
   "its XMP continues in an extended packet, which is not supported": "XMP が拡張パケットに続いており、これには対応していません",
   "its XMP packet can't be read:": "XMP パケットを読み取れません:",
+  "its XMP packet is cut off or too large to be read whole": "XMP パケットが途中で切れているか、大きすぎて全体を読み取れません",
   "its new JPEG header would not be readable": "新しい JPEG ヘッダーが読み取れなくなります",
   "just now": "たった今",
   "keep names": "名前を保持",
