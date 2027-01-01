@@ -837,6 +837,8 @@ fn prepare(
 #[cfg(test)]
 thread_local! {
     pub(crate) static BEFORE_REPLACE: std::cell::RefCell<Option<Box<dyn Fn(&Path)>>> = const { std::cell::RefCell::new(None) };
+    /// The same, between the look at the file and the read of the bytes that are written.
+    pub(crate) static BEFORE_REREAD: std::cell::RefCell<Option<Box<dyn Fn(&Path)>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Most time a call that waits for its files, or that moves files, gives a replace that was begun to end ([`Gate`]).
@@ -860,6 +862,9 @@ struct Gate {
     /// Tests: the [`Stage`] at which work on a file waits (0: none), and how much of it waits there now.
     held: AtomicU8,
     waiting: AtomicUsize,
+    /// Tests: how often work had to wait for its turn to replace a file.
+    #[cfg(test)]
+    queued: AtomicUsize,
 }
 
 impl Gate {
@@ -963,6 +968,10 @@ impl Permit {
             if !busy.replacing {
                 break;
             }
+            #[cfg(test)]
+            if !waited {
+                self.gate.queued.fetch_add(1, Ordering::Relaxed);
+            }
             waited = true;
             busy = self.gate.changed.wait(busy).unwrap_or_else(PoisonError::into_inner);
         }
@@ -1060,6 +1069,12 @@ fn first_sha1(p: &Photo, bytes: &[u8], hash: &str) -> Option<String> {
 fn write_original(work: &Work, look: &Look, wanted: u16) -> std::result::Result<Made, Refusal> {
     let original = Path::new(&work.path);
     replaceable(original)?;
+    #[cfg(test)]
+    BEFORE_REREAD.with(|h| {
+        if let Some(meanwhile) = h.borrow().as_ref() {
+            meanwhile(original);
+        }
+    });
     let bytes = lcc_catalog::safe_file::read_no_follow_max(original, MAX_JPEG).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => Refusal::missing(),
         std::io::ErrorKind::InvalidData => Refusal::standing(EmbeddedProblem::TooLarge, reasons::TOO_LARGE),
@@ -2386,9 +2401,73 @@ impl Session {
         self.embedded_run.gate.held.store(stage.map_or(0, |stage| stage as u8), Ordering::Relaxed);
     }
 
+    /// For tests: how often work on a file had to wait for another to be replaced.
+    #[cfg(test)]
+    pub(crate) fn embedded_turns_queued(&self) -> usize {
+        self.embedded_run.gate.queued.load(Ordering::Relaxed)
+    }
+
     /// For tests: the files whose work waits there now.
     #[doc(hidden)]
     pub fn embedded_work_held(&self) -> usize {
         self.embedded_run.gate.waiting.load(Ordering::Relaxed)
+    }
+}
+
+/// What no call of the app reaches; the rest is in `tests_embedded_sync.rs`.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn photo() -> Photo {
+        let source = lcc_catalog::Source::File { path: "photo.jpg".into() };
+        Photo::new(PhotoId(1), source, "photo.jpg", "JPEG", 8, 8, "2026-12-06T00:00:00Z")
+    }
+
+    /// The last net before a file is replaced: a new file that says something else in a category that was not written is
+    /// refused. No file was found that gets there, so the look at the old one is made to differ.
+    #[test]
+    fn a_write_that_would_change_what_was_not_asked_for_is_refused() {
+        let img = lcc_raster::Rgba8::from_fn(8, 8, |x, y| [x as u8, y as u8, 0, 255]);
+        let xmp = lcc_meta::write_xmp(&lcc_meta::Metadata { title: Some("Before".into()), ..Default::default() }, None);
+        let meta = lcc_codecs::EncodeMeta { xmp: Some(&xmp), ..Default::default() };
+        let bytes = lcc_codecs::encode_jpeg(&lcc_codecs::EncodeImage::rgba8(&img), 90, Default::default(), &meta).unwrap();
+        let mut p = photo();
+        p.meta.title = "After".into();
+        let labels = LabelNames::default();
+        let head = jpeg_head(&mut bytes.as_slice(), HEAD_SPAN, HEAD_STEPS).unwrap();
+        let catalog = EmbeddedSnapshot::of(&p, None);
+        let write = |caption: &str| {
+            let mut file = file_side(&head, &p, &labels).unwrap();
+            file.snapshot.caption = caption.into();
+            let look = Look {
+                prints: catalog.prints(),
+                catalog: catalog.clone(),
+                head: head.clone(),
+                file,
+                stamp: EmbeddedStamp::default(),
+                state: EmbeddedState::Unknown,
+                differing: bit(TITLE),
+            };
+            prepare(&bytes, &p, &labels, &look, bit(TITLE), lcc_catalog::embedded_state::EMBEDDED_ALL, false)
+        };
+        assert!(write("").is_ok_and(|made| made.new.is_some()), "the title alone goes in");
+        let refused = write("a caption the write would take away").err().unwrap();
+        assert_eq!((refused.problem, refused.standing), (Some(EmbeddedProblem::Held), true), "{}", refused.why);
+        assert_eq!(refused.why, format!("{} caption", reasons::ALSO_CHANGES));
+    }
+
+    /// Whoever took a permit back does not wait for a new file, so none may be begun.
+    #[test]
+    fn a_permit_taken_back_gives_no_leave_to_make_a_new_file() {
+        let gate = Arc::new(Gate::default());
+        let kept = Permit::new(&gate);
+        let staged = kept.stage();
+        assert!(staged.is_some() && !gate.clear_within(Duration::ZERO));
+        drop(staged);
+        let taken = Permit::new(&gate);
+        assert!(taken.withdraw());
+        let refused = taken.stage();
+        assert!(refused.is_none() && gate.clear_within(Duration::ZERO));
     }
 }

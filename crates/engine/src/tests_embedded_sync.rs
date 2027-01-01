@@ -1192,6 +1192,20 @@ fn every_category_round_trips_into_the_file_and_back() {
     }
 }
 
+/// An altitude says nothing without its place: it goes with the position.
+#[test]
+fn clearing_a_position_takes_its_altitude_along() {
+    let there = lcc_meta::Gps { latitude: 51.5, longitude: -0.125, altitude: Some(35.0) };
+    let xmp = lcc_meta::write_xmp(&lcc_meta::Metadata { gps: Some(there), ..Default::default() }, None);
+    let (_src, file, mut s, id) = imported("write-altitude", Some(&xmp), None);
+    s.execute("library.embeddedMetadataPreferences", &json!({"gps": true})).unwrap();
+    assert_eq!(state(&check(&mut s)), "inSync");
+    assert!(packet_of(&file).contains("exif:GPSAltitudeRef"), "the fixture");
+    edit(&mut s, id, |m| m.gps = None);
+    assert_eq!(write_selected(&mut s)["written"].as_u64(), Some(1));
+    assert!(!packet_of(&file).contains("exif:GPS"), "{}", packet_of(&file));
+}
+
 #[test]
 fn deleting_a_value_in_the_catalog_removes_it_from_the_file() {
     let (_src, file, mut s, id) = imported("write-delete", Some(&packet(3, "Dunes")), None);
@@ -1648,6 +1662,9 @@ fn read_only_files_are_refused() {
     let mut read_only = original.clone();
     read_only.set_readonly(true);
     std::fs::set_permissions(&file, read_only).unwrap();
+    // (for that reason, which holds for a user the system would let write the file all the same)
+    let r = write(&mut s, json!({}));
+    assert_eq!(r["photos"][0]["why"], json!(crate::embedded_sync::reasons::READ_ONLY), "{r}");
     refused(&mut s, id, &file, "readOnly");
     assert!(std::fs::metadata(&file).unwrap().permissions().readonly());
     std::fs::set_permissions(&file, original).unwrap();
@@ -1740,11 +1757,18 @@ impl Meanwhile {
         crate::embedded_sync::BEFORE_REPLACE.with(|h| *h.borrow_mut() = Some(Box::new(act)));
         Meanwhile
     }
+
+    /// The same, right before the file is read to be written.
+    fn before_reading(act: impl Fn(&Path) + 'static) -> Meanwhile {
+        crate::embedded_sync::BEFORE_REREAD.with(|h| *h.borrow_mut() = Some(Box::new(act)));
+        Meanwhile
+    }
 }
 
 impl Drop for Meanwhile {
     fn drop(&mut self) {
         crate::embedded_sync::BEFORE_REPLACE.with(|h| *h.borrow_mut() = None);
+        crate::embedded_sync::BEFORE_REREAD.with(|h| *h.borrow_mut() = None);
     }
 }
 
@@ -1771,6 +1795,24 @@ fn an_edit_by_another_program_between_read_and_replace_wins() {
         write_selected(&mut s)
     };
     assert_eq!((r["written"].as_u64(), r["failed"].as_u64(), listing(&src)), (Some(0), Some(1), Vec::new()), "{r}");
+}
+
+/// What is written goes over what was compared: a file that says something else by the time it is read is left.
+#[test]
+fn an_edit_by_another_program_before_the_file_is_read_for_writing_wins() {
+    let (src, file, mut s, id) = imported("write-reread", Some(&packet(2, "Before")), None);
+    assert_eq!(state(&check(&mut s)), "inSync");
+    edit(&mut s, id, |m| m.title = "Here".into());
+    let r = {
+        let _other = Meanwhile::before_reading(|path| {
+            jpeg(path, Some(&packet(2, "There")), None);
+        });
+        write_selected(&mut s)
+    };
+    assert_eq!((r["written"].as_u64(), r["failed"].as_u64()), (Some(0), Some(1)), "{r}");
+    assert_eq!(r["photos"][0]["why"], json!(crate::embedded_sync::reasons::FILE_CHANGED), "{r}");
+    assert_eq!((stated(&file).title.as_deref(), listing(&src)), (Some("There"), vec!["photo.jpg".to_string()]));
+    assert_eq!((status(&mut s, id), problem(&mut s, id)), (("catalogNewer".to_string(), true), None), "it can be tried again");
 }
 
 #[test]
@@ -1811,6 +1853,25 @@ fn the_catalog_follows_the_rewritten_file() {
     }
     assert_eq!(s.catalog.photo(id).unwrap().sha1, sha1);
     assert!(s.catalog.photo(copy).unwrap().embedded.is_none(), "a copy has no baseline of its own");
+}
+
+/// A duplicate imported on purpose has a key of its own, which it keeps when its file is written.
+#[test]
+fn a_written_duplicate_keeps_the_mark_of_its_own() {
+    let src = temp_dir("emb-write-dup");
+    let bytes = jpeg(&src.join("a.jpg"), Some(&packet(2, "Before")), None);
+    std::fs::write(src.join("b.jpg"), bytes).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()], "importDuplicates": true})).unwrap();
+    let marked: Vec<_> = s.catalog.photos().filter(|p| p.content_hash.as_deref().is_some_and(|h| h.contains(":dup"))).cloned().collect();
+    assert_eq!(marked.len(), 1, "the fixture");
+    let (id, name) = (marked[0].id, marked[0].file_name.clone());
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(state(&check(&mut s)), "inSync");
+    edit(&mut s, id, |m| m.title = "After".into());
+    assert_eq!(write_selected(&mut s)["written"].as_u64(), Some(1));
+    let now = lcc_preview::hash_bytes(&std::fs::read(src.join(name)).unwrap()).to_string();
+    assert_eq!(s.catalog.photo(id).unwrap().content_hash, Some(format!("{now}:dup{}", id.0)));
 }
 
 /// The pixels of a file that metadata was written into are the same: what was made from them stays the photo's, for its
@@ -2811,6 +2872,27 @@ fn no_two_files_are_replaced_at_once() {
     assert_eq!((status(&mut s, a).0.as_str(), status(&mut s, b).0.as_str()), ("catalogNewer", "inSync"), "the first one's word was dropped");
     let r = s.execute("photo.checkEmbeddedMetadata", &json!({"scope": "all"})).unwrap();
     assert_eq!((r["counts"]["inSync"].as_u64(), r["pending"].as_u64()), (Some(2), Some(0)), "{r}");
+}
+
+/// A file that waited for its turn is compared again: the wait can be long, and another program can have edited it where
+/// it is.
+#[test]
+fn a_file_edited_while_it_waits_for_its_turn_is_left_as_it_is() {
+    let (src, mut s, a, b) = pair("hang-turn");
+    s.execute("photo.checkEmbeddedMetadata", &json!({"scope": "all"})).unwrap();
+    edit(&mut s, a, |m| m.title = "A here".into());
+    edit(&mut s, b, |m| m.title = "B here".into());
+    write(&mut s, json!({"ids": [a.0], "confirm": true, "background": true}));
+    hang(&mut s, Stage::Replace);
+    s.embedded_stop();
+    write(&mut s, json!({"ids": [b.0], "confirm": true, "background": true}));
+    s.execute("photo.embeddedMetadataPump", &json!({"budgetMs": 0})).unwrap();
+    until("the second waits for its turn", || s.embedded_turns_queued() == 1);
+    jpeg(&src.join("b.jpg"), Some(&packet(1, "There")), None);
+    s.hold_embedded_work(None);
+    let r = pump_out(&mut s);
+    assert_eq!((r["result"]["written"].as_u64(), r["result"]["failed"].as_u64()), (Some(0), Some(1)), "{r}");
+    assert_eq!(stated(&src.join("b.jpg")).title.as_deref(), Some("There"));
 }
 
 /// Stopping a job while a file is being replaced: what came of the file is recorded if the drive says so soon, and the job

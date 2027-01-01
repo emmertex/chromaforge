@@ -423,15 +423,44 @@ fn keep_owner(tmp: &Path, path: &Path) -> io::Result<bool> {
     }
     let owner = |p: &Path| fs::metadata(p).map(|m| (m.uid(), m.gid()));
     let (old, new) = (owner(path)?, owner(tmp)?);
+    // (tests: the original is of a group the new file can't be given)
+    #[cfg(test)]
+    let old = if CHOWN_FAULT.with(Cell::get).is_some() { (old.0, old.1.wrapping_add(1)) } else { old };
     if old == new {
         return Ok(true);
     }
     // (a user may give their own file to another of their groups; only the system's administrator gives files away)
-    if let Err(e) = std::os::unix::fs::chown(tmp, (old.0 != new.0).then_some(old.0), (old.1 != new.1).then_some(old.1)) {
+    if let Err(e) = give_owner(tmp, (old.0 != new.0).then_some(old.0), (old.1 != new.1).then_some(old.1)) {
         log::info!("a new file for {} can't be given its owner and group ({e})", path.display());
         return Ok(false);
     }
     Ok(owner(tmp)? == old)
+}
+
+#[cfg(unix)]
+fn give_owner(tmp: &Path, uid: Option<u32>, gid: Option<u32>) -> io::Result<()> {
+    #[cfg(test)]
+    match CHOWN_FAULT.with(Cell::get) {
+        Some(ChownFault::Refused) => return Err(io::ErrorKind::PermissionDenied.into()),
+        Some(ChownFault::Ignored) => return Ok(()),
+        None => {}
+    }
+    std::os::unix::fs::chown(tmp, uid, gid)
+}
+
+/// Test fault injection: what the system does when [`keep_owner`] asks for another owner.
+#[cfg(all(test, unix))]
+#[derive(Clone, Copy, Debug)]
+enum ChownFault {
+    /// It says no.
+    Refused,
+    /// It says yes and changes nothing, as some network and removable volumes do.
+    Ignored,
+}
+
+#[cfg(all(test, unix))]
+thread_local! {
+    static CHOWN_FAULT: Cell<Option<ChownFault>> = const { Cell::new(None) };
 }
 
 #[cfg(not(unix))]
@@ -1284,6 +1313,22 @@ mod tests {
         assert_eq!((fs::read(&p).unwrap(), names(d.path())), (b"old".to_vec(), vec!["IMG_1.jpg".to_string()]));
         assert!(replace_verified_same_owner_if(&p, b"new", &NoProgress, &mut |_| Ok(true)).unwrap());
         assert_eq!((fs::read(&p).unwrap(), names(d.path())), (b"new".to_vec(), vec!["IMG_1.jpg".to_string()]));
+    }
+
+    /// The owner is the new file's own after `chown`, whatever the call answered.
+    #[cfg(unix)]
+    #[test]
+    fn a_replace_whose_new_file_does_not_get_the_owner_is_not_made() {
+        let d = lcc_testkit::TempDir::new("safe-file-chown");
+        let p = d.path().join("IMG_1.jpg");
+        fs::write(&p, b"old").unwrap();
+        for fault in [ChownFault::Refused, ChownFault::Ignored] {
+            CHOWN_FAULT.with(|c| c.set(Some(fault)));
+            let replaced = replace_verified_same_owner_if(&p, b"new", &NoProgress, &mut |_| Ok(true));
+            CHOWN_FAULT.with(|c| c.set(None));
+            assert!(!replaced.unwrap(), "{fault:?}");
+            assert_eq!((fs::read(&p).unwrap(), names(d.path())), (b"old".to_vec(), vec!["IMG_1.jpg".to_string()]), "{fault:?}");
+        }
     }
 
     #[test]
