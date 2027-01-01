@@ -1155,6 +1155,20 @@ fn first_sha1(p: &Photo, bytes: &[u8], hash: &str) -> Option<String> {
     (described && crate::cmd::convert::takes_sha1(p)).then(|| lcc_hash::sha1_bytes(bytes).to_hex())
 }
 
+/// The whole of the original at `original`, while its header is still the one `look` was made from.
+fn read_whole(original: &Path, look: &Look) -> std::result::Result<Vec<u8>, Refusal> {
+    let bytes = lcc_catalog::safe_file::read_no_follow_max(original, MAX_JPEG).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => Refusal::missing(),
+        std::io::ErrorKind::InvalidData => Refusal::standing(EmbeddedProblem::TooLarge, reasons::TOO_LARGE),
+        std::io::ErrorKind::InvalidInput => Refusal::standing(EmbeddedProblem::Linked, reasons::LINK),
+        _ => Refusal::passing(e.to_string()),
+    })?;
+    if jpeg_head(&mut bytes.as_slice(), HEAD_SPAN, HEAD_STEPS).as_ref() != Some(&look.head) {
+        return Err(Refusal::passing(reasons::FILE_CHANGED));
+    }
+    Ok(bytes)
+}
+
 /// Writes the photo's values of the categories in `wanted` into its original, or says why it was left as it was. The file
 /// is read whole, must still have the header `look` was read from, and is replaced (through a temporary file beside it,
 /// read back) only while it is byte for byte what the new bytes were made from, and only while the work's permit stands.
@@ -1167,15 +1181,7 @@ fn write_original(work: &Work, look: &Look, wanted: u16) -> std::result::Result<
             meanwhile(original);
         }
     });
-    let bytes = lcc_catalog::safe_file::read_no_follow_max(original, MAX_JPEG).map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => Refusal::missing(),
-        std::io::ErrorKind::InvalidData => Refusal::standing(EmbeddedProblem::TooLarge, reasons::TOO_LARGE),
-        std::io::ErrorKind::InvalidInput => Refusal::standing(EmbeddedProblem::Linked, reasons::LINK),
-        _ => Refusal::passing(e.to_string()),
-    })?;
-    if jpeg_head(&mut bytes.as_slice(), HEAD_SPAN, HEAD_STEPS).as_ref() != Some(&look.head) {
-        return Err(Refusal::passing(reasons::FILE_CHANGED));
-    }
+    let bytes = read_whole(original, look)?;
     let Prepared { wrote, held, new } = prepare(&bytes, &work.photo, &work.labels, look, wanted, work.how.mask, work.how.overwrite)?;
     let Some((new, after)) = new else { return Ok(Made { wrote, held, ..Default::default() }) };
     #[cfg(test)]
@@ -1561,7 +1567,7 @@ impl Work {
         Came::Seen(Box::new(Seen { look, went }))
     }
 
-    /// Writes the categories in `wanted` into the file, or without `confirm` says what that would make of it, by its header.
+    /// Writes the categories in `wanted` into the file, or without `confirm` says what that would make of it.
     fn write(&self, look: &Look, wanted: u16) -> std::result::Result<Made, Refusal> {
         if wanted == 0 {
             return Ok(Made::default());
@@ -1572,10 +1578,11 @@ impl Work {
         if self.how.confirm {
             return write_original(self, look, wanted);
         }
-        // (what follows the first scan is looked at when the file is written)
-        replaceable(Path::new(&self.path))?;
-        let short = [look.head.as_slice(), &[0xffu8, 0xd9][..]].concat();
-        let Prepared { wrote, held, new } = prepare(&short, &self.photo, &self.labels, look, wanted, self.how.mask, self.how.overwrite)?;
+        // (the whole file, as a write reads it: what follows the first scan can refuse it)
+        let original = Path::new(&self.path);
+        replaceable(original)?;
+        let bytes = read_whole(original, look)?;
+        let Prepared { wrote, held, new } = prepare(&bytes, &self.photo, &self.labels, look, wanted, self.how.mask, self.how.overwrite)?;
         Ok(Made { wrote, held, after: new.map(|(_, after)| Box::new(after.snapshot)), file: None })
     }
 

@@ -4014,3 +4014,25 @@ fn a_header_that_stops_early_clears_nothing() {
     std::fs::write(&file, inserted(&plain, 2, &[0x00])).unwrap();
     assert_eq!(state(&check(&mut s)), "unreadable");
 }
+
+// ---- the preview says what the write will ----
+
+#[test]
+fn a_write_preview_says_what_the_write_would_refuse() {
+    let (_src, file, mut s, id) = imported("preview-refusal", Some(&packet(2, "Before")), None);
+    assert_eq!(state(&check(&mut s)), "inSync");
+    let plain = std::fs::read(&file).unwrap();
+    edit(&mut s, id, |m| m.title = "After".into());
+    for (reason, why, bytes) in [
+        ("trailingData", crate::embedded_sync::reasons::TRAILING_DATA, [plain.as_slice(), b"a second picture".as_slice()].concat()),
+        ("unreadable", crate::embedded_sync::reasons::INVALID_JPEG, plain[..plain.len() - 2].to_vec()),
+    ] {
+        std::fs::write(&file, &bytes).unwrap();
+        let r = write(&mut s, json!({}));
+        let row = &r["photos"][0];
+        assert_eq!((r["plan"]["write"].as_u64(), row["problem"].as_str(), row["why"].as_str()), (Some(0), Some(reason), Some(why)), "{r}");
+        assert_eq!(std::fs::read(&file).unwrap(), bytes);
+        assert_eq!((status(&mut s, id).1, problem(&mut s, id)), (true, None), "a preview records no refusal");
+        assert_eq!(listing(file.parent().unwrap()), ["photo.jpg"]);
+    }
+}
