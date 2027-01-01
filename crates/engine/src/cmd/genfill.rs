@@ -27,10 +27,7 @@ fn spot_index(s: &Session, p: &Value, c: &str) -> Result<usize> {
 fn provider(p: &Value, c: &str) -> Result<lcc_genfill::cloud::Provider> {
     match str_param(p, "provider") {
         None => Ok(lcc_genfill::cloud::DEFAULT),
-        Some(id) => lcc_genfill::cloud::Provider::from_id(id).ok_or_else(|| {
-            let ids: Vec<&str> = lcc_genfill::cloud::ALL.iter().map(|p| p.info().id).collect();
-            bad(c, format!("unknown provider `{id}` (one of {})", ids.join(", ")))
-        }),
+        Some(id) => lcc_genfill::cloud::Provider::parse(id).map_err(|e| bad(c, e)),
     }
 }
 
@@ -45,10 +42,56 @@ fn fill_param(p: &Value, c: &str) -> Result<bool> {
     }
 }
 
+/// The mask's path beside a preview at `path`: both must be new `.png` files, so a preview never replaces a file.
+#[cfg(not(target_arch = "wasm32"))]
+fn preview_paths(path: &str) -> std::result::Result<std::path::PathBuf, String> {
+    let path = std::path::Path::new(path);
+    if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) {
+        return Err("previewPath must be a .png file name".into());
+    }
+    let mask = path.with_extension("mask.png");
+    for p in [path, mask.as_path()] {
+        if std::fs::symlink_metadata(p).is_ok() {
+            return Err(format!("{} already exists: give a new file name", p.display()));
+        }
+    }
+    Ok(mask)
+}
+
+/// Write the preview and its mask as new files; neither is left without the other.
+#[cfg(not(target_arch = "wasm32"))]
+fn write_previews(path: &std::path::Path, png: &[u8], mask_path: &std::path::Path, mask: &[u8]) -> std::result::Result<(), String> {
+    let failed = |p: &std::path::Path, e: std::io::Error| format!("could not write the preview {}: {e}", p.display());
+    lcc_catalog::safe_file::write_new_nosync(path, png).map_err(|e| failed(path, e))?;
+    lcc_catalog::safe_file::write_new_nosync(mask_path, mask).map_err(|e| {
+        let e = failed(mask_path, e);
+        match std::fs::remove_file(path) {
+            Ok(()) => e,
+            Err(left) => format!("{e}; {} is left behind ({left})", path.display()),
+        }
+    })
+}
+
+/// USD rounded up to the cent: a price shown is never under the one computed.
+#[cfg(not(target_arch = "wasm32"))]
+fn cents(usd: f64) -> f64 {
+    // (`+ 0.0`: nothing is `0.0`, not `-0.0`)
+    (usd * 100.0 - 1e-6).ceil() / 100.0 + 0.0
+}
+
 /// One provider as `genfill.providers` lists it (never the key).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn provider_json(s: &Session, pr: lcc_genfill::cloud::Provider) -> Value {
     let i = pr.info();
+    let per_image = lcc_genfill::cloud::price(pr, lcc_genfill::cloud::Intent::Fill, (1000, 1000), (1000, 1000), 1);
+    // why a key that is set up can't be used (never quoting it)
+    let problem = s.genfill.keys.get(pr).err();
+    let (kind, name) = match &problem {
+        Some(lcc_genfill::cloud::keys::KeyProblem::Env { var }) => (Some("env"), Some(var.clone())),
+        Some(lcc_genfill::cloud::keys::KeyProblem::Saved) => (Some("saved"), None),
+        Some(lcc_genfill::cloud::keys::KeyProblem::File { path, .. }) => (Some("file"), Some(path.display().to_string())),
+        None => (None, None),
+    };
     json!({
         "id": i.id,
         "name": i.name,
@@ -61,6 +104,10 @@ pub fn provider_json(s: &Session, pr: lcc_genfill::cloud::Provider) -> Value {
         "configured": s.genfill.configured(pr),
         "keySource": s.genfill.keys.status(pr).id(),
         "keyHint": s.genfill.keys.hint(pr),
+        // null when the key can be used, or none is set up
+        "keyProblem": problem.map(|e| e.to_string()),
+        "keyProblemKind": kind,
+        "keyProblemName": name,
         "keyEnv": lcc_genfill::cloud::keys::env_var(pr),
         "keyUrl": i.key_url,
         "consented": s.genfill.consented(i.id),
@@ -68,7 +115,10 @@ pub fn provider_json(s: &Session, pr: lcc_genfill::cloud::Provider) -> Value {
         "removeModel": i.remove_model,
         "editModel": i.edit_model,
         "maxSide": i.max_side,
-        "usdPerImage": i.usd_per_image,
+        // for a 1 MP area (null: not known); a plan gives the price of what is really sent
+        "usdPerImage": per_image.map(|c| cents(c.usd)),
+        "usdPerImageUpTo": per_image.is_some_and(|c| c.upper_bound),
+        "pricesChecked": lcc_genfill::cloud::PRICES_CHECKED,
         "policy": {"summary": i.policy.summary, "url": i.policy.url, "trainsByDefault": i.policy.trains_by_default, "checked": i.policy.checked, "provenance": i.policy.provenance},
         "caveat": i.caveat,
     })
@@ -82,15 +132,28 @@ pub fn plan_json(
     index: usize,
     pr: lcc_genfill::cloud::Provider,
     variations: u32,
-    remove: bool,
+    intent: lcc_genfill::cloud::Intent,
 ) -> std::result::Result<(Value, crate::genfill::Plan), String> {
     let p = s.catalog.photo(id).ok_or("no such photo")?;
     let spot = p.develop.spots.get(index).ok_or("no such spot")?;
     let lim = crate::genfill::Limits::for_provider(pr);
     let plan = crate::genfill::plan(spot, &p.develop, crate::media::render_lens(p), p.width as usize, p.height as usize, lim)?;
     let n = variations.clamp(1, crate::genfill::MAX_VARIATIONS);
-    let requests = plan.requests(pr, n, remove);
-    let images = n;
+    // Generate sends every area of the photo that has no fill yet: the totals are a send's own
+    let fill = intent == lcc_genfill::cloud::Intent::Fill;
+    // (only the intent the prompt and mode make matters to the price)
+    let prompt = if intent == lcc_genfill::cloud::Intent::Erase { "" } else { "x" };
+    let wanted = crate::genfill_send::Wanted {
+        photo: id,
+        job: crate::genfill_send::WantedJob::Areas(s.genfill_areas(id, index)),
+        provider: pr.info().id.to_string(),
+        prompt: prompt.to_string(),
+        fill,
+        variations: n,
+    };
+    let totals = s.genfill_estimate(&wanted)?;
+    // this area alone
+    let alone = lcc_genfill::cloud::price(pr, intent, plan.tile.send, plan.tile.send, n);
     let mut warnings = Vec::new();
     if plan.scale < 0.95 {
         warnings.push(format!(
@@ -99,21 +162,31 @@ pub fn plan_json(
             plan.scale * 100.0
         ));
     }
-    if requests > crate::genfill::MAX_REQUESTS {
+    if totals.left_out > 0 {
         warnings.push(format!(
-            "This would take {requests} requests (at most {}): paint a smaller area or ask for fewer variations.",
-            crate::genfill::MAX_REQUESTS
+            "One send takes at most {} requests: {} of the areas are left for another one.",
+            crate::genfill::MAX_REQUESTS,
+            totals.left_out
         ));
+    }
+    match s.genfill.endpoint(pr) {
+        Ok(at) if at.is_mock() => warnings.push("Goes to the local mock server, not to the service.".to_string()),
+        Ok(_) => {}
+        Err(e) => warnings.push(e),
     }
     let t = &plan.tile;
     let crop = json!({"x": t.crop[0], "y": t.crop[1], "w": t.crop[2] - t.crop[0], "h": t.crop[3] - t.crop[1], "sentW": t.send.0, "sentH": t.send.1});
     let v = json!({
         "provider": pr.info().id,
-        "requests": requests,
-        "images": images,
-        // Generate sends every area of the photo that has no fill yet, one request set each
-        "areas": 1 + s.genfill_waiting(id, index).len(),
-        "usd": (f64::from(images) * pr.info().usd_per_image * 100.0).round() / 100.0,
+        "requests": totals.requests,
+        "images": totals.images,
+        "areas": totals.areas,
+        "leftOut": totals.left_out,
+        // this area alone, then the whole send; null: not known
+        "usd": alone.map(|c| cents(c.usd)),
+        "usdTotal": totals.usd(),
+        "upTo": totals.up_to,
+        "pricesChecked": lcc_genfill::cloud::PRICES_CHECKED,
         "scale": plan.scale,
         "soft": plan.scale < 0.95,
         "crop": crop,
@@ -126,12 +199,15 @@ pub fn plan_json(
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(query "genfill.providers", "Generative Fill Providers", [], None, "{} → {providers: [{id, name, default, local (runs on this computer: no key or cost; configured once model flux2-klein is installed and enabled), model, configured, keySource: none|settings|env, keyHint (last 4 characters), keyEnv, keyUrl, consented, maxSide, usdPerImage, policy: {summary, url, trainsByDefault, checked, provenance}, caveat}], mock: bool, running}: never the keys", |_| Ok(()), |s, _| {
+        cmd!(query "genfill.providers", "Generative Fill Providers", [], None, "{} → {providers: [{id, name, default, local (runs on this computer: no key or cost; configured once model flux2-klein is installed and enabled), model, configured, keySource: none|settings|env, keyHint (last 4 characters), keyProblem (why a key that is set up can't be used), keyProblemKind: null|env|saved|file, keyProblemName, keyEnv, keyUrl, consented, maxSide, usdPerImage (for a 1 MP area), usdPerImageUpTo, pricesChecked, policy: {summary, url, trainsByDefault, checked, provenance}, caveat}], mock: bool, mockError, running}: never the keys", |_| Ok(()), |s, _| {
             #[cfg(not(target_arch = "wasm32"))]
             {
                 let list: Vec<Value> = lcc_genfill::cloud::ALL.iter().map(|p| provider_json(s, *p)).collect();
-                let mock = lcc_brand::env("GENFILL_MOCK").is_some_and(|v| !v.trim().is_empty());
-                Ok(json!({"providers": list, "mock": mock, "running": s.genfill.running()}))
+                let (mock, mock_error) = match s.genfill.endpoint(lcc_genfill::cloud::DEFAULT) {
+                    Ok(at) => (at.is_mock(), None),
+                    Err(e) => (false, Some(e)),
+                };
+                Ok(json!({"providers": list, "mock": mock, "mockError": mock_error, "running": s.genfill.running()}))
             }
             #[cfg(target_arch = "wasm32")]
             {
@@ -139,35 +215,19 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(json!({"providers": [], "mock": false, "running": false}))
             }
         }),
-        cmd!(query "genfill.setKey", "Set Generative Fill API Key", [], None, "{provider, key: string | null (forget it)}: store your own API key for a provider in the app's settings folder (outside the catalog, never in XMP, logs or exports) → {provider, configured, keySource, keyHint}; the key is never returned", |_| Ok(()), |s, p| {
-            let c = "genfill.setKey";
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                let pr = provider(p, c)?;
-                if pr.is_local() {
-                    return Err(bad(c, "generating on this computer needs no key: download FLUX.2 klein in Settings ▸ AI Models (ai.models.download {\"id\": \"flux2-klein\"})"));
-                }
-                let key = match p.get("key") {
-                    None | Some(Value::Null) => None,
-                    Some(Value::String(k)) if k.trim().is_empty() => None,
-                    Some(Value::String(k)) => Some(k.as_str()),
-                    Some(_) => return Err(bad(c, "`key` must be a string or null")),
-                };
-                s.genfill.keys.set(pr, key).map_err(|e| bad(c, e))?;
-                Ok(json!({"provider": pr.info().id, "configured": s.genfill.keys.status(pr) != lcc_genfill::cloud::keys::KeySource::None, "keySource": s.genfill.keys.status(pr).id(), "keyHint": s.genfill.keys.hint(pr)}))
-            }
-            #[cfg(target_arch = "wasm32")]
-            {
-                let _ = (s, p);
-                Err(bad(c, "generative fill is not available in the web version"))
-            }
-        }),
-        cmd!(query "genfill.consent", "Generative Fill Consent", [], None, "{provider, accept: bool}: for local, enable or disable the downloaded model. For online services, record that you read the provider's data policy and agree to send crops of your photos to it (the consent dialog); `accept: false` withdraws it → {provider, consented}", |_| Ok(()), |s, p| {
+        cmd!(query "genfill.setKey", "Set Generative Fill API Key", [], None, "{}: always refused: a service's API key is saved or removed only by the user in Settings ▸ Generative Fill; scripts use the environment variable (genfill.providers → keyEnv)", |_| Ok(()), |_, _| Err(bad(
+            "genfill.setKey",
+            "API keys are entered by the user in Settings ▸ Generative Fill; scripts set the service's environment variable",
+        ))),
+        cmd!(query "genfill.consent", "Generative Fill Consent", [], None, "{provider, accept: bool}: for local, enable or disable the downloaded model. For online services only `accept: false` (withdraw): accepting a service's terms is the user's press on Send in the app → {provider, consented}", |_| Ok(()), |s, p| {
             let c = "genfill.consent";
             #[cfg(not(target_arch = "wasm32"))]
             {
                 let pr = provider(p, c)?;
                 let accept = p.get("accept").and_then(Value::as_bool).ok_or_else(|| bad(c, "missing bool `accept`"))?;
+                if !pr.is_local() && accept {
+                    return Err(bad(c, "a service's terms are accepted by the user in the app, on the first send to it"));
+                }
                 if pr.is_local() && accept && (!s.segmenter.open_model_installed("flux2-klein") || !lcc_genfill::local::available()){return Err(bad(c,"Download FLUX.2 klein first in a build with ONNX Runtime"))}
                 s.genfill_consent(pr.info().id, accept).map_err(|e| bad(c, e))?;
                 Ok(json!({"provider": pr.info().id, "consented": s.genfill.consented(pr.info().id)}))
@@ -178,24 +238,23 @@ pub fn specs() -> Vec<CommandSpec> {
                 Err(bad(c, "generative fill is not available in the web version"))
             }
         }),
-        cmd!(query "genfill.plan", "Generative Fill Estimate", [], None, "{index? (the selected spot), provider?, mode?: remove|fill (remove), variations?: 1..4 (1), prompt?, previewPath?: write the crop as it would be sent (PNG) and its mask (…-mask.png)}: what Generate would send and cost (always one crop in one request; an area too large for one is an error, sending nothing); sends nothing → {provider, requests, images, usd, scale, soft, crop: {x, y, w, h, sentW, sentH}, warnings, consented, configured}", has_active, |s, p| {
+        cmd!(query "genfill.plan", "Generative Fill Estimate", [], None, "{index? (the selected spot), provider?, mode?: remove|fill (remove), variations?: 1..4 (1), prompt?, previewPath?: write the crop as it would be sent (a new .png file; an existing file is refused) and its mask (….mask.png)}: what Generate would send and cost (always one crop in one request; an area too large for one is an error, sending nothing); sends nothing → {provider, requests, images, areas, usd, usdTotal (every area Generate would send), upTo, pricesChecked, scale, soft, crop: {x, y, w, h, sentW, sentH}, warnings, consented, configured}", has_active, |s, p| {
             let c = "genfill.plan";
             #[cfg(not(target_arch = "wasm32"))]
             {
                 let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
                 let i = spot_index(s, p, c)?;
                 let pr = provider(p, c)?;
-                let remove = lcc_genfill::cloud::Intent::of(fill_param(p, c)?, str_param(p, "prompt").unwrap_or_default()) == lcc_genfill::cloud::Intent::Erase;
-                let (mut v, _) = plan_json(s, id, i, pr, f64_or(p, "variations", 1.0) as u32, remove).map_err(|e| bad(c, e))?;
+                let intent = lcc_genfill::cloud::Intent::of(fill_param(p, c)?, str_param(p, "prompt").unwrap_or_default());
+                let (mut v, _) = plan_json(s, id, i, pr, f64_or(p, "variations", 1.0) as u32, intent).map_err(|e| bad(c, e))?;
                 v["consented"] = json!(s.genfill.consented(pr.info().id));
                 v["configured"] = json!(s.genfill.configured(pr));
                 if let Some(path) = str_param(p, "previewPath") {
+                    let mpath = preview_paths(path).map_err(|e| bad(c, e))?;
                     let (w, h, rgb, mask) = s.genfill_preview(id, i, pr).map_err(|e| bad(c, e))?;
                     let png = lcc_genfill::cloud::util::png_encode(w, h, 3, &rgb).map_err(|e| bad(c, e))?;
-                    std::fs::write(path, png).map_err(|e| bad(c, format!("could not write the preview: {e}")))?;
-                    let mpath = std::path::Path::new(path).with_extension("mask.png");
                     let m = lcc_genfill::cloud::util::png_encode(w, h, 1, &mask).map_err(|e| bad(c, e))?;
-                    std::fs::write(&mpath, m).map_err(|e| bad(c, format!("could not write the preview: {e}")))?;
+                    write_previews(std::path::Path::new(path), &png, &mpath, &m).map_err(|e| bad(c, e))?;
                     v["previewPath"] = json!(path);
                     v["previewSize"] = json!([w, h]);
                 }
@@ -207,34 +266,29 @@ pub fn specs() -> Vec<CommandSpec> {
                 Err(bad(c, "generative fill is not available in the web version"))
             }
         }),
-        cmd!(query "spot.generate", "Generate Fill", [], None, "{index? (the selected spot), provider? (openai), mode?: remove|fill (remove), variations?: 1..4 (1), prompt? (mode remove: empty erases, text is an instruction edit inside the selection; mode fill: required, what to add inside the selection), confirm?: bool (needed when it takes more than one paid request), all?: bool (also generate the photo's other Generate areas without a fill, one after the other)}: send the spot's context crop, in one request (an area too large for one is refused before anything is sent), to the provider with YOUR key (after you accepted its terms) and store the results as patches of the photo's own pixels; the spot becomes Generative (one undo step). In the app it runs in the background (activity row with ✕) → {started}; elsewhere it waits → {generated: {id, variants, scale}, warnings}. Never journaled or replayed.", has_active, |s, p| {
+        cmd!(query "spot.generate", "Generate Fill", [], None, "{index? (the selected spot), provider?, mode?: remove|fill (remove), variations?: 1..4 (1), prompt? (mode remove: empty erases, text is an instruction edit inside the selection; mode fill: required, what to add inside the selection), all?: bool (also generate the photo's other Generate areas without a fill)}: provider `local` generates on this computer and stores the results as patches of the photo's own pixels; the spot becomes Generative (one undo step each). In the app it runs in the background (activity row with ✕) → {started}; elsewhere it waits → {generated: {id, variants, scale}, warnings}. Any online service is refused, whatever the parameters: sending to a paid service needs the user's press on Send in the app. Never journaled or replayed.", has_active, |s, p| {
             let c = "spot.generate";
             #[cfg(not(target_arch = "wasm32"))]
             {
+                let pr = provider(p, c)?;
+                if !pr.is_local() {
+                    return Err(bad(c, crate::genfill_send::NEEDS_PRESS));
+                }
                 let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
                 let i = spot_index(s, p, c)?;
-                let pr = provider(p, c)?;
-                let prompt = str_param(p, "prompt").unwrap_or_default().to_string();
-                let n = f64_or(p, "variations", 1.0).clamp(1.0, f64::from(crate::genfill::MAX_VARIATIONS)) as u32;
-                let fill = fill_param(p, c)?;
-                // more than one paid request is confirmed first (the panel shows the estimate and sends `confirm`)
-                // Generate on every area of the photo still without a fill, not only the selected one
-                let waiting = if bool_or(p, "all", false) { s.genfill_waiting(id, i) } else { Vec::new() };
-                // nothing is paid for on this computer: no confirmation
-                let ready = !pr.is_local() && s.genfill.consented(pr.info().id) && s.genfill.configured(pr);
-                if ready && !bool_or(p, "confirm", false) {
-                    let (v, _) = plan_json(s, id, i, pr, n, lcc_genfill::cloud::Intent::of(fill, &prompt) == lcc_genfill::cloud::Intent::Erase).map_err(|e| bad(c, e))?;
-                    let requests = v["requests"].as_u64().unwrap_or(1) * (1 + waiting.len() as u64);
-                    if requests > 1 {
-                        return Err(bad(c, format!("This takes {requests} paid requests to {}. Confirm it (confirm: true), or ask for fewer variations or a smaller area.", pr.info().name)));
-                    }
+                let mut areas = s.genfill_areas(id, i);
+                if !bool_or(p, "all", false) {
+                    areas.truncate(1);
                 }
-                s.genfill.failed.clear();
-                s.genfill.queue = waiting
-                    .into_iter()
-                    .map(|stroke| crate::genfill::QueuedGen { photo: id, stroke, provider: pr, prompt: prompt.clone(), fill, variations: n })
-                    .collect();
-                match s.genfill_start(id, i, pr, &prompt, fill, n).inspect_err(|_| s.genfill.queue.clear()).map_err(|e| bad(c, e))? {
+                let wanted = crate::genfill_send::Wanted {
+                    photo: id,
+                    job: crate::genfill_send::WantedJob::Areas(areas),
+                    provider: pr.info().id.to_string(),
+                    prompt: str_param(p, "prompt").unwrap_or_default().to_string(),
+                    fill: fill_param(p, c)?,
+                    variations: f64_or(p, "variations", 1.0).clamp(1.0, f64::from(crate::genfill::MAX_VARIATIONS)) as u32,
+                };
+                match s.genfill_run_local(wanted).map_err(|e| bad(c, e))? {
                     None => Ok(json!({"started": true})),
                     Some(g) => Ok(json!({"generated": {"id": g.fill.id, "variants": g.fill.variants, "scale": g.fill.scale}, "warnings": g.warnings})),
                 }

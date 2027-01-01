@@ -1,7 +1,9 @@
 //! Slide-overlay text tokens: `{Filename}`, `{Title}`, … (see [`TOKENS`]). Unknown tokens stay as
-//! written so a typo is visible.
+//! written so a typo is visible. The codes mean what they mean everywhere (`lcc_layout::tokens`); a show saved before
+//! they did keeps the earlier rules, which are the table below.
 
-use lcc_catalog::Photo;
+use lcc_catalog::{Catalog, Photo};
+use lcc_layout::tokens::{PhotoInfo, Place, TextCodes, expand_in};
 
 /// Per-photo values the tokens read.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -23,11 +25,15 @@ pub struct SlideInfo {
     /// 1-based position in the show.
     pub sequence: usize,
     pub total: usize,
+    /// Set when the show's text codes follow the current rules: these, and not the fields above, then fill them.
+    pub shared: Option<Box<PhotoInfo>>,
 }
 
 impl SlideInfo {
-    pub fn from_photo(p: &Photo, sequence: usize, total: usize) -> SlideInfo {
+    /// `codes` are the rules of the show's settings.
+    pub fn from_photo(catalog: &Catalog, p: &Photo, codes: TextCodes, sequence: usize, total: usize) -> SlideInfo {
         let m = &p.meta;
+        let shared = codes.is_current().then(|| Box::new(PhotoInfo { total, ..lcc_engine::creations::photo_info_at(catalog, p, codes, sequence) }));
         let location = [m.location.as_str(), m.city.as_str(), m.state.as_str(), m.country.as_str()]
             .into_iter()
             .filter(|s| !s.is_empty())
@@ -50,6 +56,7 @@ impl SlideInfo {
             location,
             sequence,
             total,
+            shared,
         }
     }
 
@@ -110,9 +117,36 @@ const fn names() -> [&'static str; TABLE.len()] {
 /// Token names, for the UI's token menu (the names of the table [`expand`] reads).
 pub const TOKENS: &[&str] = &names();
 
+/// The codes the current rules add to the menu.
+pub const MORE_TOKENS: &[&str] = &[
+    "Name",
+    "Ext",
+    "Folder",
+    "Headline",
+    "Keywords",
+    "Dimensions",
+    "City",
+    "State",
+    "Country",
+    "Category",
+    "Job_Title",
+    "Serial",
+    "Alt_Text",
+    "Extended_Description",
+    "Description_Writer",
+    "Seq",
+];
+
 /// Fill the `{Token}`s of `template` from `info`; unknown tokens pass through, and text around
 /// empty values is left as written.
 pub fn expand(template: &str, info: &SlideInfo) -> String {
+    match &info.shared {
+        Some(values) => expand_in(Place::Slide, template, values),
+        None => expand_earlier(template, info),
+    }
+}
+
+fn expand_earlier(template: &str, info: &SlideInfo) -> String {
     let mut out = String::with_capacity(template.len());
     let mut rest = template;
     while let Some(open) = rest.find('{') {
@@ -144,6 +178,34 @@ pub fn expand(template: &str, info: &SlideInfo) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A new show reads its codes as printed pages do; one saved before keeps what it showed.
+    #[test]
+    fn a_show_saved_before_keeps_its_text() {
+        let mut p = lcc_engine::rename::sample_photo();
+        p.meta.focal_mm = Some(24.0);
+        let catalog = Catalog::new();
+        let text = |codes, template: &str| expand(template, &SlideInfo::from_photo(&catalog, &p, codes, 2, 9));
+        for (template, new, old) in [
+            ("{Aperture} {Focal}", "f/8 24 mm", "f/8.0 24 mm"),
+            ("{ISO}", "ISO 400", "400"),
+            ("{Exposure}", "1/250 s at f/8", "1/250"),
+            ("{Location}", "South Pier", "South Pier, Fleetwood, Lancashire, England"),
+            ("{ Title }", "Harbour", "{ Title }"),
+            ("{{Title}}", "{Title}", "{{Title}}"),
+            ("{City} {seq}", "Fleetwood 002", "{City} {seq}"),
+            // the same before and after
+            ("{Sequence}/{Total} {Filename} {Rating} {Nope}", "2/9 IMG_0042.CR3 ★★★★ {Nope}", "2/9 IMG_0042.CR3 ★★★★ {Nope}"),
+        ] {
+            assert_eq!(text(TextCodes::CURRENT, template), new, "new {template}");
+            assert_eq!(text(TextCodes::EARLIER, template), old, "earlier {template}");
+        }
+        // what the menu offers for new shows is all read
+        for name in TOKENS.iter().chain(MORE_TOKENS) {
+            let template = format!("{{{name}}}");
+            assert_ne!(text(TextCodes::CURRENT, &template), template, "{name}");
+        }
+    }
 
     #[test]
     fn expands_known_tokens_and_keeps_unknown() {

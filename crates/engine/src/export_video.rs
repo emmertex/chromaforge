@@ -277,5 +277,5 @@ mod audio_warning_tests {
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn run(w: VideoWork) -> Result<VideoOut, String> {
-    Err(format!("{}: video export is not available in the web build", w.file_name))
+    Err(crate::said::message(lcc_brand::msgid("{name}: video export is not available in the web build"), &[("name", &w.file_name)]))
 }

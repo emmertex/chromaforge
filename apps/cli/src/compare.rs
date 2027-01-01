@@ -33,6 +33,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let [reference, test] = files.as_slice() else {
         return Err("compare needs two image files: REFERENCE TEST".into());
     };
+    if let Some(out) = &diff {
+        crate::outputs::check(&[("--diff", Path::new(out))], &[Path::new(reference), Path::new(test)])?;
+    }
     let report = compare::compare(Path::new(reference), Path::new(test), &opts).map_err(|e| e.to_string())?;
     if let Some(out) = &diff {
         let rgb = compare::map_rgb8(&report);

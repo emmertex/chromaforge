@@ -40,7 +40,7 @@ A library's backup holds the catalog (`catalog.redb`, `catalog.log`, `catalog.sn
 | `Immich/` | photos and other programs' files | no | files downloaded from the Immich server, which still has them |
 | `Backups/` | backups | no | the backups themselves, under the name the first versions used |
 | `backups/` | backups | no | the backups themselves |
-| `Interop/` | photos and other programs' files | no | archives of imports from other programs, a copy of what the source catalog holds, which is the real source; nothing reads one back (issue #2329); the import index in it is kept |
+| `Interop/` | photos and other programs' files | no | archives and lists of exceptions of imports from other programs, about what the source catalog holds, which is the real source; only Forget reads one back, for its warnings about the source as a whole (issue #2329); the import index in it is kept |
 | `sync/` | not decided | no | device-sync state (the replica of the library); whether a backup keeps it is not decided |
 | `backup.json` | a working file | no | what a backup holds, checksummed (`crate::manifest`): it is made with a backup and lives in its folder |
 | `catalog.lock` | a working file | no | the lock that keeps a second program out of the open library |
@@ -68,6 +68,7 @@ None of this belongs to one library, so no backup of a library holds it, and a r
 | `connections.json` | not decided | the connected services (machine-local); what a restore does with it is not decided |
 | `genfill-consent.json` | not decided | the generative-fill terms accepted (machine-local); what a restore does with it is not decided |
 | `genfill-keys.json` | a secret | the API keys of the generative-fill services |
+| `genfill-keys.lock` | a working file | the lock a change to the generative-fill keys is made under |
 | `credentials.enc` | a secret | the credentials of the connected services |
 | `credentials.json` | a secret | which credentials are stored |
 | `instance.json` | a secret | a token and the process id of the running copy |
@@ -75,6 +76,7 @@ None of this belongs to one library, so no backup of a library holds it, and a r
 | `immich/` | large, built again on demand | the Immich accounts' cache |
 | `logs/` | a working file | the log files |
 | `window-init.marker` | a working file | a marker that a window opened, to notice a graphics failure |
+| `window-hung` | a working file | which graphics backends hung or died while a window was starting |
 | `window-lost` | a working file | which graphics backend a window lost its device with |
 | `window-renderer-2` | a working file | the graphics backend chosen for the window |
 | `gpu-init.marker` | a working file | a marker that the graphics card was being set up, to notice a failure |

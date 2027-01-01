@@ -135,7 +135,18 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
 
             let settings = match p.get("settings") {
                 None | Some(Value::Null) => crate::web_module::shown_settings(),
-                Some(v) => GallerySettings::from_json(v)?,
+                // a script's own settings take the current text codes unless they say otherwise, or replace a template,
+                // whose rules then stay
+                Some(v) => {
+                    let mut new = GallerySettings::default().merged(v)?;
+                    let held = app.ui.web.templates.iter().find(|t| t.name.eq_ignore_ascii_case(&name));
+                    if v.get("textCodes").is_none()
+                        && let Some(t) = held
+                    {
+                        new.text_codes = t.settings.text_codes;
+                    }
+                    new
+                }
             };
             let given = crate::template_browser::folder_param(&app.ui.web.template_folders, p)?;
             let list = &mut app.ui.web.templates;
@@ -279,6 +290,13 @@ mod tests {
         let r = ok(&mut h, "webui.moveTemplate", json!({"name": "Wedding", "folder": "weddings"}));
         assert_eq!(r["moved"], true);
 
+        // a script's own settings saved over a template keep its text-code rules; a new template has the current ones
+        let codes = |h: &Headless, name: &str| h.app.ui.web.templates.iter().find(|t| t.name == name).map(|t| t.settings.text_codes.0);
+        h.app.ui.web.templates.iter_mut().find(|t| t.name == "Wedding").unwrap().settings.text_codes = lcc_layout::tokens::TextCodes::EARLIER;
+        ok(&mut h, "webui.saveTemplate", json!({"name": "Wedding", "settings": custom}));
+        ok(&mut h, "webui.saveTemplate", json!({"name": "Fresh", "settings": custom}));
+        assert_eq!((codes(&h, "Wedding"), codes(&h, "Fresh")), (Some(1), Some(2)));
+
         ok(&mut h, "webui.saveTemplate", json!({"name": "wedding"}));
         let folder = h.app.ui.web.templates.iter().find(|t| t.name == "Wedding").and_then(|t| t.folder.clone());
         assert_eq!(folder.as_deref(), Some("Weddings"));
@@ -308,7 +326,7 @@ mod tests {
         let r = ok(&mut h, "webui.deleteTemplateFolder", json!({"name": "Weddings"}));
         assert_eq!(r["moved"], 1);
         ok(&mut h, "webui.deleteTemplate", json!({"name": "mine"}));
-        assert_eq!(h.app.ui.web.templates.len(), 1);
+        assert_eq!(h.app.ui.web.templates.len(), 2);
 
         let back: super::WebState = serde_json::from_value(serde_json::to_value(&h.app.ui.web).unwrap()).unwrap();
         assert_eq!(back.templates, h.app.ui.web.templates);

@@ -100,6 +100,62 @@ fn render_cold(mut job: lcc_engine::media::RenderJob) -> Result<(f64, lcc_raster
     r.rendered.map(|x| (ms, x.image, reduced))
 }
 
+/// One photo's numbers.
+struct Tiers {
+    row: Value,
+    camera_jpeg: bool,
+    old_ms: f64,
+    new_ms: f64,
+    full_ms: f64,
+    /// `None`: this file has no second picture between the thumbnail and the full loupe (only some raws do).
+    better_ms: Option<f64>,
+}
+
+/// Times each tier of one photo and writes their pictures. Leaves the session's reduced loader unset when it fails
+/// part way; the caller puts it back.
+fn tier_times(s: &mut Session, id: PhotoId, name: &str, out_dir: &Path) -> Result<Tiers, String> {
+    // the views' first pictures: would any be the camera JPEG (or a draft made from it)?
+    let thumb = s.thumb_job(id, 512).ok_or("no thumbnail job")?;
+    let grid_jpeg = s.quick_thumb_job(&thumb).is_some_and(|q| q.embedded.is_some() || q.draft.is_some());
+    let loupe_jpeg = s.quick_view_job(id, 2560, true).is_some_and(|q| q.embedded.is_some() || q.draft.is_some());
+    let full_jpeg = s.embedded_full_job(id, 8192).is_some();
+    let reduced = s.media.reduced_loader.take();
+    let old = s.thumb_job(id, 512);
+    s.media.reduced_loader = reduced;
+    let (t_old, img_old, _) = render_cold(old.ok_or("no thumbnail job")?)?;
+    let new = s.thumb_job(id, 512).ok_or("no thumbnail job")?;
+    let (t_new, img_new, used_reduced) = render_cold(new)?;
+    let better = s.better_job(id, true).map(render_cold).transpose()?;
+    let full = s.loupe_job(id, 2560, 2560, true).ok_or("no loupe job")?;
+    let (t_full, img_full, _) = render_cold(full)?;
+    write_ppm(&out_dir.join(format!("{name}-t1.ppm")), &img_new)?;
+    write_ppm(&out_dir.join(format!("{name}-t1-old.ppm")), &img_old)?;
+    write_ppm(&out_dir.join(format!("{name}-t3.ppm")), &img_full)?;
+    if let Some((_, img, _)) = &better {
+        write_ppm(&out_dir.join(format!("{name}-t2.ppm")), img)?;
+    }
+    let row = json!({
+        "photo": name,
+        "cameraJpegFirst": {"grid": grid_jpeg, "loupe": loupe_jpeg, "oneToOne": full_jpeg},
+        "thumbOldMs": t_old.round(),
+        "thumbNewMs": t_new.round(),
+        "loupeMs": t_full.round(),
+        "betterMs": better.as_ref().map(|b| b.0.round()),
+        "betterReduced": better.as_ref().map(|b| b.2),
+        "t2Size": better.as_ref().map(|b| [b.1.width, b.1.height]),
+        "t2VsT3": better.as_ref().map(|b| compare(&b.1, &img_full)),
+        "t1VsT2": better.as_ref().map(|b| compare(&img_new, &b.1)),
+        "reducedDecode": used_reduced,
+        "t1Size": [img_new.width, img_new.height],
+        "t3Size": [img_full.width, img_full.height],
+        "t1VsT3": compare(&img_new, &img_full),
+        "t1OldVsT3": compare(&img_old, &img_full),
+        "t1VsT1Old": compare(&img_new, &img_old),
+    });
+    let camera_jpeg = grid_jpeg || loupe_jpeg || full_jpeg;
+    Ok(Tiers { row, camera_jpeg, old_ms: t_old, new_ms: t_new, full_ms: t_full, better_ms: better.map(|b| b.0) })
+}
+
 pub fn run(args: &[String]) -> Result<(), String> {
     let mut folder = None;
     let mut work = None;
@@ -133,11 +189,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let out_dir = out_dir.ok_or_else(|| USAGE.to_string())?;
     std::fs::create_dir_all(&out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
     let work = work.unwrap_or_else(|| out_dir.join("work"));
-    let lib = work.join("lib");
-    if lib.exists() {
-        std::fs::remove_dir_all(&lib).map_err(|e| format!("{}: {e}", lib.display()))?;
-    }
-    std::fs::create_dir_all(&lib).map_err(|e| format!("{}: {e}", lib.display()))?;
+    let lib = crate::bench_cull::fresh_dir(&work, "lib")?;
     let mut s = Session::new().with_fs().with_system_clock();
     s.open_library(&lib, false).map_err(|e| format!("{}: {e}", lib.display()))?;
     s.execute("library.xmpPreferences", &json!({"autoWrite": false})).map_err(|e| e.to_string())?;
@@ -174,6 +226,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     println!("{} {} photos", if browse { "browsed" } else { "imported" }, ids.len());
     let reduced = s.media.reduced_loader.clone();
     let mut rows = Vec::new();
+    let mut failed = Vec::new();
     let (mut old_ms, mut new_ms, mut t2_ms, mut t3_ms) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut camera_jpeg_views = 0usize;
     for id in &ids {
@@ -183,56 +236,32 @@ pub fn run(args: &[String]) -> Result<(), String> {
             }
             _ => continue,
         };
-        // the views' first pictures: would any be the camera JPEG (or a draft made from it)?
-        let thumb = s.thumb_job(*id, 512).ok_or("no thumbnail job")?;
-        let grid_jpeg = s.quick_thumb_job(&thumb).is_some_and(|q| q.embedded.is_some() || q.draft.is_some());
-        let loupe_jpeg = s.quick_view_job(*id, 2560, true).is_some_and(|q| q.embedded.is_some() || q.draft.is_some());
-        let full_jpeg = s.embedded_full_job(*id, 8192).is_some();
-        let camera_jpeg = grid_jpeg || loupe_jpeg || full_jpeg;
-        camera_jpeg_views += usize::from(camera_jpeg);
-        s.media.reduced_loader = None;
-        let old = s.thumb_job(*id, 512).ok_or("no thumbnail job")?;
-        let (t_old, img_old, _) = render_cold(old)?;
+        // one photo that fails is said so and left out; the others' numbers are kept
+        let tiers = tier_times(&mut s, *id, &name, &out_dir);
         s.media.reduced_loader.clone_from(&reduced);
-        let new = s.thumb_job(*id, 512).ok_or("no thumbnail job")?;
-        let (t_new, img_new, used_reduced) = render_cold(new)?;
-        let better = s.better_job(*id, true).ok_or("no second-picture job")?;
-        let (t_better, img_better, better_reduced) = render_cold(better)?;
-        let full = s.loupe_job(*id, 2560, 2560, true).ok_or("no loupe job")?;
-        let (t_full, img_full, _) = render_cold(full)?;
-        write_ppm(&out_dir.join(format!("{name}-t1.ppm")), &img_new)?;
-        write_ppm(&out_dir.join(format!("{name}-t1-old.ppm")), &img_old)?;
-        write_ppm(&out_dir.join(format!("{name}-t3.ppm")), &img_full)?;
-        write_ppm(&out_dir.join(format!("{name}-t2.ppm")), &img_better)?;
-        let row = json!({
-            "photo": name,
-            "cameraJpegFirst": {"grid": grid_jpeg, "loupe": loupe_jpeg, "oneToOne": full_jpeg},
-            "thumbOldMs": t_old.round(),
-            "thumbNewMs": t_new.round(),
-            "loupeMs": t_full.round(),
-            "betterMs": t_better.round(),
-            "betterReduced": better_reduced,
-            "t2Size": [img_better.width, img_better.height],
-            "t2VsT3": compare(&img_better, &img_full),
-            "t1VsT2": compare(&img_new, &img_better),
-            "reducedDecode": used_reduced,
-            "t1Size": [img_new.width, img_new.height],
-            "t3Size": [img_full.width, img_full.height],
-            "t1VsT3": compare(&img_new, &img_full),
-            "t1OldVsT3": compare(&img_old, &img_full),
-            "t1VsT1Old": compare(&img_new, &img_old),
-        });
-        println!("{row}");
-        old_ms.push(t_old);
-        new_ms.push(t_new);
-        t3_ms.push(t_full);
-        t2_ms.push(t_better);
-        rows.push(row);
+        match tiers {
+            Ok(t) => {
+                println!("{}", t.row);
+                camera_jpeg_views += usize::from(t.camera_jpeg);
+                old_ms.push(t.old_ms);
+                new_ms.push(t.new_ms);
+                t3_ms.push(t.full_ms);
+                t2_ms.extend(t.better_ms);
+                rows.push(t.row);
+            }
+            Err(e) => {
+                eprintln!("bench-tiers: {name}: {e}");
+                failed.push(json!({"photo": name, "error": e}));
+            }
+        }
+    }
+    if rows.is_empty() && !failed.is_empty() {
+        return Err(format!("bench-tiers: none of the {} photo(s) could be timed", failed.len()));
     }
     // stepping back: the loupe's quick picture of a photo whose view was rendered (and kept) is its cached render
     let mut revisits = Vec::new();
     for id in ids.iter().take(6) {
-        let job = s.loupe_job(*id, 2560, 2560, true).ok_or("no loupe job")?;
+        let Some(job) = s.loupe_job(*id, 2560, 2560, true) else { continue };
         let r = job.run();
         s.accept(&r);
     }
@@ -242,26 +271,28 @@ pub fn run(args: &[String]) -> Result<(), String> {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     for id in ids.iter().take(6) {
-        let q = s.quick_view_job(*id, 2560, true).ok_or("no quick job")?;
+        let Some(q) = s.quick_view_job(*id, 2560, true) else { continue };
         let r = q.run();
         revisits.push(json!({"photo": id.0, "shown": format!("{:?}", r.quick)}));
     }
+    // (`null` where nothing was timed: no second picture for any of these files, say)
     let median = |v: &mut Vec<f64>| {
         v.sort_by(f64::total_cmp);
-        v.get(v.len() / 2).copied().unwrap_or(0.0)
+        v.get(v.len() / 2).map(|m| m.round())
     };
     let summary = json!({
         "photos": rows.len(),
+        "failed": failed.len(),
         "browsed": browse,
         "photosWithCameraJpegFirst": camera_jpeg_views,
-        "thumbOldMedianMs": median(&mut old_ms).round(),
-        "thumbNewMedianMs": median(&mut new_ms).round(),
-        "loupeMedianMs": median(&mut t3_ms).round(),
-        "betterMedianMs": median(&mut t2_ms).round(),
+        "thumbOldMedianMs": median(&mut old_ms),
+        "thumbNewMedianMs": median(&mut new_ms),
+        "loupeMedianMs": median(&mut t3_ms),
+        "betterMedianMs": median(&mut t2_ms),
         "revisits": revisits,
     });
     println!("{summary}");
-    let all = json!({"summary": summary, "photos": rows});
+    let all = json!({"summary": summary, "photos": rows, "failed": failed});
     let path = out_dir.join("tiers.json");
     std::fs::write(&path, serde_json::to_string_pretty(&all).unwrap_or_default()).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(())

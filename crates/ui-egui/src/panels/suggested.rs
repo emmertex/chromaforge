@@ -12,6 +12,7 @@
 //! (`faces.undoSuggestionDecision`).
 
 use crate::json_ext::JsonExt as _;
+use crate::widgets::FollowFocus as _;
 use egui::{Align2, Color32, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use serde_json::json;
 
@@ -301,7 +302,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
         return;
     }
     let tile = people::tile_edge(app.ui.thumb_size);
-    egui::ScrollArea::vertical().auto_shrink(false).show_viewport(ui, |ui, viewport| {
+    egui::ScrollArea::vertical().auto_shrink(false).show_viewport_following(ui, |ui, viewport| {
         let width = ui.available_width();
         let cols = people::columns(width, tile);
         // what each person's section takes: its heading, then their faces

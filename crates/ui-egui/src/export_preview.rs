@@ -42,7 +42,7 @@ const PREVIEW_OFF: &str = "HDR Preview is off: turn it on under View ▸ Loupe I
 const SDR_OF_HDR: &str = "Showing the SDR rendition, as SDR displays show this file.";
 pub(crate) const FILE_COPIED: &str = "The file is exported unchanged: the preview shows the photo as developed.";
 pub(crate) const VIDEO: &str = "A video clip is exported as a movie: the preview shows a still of the frame.";
-const TASK: &str = "Rendering export preview";
+const TASK: &str = lcc_brand::msgid("Rendering export preview");
 
 type Shared<T> = Arc<Mutex<T>>;
 

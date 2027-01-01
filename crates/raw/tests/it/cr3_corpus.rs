@@ -2,34 +2,22 @@
 //! agreement) and the camera-JPEG correlation, on CC0 inputs from raw.pixls.us kept in the gitignored
 //! corpus/raw. Sample values are not pinned.
 
-use lcc_raw::{RawData, RawFormat, decode, probe_info};
-use std::path::{Path, PathBuf};
+use lcc_raw::{RawData, RawFormat, RawImage, decode, probe_info};
+use lcc_testkit::corpus;
 
-fn corpus() -> PathBuf {
-    lcc_brand::env_os("CORPUS").map(PathBuf::from).unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
-}
-
-fn check(name: &str, sensor: (usize, usize), developed: (usize, usize)) {
-    check_against(name, sensor, Some(developed));
-}
-
-fn check_against(name: &str, sensor: (usize, usize), developed: Option<(usize, usize)>) {
-    let path = corpus().join("raw").join(name);
-    let Ok(bytes) = std::fs::read(&path) else {
-        lcc_testkit::skip!(Corpus, "{} absent", path.display());
-        return;
-    };
-    let raw = decode(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
+fn check_against(name: &str, bytes: &[u8], sensor: (usize, usize), developed: Option<(usize, usize)>) -> RawImage {
+    let raw = decode(bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
     assert_eq!(raw.format, RawFormat::Cr3);
     raw.validate().unwrap();
     assert_eq!((raw.width, raw.height, raw.cpp), (sensor.0, sensor.1, 1));
     if let Some(developed) = developed {
         assert_eq!(raw.info().developed_size(), developed);
     }
-    assert_eq!(raw.info(), probe_info(&bytes).unwrap());
+    assert_eq!(raw.info(), probe_info(bytes).unwrap());
     assert!(matches!(raw.data, RawData::U16(_)), "{name}: integer sensor data expected");
     assert!(raw.wb_multipliers.is_some(), "{name}: as-shot white balance missing");
     assert!(raw.white_at(0) > raw.black.mean(), "{name}: invalid black/white levels");
+    raw
 }
 
 /// (file, sensor, developed size). The M50 CRAW was shot 1:1: its AspectInfo is a 4000 x 4000 square inside
@@ -54,20 +42,16 @@ fn canon_cr3_sensor_and_developed_sizes() {
         ("cr3-canon-r6-4.cr3", (5568, 3708), (5472, 3648)),
         ("cr3-canon-r6-5.cr3", (5568, 3708), (5472, 3648)),
     ];
-    for &(name, sensor, developed) in cases {
-        check(name, sensor, developed);
-    }
+    corpus::each_case("raw", cases, |name, bytes, &(_, sensor, developed)| {
+        check_against(name, &bytes, sensor, Some(developed));
+    });
 }
 
 #[test]
 fn canon_m50_craw_crop_is_the_shot_aspect() {
     // raw.pixls.us/getfile.php/2663: the 1:1 square starts 1000 px right of the recommended crop's origin,
     // which is (12, 12) inside the valid sensor area.
-    let path = corpus().join("raw").join("cr3-canon-m50-craw.cr3");
-    let Ok(bytes) = std::fs::read(&path) else {
-        lcc_testkit::skip!(Corpus, "{} absent", path.display());
-        return;
-    };
+    let Some(bytes) = corpus::bytes("raw", "cr3-canon-m50-craw.cr3") else { return };
     let raw = decode(&bytes).unwrap();
     assert_eq!((raw.crop.x, raw.crop.y, raw.crop.width, raw.crop.height), (1012, 12, 4000, 4000));
 }
@@ -144,20 +128,12 @@ fn canon_cr3_bodies_decode_like_the_camera_jpeg() {
         ("cr3-canon-g7xm3.cr3", (5632, 3710)),
         ("cr3-canon-sx70.cr3", (5344, 3950)),
     ];
-    let mut seen = 0;
-    for &(name, sensor) in cases {
-        let path = corpus().join("raw").join(name);
-        let Ok(bytes) = std::fs::read(&path) else {
-            lcc_testkit::skip!(Corpus, "{} absent", path.display());
-            continue;
-        };
-        check_against(name, sensor, None);
-        let raw = decode(&bytes).unwrap();
+    let seen = corpus::each_case("raw", cases, |name, bytes, &(_, sensor)| {
+        let raw = check_against(name, &bytes, sensor, None);
         let jpeg = lcc_raw::embedded_preview(&bytes).unwrap_or_else(|| panic!("{name}: no camera JPEG"));
         let r = green_vs_camera_jpeg(&raw, &jpeg, 24, 16);
         eprintln!("{name:34} {}x{}: green follows the camera JPEG, r = {r:.3}", raw.width, raw.height);
         assert!(r > 0.6, "{name}: decoded mosaic does not follow the camera JPEG (r = {r:.3})");
-        seen += 1;
-    }
+    });
     eprintln!("CR3 bodies checked on {seen} files");
 }

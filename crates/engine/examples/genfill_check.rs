@@ -70,6 +70,30 @@ fn parse(spec: &str) -> (Vec<[f64; 2]>, f64) {
     (dense, size)
 }
 
+/// What Generate and then Send do in the app: plan the upload, wait for it, send it.
+fn send(s: &mut Session, provider: &str, prompt: &str) -> Result<(), String> {
+    let photo = s.active().ok_or("no active photo")?;
+    let index = s.active_spot.ok_or("no spot")?;
+    let wanted = lcc_engine::genfill_send::Wanted {
+        photo,
+        job: lcc_engine::genfill_send::WantedJob::Areas(s.genfill_areas(photo, index)),
+        provider: provider.to_string(),
+        prompt: prompt.to_string(),
+        fill: false,
+        variations: 1,
+    };
+    s.genfill_plan_start(wanted)?;
+    loop {
+        if let Some(planned) = s.genfill_plan_poll() {
+            planned?;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let id = s.genfill_plan_view().ok_or("no plan")?.id;
+    lcc_engine::genfill_send::send_by_user(s, &id)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
@@ -109,10 +133,10 @@ fn main() {
             // GENFILL_REAL=1: the real provider, with the key from <PREFIX>_GENFILL_<PROVIDER>_KEY
             // (every run is a paid request)
             let real = std::env::var("GENFILL_REAL").is_ok_and(|v| v == "1");
-            let provider = std::env::var("PROVIDER").unwrap_or_else(|_| if real { "openai".into() } else { "stability".into() });
+            let provider = std::env::var("PROVIDER").unwrap_or_else(|_| if real { "openai".into() } else { "bfl".into() });
             let mut _mock = None;
             if real {
-                s.genfill.keys = lcc_genfill::cloud::keys::KeyStore::new(None);
+                s.genfill.keys = lcc_engine::genfill::key_store(None);
             } else {
                 let filler: lcc_genfill::cloud::mock::Filler = Arc::new(|w, h, rgb: &[u8], mask: &[u8], var| {
                     let img: Vec<f32> = rgb.iter().map(|v| f32::from(*v) / 255.0).collect();
@@ -123,24 +147,32 @@ fn main() {
                 });
                 let mock = lcc_genfill::cloud::mock::MockServer::start(0, Some("mock-key-12345678"), filler).unwrap();
                 let dir = std::env::temp_dir().join("genfill-check-keys");
-                s.genfill.keys = lcc_genfill::cloud::keys::KeyStore::new(Some(dir.join("keys.json")));
+                s.genfill.keys = lcc_engine::genfill::key_store(Some(dir.join("keys.json")));
                 s.genfill.mock = Some(mock.base.clone());
-                s.execute("genfill.setKey", &json!({"provider": provider, "key": "mock-key-12345678"})).unwrap();
+                lcc_engine::genfill_send::set_key_by_user(&mut s, &provider, Some("mock-key-12345678")).unwrap();
                 _mock = Some(mock);
             }
-            s.execute("genfill.consent", &json!({"provider": provider, "accept": true})).unwrap();
             let prompt = std::env::var("PROMPT").unwrap_or_default();
             s.execute("spot.add", &json!({"mode": "generate", "points": pts, "size": size, "feather": 30})).unwrap();
+            // the preview is only written to new files
+            for old in [format!("{prefix}-sent.png"), format!("{prefix}-sent.mask.png")] {
+                let _ = std::fs::remove_file(old);
+            }
             let plan =
                 s.execute("genfill.plan", &json!({"provider": provider, "prompt": prompt, "previewPath": format!("{prefix}-sent.png")})).unwrap();
             println!("plan: {plan}");
             if std::env::var("PLAN_ONLY").is_ok() {
                 return;
             }
-            let r = match s.execute("spot.generate", &json!({"provider": provider, "prompt": prompt, "variations": 1})) {
-                Ok(r) => r,
-                Err(e) => {
-                    println!("generate failed after {:.2} s: {e}", t.elapsed().as_secs_f64());
+            // planned, then sent: running this example is the person's own say-so (`GENFILL_REAL=1` pays)
+            if let Err(e) = send(&mut s, &provider, &prompt) {
+                println!("generate failed after {:.2} s: {e}", t.elapsed().as_secs_f64());
+                return;
+            }
+            let r = match s.genfill.last.clone() {
+                Some(Ok(g)) => json!({"generated": {"id": g.fill.id, "variants": g.fill.variants, "scale": g.fill.scale}, "warnings": g.warnings}),
+                other => {
+                    println!("generate failed after {:.2} s: {:?}", t.elapsed().as_secs_f64(), other.and_then(Result::err));
                     return;
                 }
             };

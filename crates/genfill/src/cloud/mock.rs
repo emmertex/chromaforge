@@ -5,7 +5,6 @@
 //! | Provider | Requests |
 //! |---|---|
 //! | OpenAI | `POST /v1/images/edits` (multipart) → `{data: [{b64_json}]}` |
-//! | Stability | `POST /v2beta/stable-image/edit/{inpaint,erase}` (multipart, `Accept: application/json`) → `{image, finish_reason, seed}` |
 //! | BFL | `POST /v1/flux-pro-1.0-fill`, `/v1/flux-tools/erase-v1` (JSON; `/v1/flux-2-pro` takes no mask: the selection is the solid green in `input_image`) → `{id, polling_url}`; `GET /v1/get_result?id=` → `{status: "Ready", result: {sample}}`; `GET /mock/sample/<id>.png` |
 //! | fal | `POST /fal-ai/flux-pro/v1/fill`, `/fal-ai/object-removal/mask` (JSON, data URIs) → `{request_id, status_url, response_url}`; `GET …/requests/<id>/status`, `GET …/requests/<id>` → `{images: [{url}]}` |
 //!
@@ -40,6 +39,16 @@ pub struct Seen {
     pub prompt: Option<String>,
     /// The model field it received (OpenAI).
     pub model: Option<String>,
+    /// [`pixel_sum`] of the picture and mask it received, where both were.
+    pub sum: Option<u64>,
+}
+
+/// A checksum of a picture and its mask as received (for tests that compare them with what was shown).
+pub fn pixel_sum(rgb: &[u8], mask: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (rgb, mask).hash(&mut h);
+    h.finish()
 }
 
 struct State {
@@ -55,6 +64,8 @@ struct State {
     drops: Mutex<Vec<(String, usize)>>,
     /// OpenAI models answered with `400 The model '…' does not exist`.
     rejected: Mutex<Vec<String>>,
+    /// Most images an OpenAI edit answers with (0: as many as asked).
+    at_most: std::sync::atomic::AtomicU32,
 }
 
 /// Running mock server; stops when dropped.
@@ -114,6 +125,7 @@ impl MockServer {
             stop: AtomicBool::new(false),
             drops: Mutex::new(Vec::new()),
             rejected: Mutex::new(Vec::new()),
+            at_most: Default::default(),
         });
         let st = state.clone();
         std::thread::Builder::new().name("genfill-mock".into()).spawn(move || {
@@ -137,7 +149,12 @@ impl MockServer {
         self.state.drops.lock().unwrap_or_else(PoisonError::into_inner).push((prefix.to_string(), times));
     }
 
-    /// Answer OpenAI edits that ask for `model` with the 400 the real service gives for a model the account cannot use.
+    /// Answer OpenAI edits with no more than `images` results.
+    pub fn send_at_most(&self, images: u32) {
+        self.state.at_most.store(images, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Answer OpenAI edits that ask for `model` as the service does for one it does not offer.
     pub fn reject_model(&self, model: &str) {
         self.state.rejected.lock().unwrap_or_else(PoisonError::into_inner).push(model.to_string());
     }
@@ -248,7 +265,7 @@ fn handle(mut s: TcpStream, st: &State) {
         if out.len() == w * h * 3 { png_encode(w, h, 3, &out).unwrap_or_default() } else { Vec::new() }
     };
     match (method.as_str(), path.as_str()) {
-        ("POST", "/v1/images/edits") | ("POST", "/v2beta/stable-image/edit/inpaint") | ("POST", "/v2beta/stable-image/edit/erase") => {
+        ("POST", "/v1/images/edits") => {
             let boundary = header("content-type").and_then(|c| c.split("boundary=").nth(1).map(str::to_string)).unwrap_or_default();
             let form = parse_multipart(&body, &boundary);
             seen.fields = form.iter().map(|p| p.name.clone()).collect();
@@ -256,32 +273,32 @@ fn handle(mut s: TcpStream, st: &State) {
             seen.prompt = text("prompt");
             seen.model = text("model");
             let get = |n: &str| form.iter().find(|p| p.name == n || p.name == format!("{n}[]")).map(|p| p.data.clone());
-            let openai = path == "/v1/images/edits";
-            let Some((w, h, rgb, m)) = get("image").zip(get("mask")).and_then(|(i, m)| pair(&i, &m, openai)) else {
+            let Some((w, h, rgb, m)) = get("image").zip(get("mask")).and_then(|(i, m)| pair(&i, &m, true)) else {
                 record(seen);
                 return reply_json(&mut s, 400, &json!({"error": {"message": "image and mask must be PNGs of the same size"}}));
             };
             seen.image = Some((w, h));
-            let refused = seen.model.clone().filter(|m| openai && st.rejected.lock().unwrap_or_else(PoisonError::into_inner).contains(m));
+            seen.sum = Some(pixel_sum(&rgb, &m));
+            let refused = seen.model.clone().filter(|m| st.rejected.lock().unwrap_or_else(PoisonError::into_inner).contains(m));
             record(seen);
             if let Some(m) = refused {
-                return reply_json(&mut s, 400, &json!({"error": {"message": format!("The model '{m}' does not exist.")}}));
-            }
-            if openai {
-                let n: u32 = get("n").and_then(|v| String::from_utf8(v).ok()).and_then(|v| v.trim().parse().ok()).unwrap_or(1).clamp(1, 10);
-                // like the real endpoint: result has the requested size
-                let size = get("size").and_then(|v| String::from_utf8(v).ok()).unwrap_or_else(|| "1024x1024".into());
-                let (sw, sh) = size.split_once('x').and_then(|(a, b)| Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?))).unwrap_or((w, h));
-                let (rgb, m) = (resize_nearest(&rgb, w, h, sw, sh, 3), resize_nearest(&m, w, h, sw, sh, 1));
-                let data: Vec<Value> = (0..n).map(|v| json!({"b64_json": b64_encode(&fill(sw, sh, &rgb, &m, v))})).collect();
-                reply_json(&mut s, 200, &json!({"created": 1, "data": data}))
-            } else {
-                reply_json(
+                return reply_json(
                     &mut s,
-                    200,
-                    &json!({"image": b64_encode(&fill(w, h, &rgb, &m, get("seed").and_then(|v| String::from_utf8(v).ok()).and_then(|v| v.trim().parse::<u64>().ok()).map_or(0, |s| (s % 3) as u32))), "finish_reason": "SUCCESS", "seed": 1}),
-                )
+                    404,
+                    &json!({"error": {"message": format!("The model '{m}' does not exist."), "code": "model_not_found"}}),
+                );
             }
+            let n: u32 = get("n").and_then(|v| String::from_utf8(v).ok()).and_then(|v| v.trim().parse().ok()).unwrap_or(1).clamp(1, 10);
+            let n = match st.at_most.load(std::sync::atomic::Ordering::Relaxed) {
+                0 => n,
+                most => n.min(most),
+            };
+            // like the real endpoint: result has the requested size
+            let size = get("size").and_then(|v| String::from_utf8(v).ok()).unwrap_or_else(|| "1024x1024".into());
+            let (sw, sh) = size.split_once('x').and_then(|(a, b)| Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?))).unwrap_or((w, h));
+            let (rgb, m) = (resize_nearest(&rgb, w, h, sw, sh, 3), resize_nearest(&m, w, h, sw, sh, 1));
+            let data: Vec<Value> = (0..n).map(|v| json!({"b64_json": b64_encode(&fill(sw, sh, &rgb, &m, v))})).collect();
+            reply_json(&mut s, 200, &json!({"created": 1, "data": data}))
         }
         ("POST", "/v1/flux-pro-1.0-fill") | ("POST", "/v1/flux-tools/erase-v1") | ("POST", "/v1/flux-2-pro") => {
             let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
@@ -308,6 +325,7 @@ fn handle(mut s: TcpStream, st: &State) {
                 );
             };
             seen.image = Some((w, h));
+            seen.sum = Some(pixel_sum(&rgb, &m));
             record(seen);
             st.results
                 .lock()

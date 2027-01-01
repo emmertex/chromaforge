@@ -131,9 +131,13 @@ pub struct Packed {
 }
 
 impl Packed {
+    /// The values a `k` x `n` matrix takes packed: `n` rounded up to whole panels.
+    pub fn size(k: usize, n: usize) -> usize {
+        n.div_ceil(NR).saturating_mul(k).saturating_mul(NR)
+    }
+
     pub fn new(k: usize, n: usize, w: impl Fn(usize, usize) -> f32) -> Self {
-        let np = n.div_ceil(NR);
-        let mut panels = vec![0f32; np * k * NR];
+        let mut panels = vec![0f32; Self::size(k, n)];
         for (p, panel) in panels.chunks_exact_mut((k * NR).max(1)).enumerate() {
             for (kk, row) in panel.as_chunks_mut::<NR>().0.iter_mut().enumerate() {
                 for (j, v) in row.iter_mut().enumerate() {
@@ -825,9 +829,11 @@ pub fn concat(xs: &[&[f32]], outer: usize, inners: &[usize], post: &Post, out: &
         check("CONCATENATION input", x, outer * inner)?;
     }
     check("CONCATENATION output", out, outer * inners.iter().sum::<usize>())?;
+    // an input that gives a row nothing is left out: the loop is then no longer than the output
+    let parts: Vec<(&[f32], usize)> = xs.iter().copied().zip(inners.iter().copied()).filter(|&(_, inner)| inner > 0).collect();
     let mut at = 0;
     for o in 0..outer {
-        for (x, &inner) in xs.iter().zip(inners) {
+        for &(x, inner) in &parts {
             if let (Some(d), Some(s)) = (out.get_mut(at..at + inner), x.get(o * inner..(o + 1) * inner)) {
                 d.copy_from_slice(s);
             }

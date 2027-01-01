@@ -104,11 +104,18 @@ fn walk(op: &Op, into: &mut BTreeSet<PhotoId>, kind: &mut Option<ChangeKind>, de
         | Op::SetHistoryCursor { .. }
         | Op::SetAnalysis { .. }
         | Op::SetCullReport { .. }
+        | Op::SetEmbeddedStamp { .. }
+        | Op::SetRewritten { .. }
         | Op::SetEmbeddedLens { .. }
         | Op::SetAsShotWb { .. }
         | Op::SetSensorNoise { .. }
         | Op::SetBrowsed { .. }
-        | Op::SetFolderRecord { .. } => {}
+        | Op::SetFolderRecord { .. }
+        // the import's own journal: a chunk's photos say for themselves, one by one
+        | Op::ImportChunk { .. }
+        | Op::ImportUnchunk { .. }
+        | Op::ImportStatus { .. }
+        | Op::ImportDrop { .. } => {}
         _ => merge(kind, ChangeKind::Other),
     }
 }

@@ -213,7 +213,7 @@ impl GainMapMeta {
         m.is_valid().then_some(m)
     }
 
-    /// Gain map XMP: Adobe `hdrgm` (Android/Chrome) + Apple description (survives iMessage).
+    /// Gain map XMP: Adobe `hdrgm` (Android/Chrome) + Apple's older description.
     pub fn to_gain_map_xmp(&self) -> String {
         let names = ["GainMapMin", "GainMapMax", "Gamma", "OffsetSDR", "OffsetHDR"];
         let values = [&self.min, &self.max, &self.gamma, &self.base_offset, &self.alternate_offset];
@@ -388,8 +388,9 @@ impl GainImage {
 pub struct GainMapOptions {
     /// Downscale factor of the map (1, 2 or 4).
     pub scale: usize,
-    /// Three gains (R, G, B) instead of one luminance gain. Apple's readers want a single
-    /// channel, so this is off by default.
+    /// Three gains (R, G, B) instead of one luminance gain. Off by default: the AVIF writer takes a single
+    /// channel. The JPEG export turns it on, so bright colours keep their colour; Apple's readers read the three
+    /// channels from the ISO 21496-1 data.
     pub multichannel: bool,
     pub gamma: f32,
     /// Offsets added to SDR and HDR before the ratio (keep blacks finite and noise quiet).

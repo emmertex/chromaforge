@@ -1,4 +1,5 @@
 use crate::popup_typeahead::PopupItems;
+use crate::widgets::FollowFocus as _;
 use egui::{Id, Rect, RichText, Sense, pos2, vec2};
 use lcc_catalog::{Album, AlbumId};
 use lcc_engine::LibrarySource;
@@ -128,7 +129,7 @@ fn picker(app: &mut LccApp, ctx: &egui::Context, at: egui::Pos2) {
     let area = egui::Area::new(Id::new("modern-sources")).order(egui::Order::Foreground).fixed_pos(at).show(ctx, |ui| {
         egui::Frame::popup(ui.style()).show(ui, |ui| {
             ui.set_width(width);
-            egui::ScrollArea::vertical().max_height(max_h).show(ui, |ui| {
+            egui::ScrollArea::vertical().max_height(max_h).show_following(ui, |ui| {
                 for (n, it) in list.iter().enumerate() {
                     let indent = it.depth as f32 * 14.0;
                     if it.heading {

@@ -81,7 +81,7 @@ impl ProgramDecl {
         if !crate::manifest::valid_id(&self.id) {
             return Err(format!("program id {:?} must be 1-64 characters of A-Z a-z 0-9 . _ -", self.id));
         }
-        if self.name.trim().is_empty() || self.name.len() > 128 {
+        if !lcc_pluginkit::text::shows_cleanly(&self.name) || self.name.len() > 128 {
             return Err(format!("program {:?}: name must be 1-128 bytes", self.id));
         }
         if self.mac_bundle_ids.is_empty() && self.windows_exe.is_none() && self.linux_exe.is_none() {

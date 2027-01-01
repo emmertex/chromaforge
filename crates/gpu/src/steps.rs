@@ -29,6 +29,22 @@ impl Step {
     }
 }
 
+thread_local! {
+    static DRIVER_ASKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Count a call on this thread that may ask a graphics driver, or wait for one that is asking.
+pub(crate) fn note_driver_ask() {
+    DRIVER_ASKS.with(|n| n.set(n.get().saturating_add(1)));
+}
+
+/// How many calls on this thread could have asked a graphics driver or waited for one: tests check
+/// that start-up makes none on the main thread, where a driver that never answers hides the window.
+#[doc(hidden)]
+pub fn driver_asks_on_this_thread() -> u64 {
+    DRIVER_ASKS.with(std::cell::Cell::get)
+}
+
 /// `f` between the two lines of the step `what`.
 pub fn run<T>(what: impl Into<String>, f: impl FnOnce() -> T) -> T {
     let step = Step::begin(what);
@@ -101,5 +117,17 @@ mod tests {
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(lines[0].ends_with(": started") && lines[0].contains("listing Backends(0x0)"), "{lines:?}");
         assert!(lines[1].contains(": done in "), "{lines:?}");
+    }
+
+    #[test]
+    fn listing_the_graphics_cards_again_is_logged_and_counted() {
+        captured::install();
+        let before = driver_asks_on_this_thread();
+        let _ = crate::refresh_adapters();
+        assert!(driver_asks_on_this_thread() > before);
+        if crate::backend::compute_backends().is_some() {
+            let lines = captured::lines_with("graphics cards again");
+            assert!(lines.iter().any(|l| l.ends_with(": started")) && lines.iter().any(|l| l.contains(": done in ")), "{lines:?}");
+        }
     }
 }

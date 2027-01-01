@@ -152,6 +152,26 @@ mod tests {
         assert!(t.render("WW", &style, 600, 600, 1.0).unwrap().data.iter().any(|p| p[3] > 0));
     }
 
+    /// The preview and JPEG pages wrap a paragraph where the PDF does, at any resolution.
+    #[test]
+    fn a_paragraph_wraps_alike_as_pixels_and_as_points() {
+        let t = ShapedText::new();
+        // no descenders, so blank rows part the lines
+        let text = "MILK AND HONEY IN THE NORTH FIELD ".repeat(4);
+        let style = TextStyle { size: 12.0, ..TextStyle::default() };
+        for width in [90.0f32, 133.0, 200.0, 310.0] {
+            let pt = t.layout_pt(&text, &style, width, 600.0);
+            assert!(pt.lines.len() > 1, "{width}");
+            for k in [150.0f32 / 72.0, 240.0 / 72.0, 600.0 / 72.0] {
+                let (w, h) = ((width * k).round() as usize, (600.0 * k) as usize);
+                let img = t.render(&text, &style, w, h, k).unwrap();
+                let inked: Vec<bool> = (0..h).map(|y| (0..w).any(|x| img.get(x, y)[3] > 128)).collect();
+                let rows = inked.iter().enumerate().filter(|&(y, &on)| on && (y == 0 || !inked[y - 1])).count();
+                assert_eq!(rows, pt.lines.len(), "width {width}, scale {k}");
+            }
+        }
+    }
+
     #[test]
     fn hostile_sizes_are_errors_not_panics() {
         let t = ShapedText::new();

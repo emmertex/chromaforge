@@ -374,6 +374,8 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context, req: &ControlRequest) -> Ou
     if let Err(e) = event_budget(app.synthetic.len(), &req.method, p) {
         return err(e);
     }
+    // whatever is asked from outside, nothing is sent to a paid service for a moment
+    crate::panels::genfill_send::outside(app);
     let s = |k: &str| p.get(k).and_then(Value::as_str);
     let f = |k: &str| p.get(k).and_then(Value::as_f64);
     match req.method.as_str() {
@@ -730,7 +732,11 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context, req: &ControlRequest) -> Ou
             #[cfg(not(target_arch = "wasm32"))]
             if matches!(
                 app.catalog_ui.dialog,
-                Some(crate::catalog_ui::CatalogDialog::XmpConflict { .. } | crate::catalog_ui::CatalogDialog::Refine { .. })
+                Some(
+                    crate::catalog_ui::CatalogDialog::XmpConflict { .. }
+                        | crate::catalog_ui::CatalogDialog::Refine { .. }
+                        | crate::catalog_ui::CatalogDialog::EmbeddedSync(_)
+                )
             ) {
                 app.catalog_ui.dialog = None;
             }
@@ -831,6 +837,7 @@ pub(crate) fn confirm_dialog(app: &mut LccApp) -> Result<Value, String> {
                     d,
                     crate::state::Dialog::Import { .. }
                         | crate::state::Dialog::SamModel { .. }
+                        | crate::state::Dialog::GenfillSend { .. }
                         | crate::state::Dialog::SmartRules { .. }
                         | crate::state::Dialog::SaveEffect { .. }
                         | crate::state::Dialog::CaptureTime { .. }
@@ -849,6 +856,16 @@ pub(crate) fn confirm_dialog(app: &mut LccApp) -> Result<Value, String> {
         None => match app.catalog_ui.dialog.take() {
             Some(crate::catalog_ui::CatalogDialog::XmpConflict { command, ids, .. }) => app.run(&command, json!({"ids": ids, "confirmed": true})),
             Some(crate::catalog_ui::CatalogDialog::Refine { .. }) => app.run("library.refine", json!({"confirmed": true})),
+            // the numbers on screen are not those of the choices any more: the window waits for the new preview
+            Some(waits @ crate::catalog_ui::CatalogDialog::EmbeddedSync(_)) if crate::embedded_ui::working(app) => {
+                app.catalog_ui.dialog = Some(waits);
+                Err("the preview is still being made".into())
+            }
+            // (what has nothing to do, or is done, is only closed)
+            Some(crate::catalog_ui::CatalogDialog::EmbeddedSync(shown)) => match shown.confirmed() {
+                Some((command, params)) => app.run(&command, params),
+                None => Ok(Value::Null),
+            },
             other => {
                 app.catalog_ui.dialog = other;
                 Err("no dialog open".into())
@@ -861,7 +878,7 @@ pub(crate) fn confirm_dialog(app: &mut LccApp) -> Result<Value, String> {
 }
 
 /// Shown when an export has nowhere to go (no folder typed or chosen, and no home folder to default to).
-pub const NO_EXPORT_FOLDER: &str = "Choose an export folder first.";
+pub const NO_EXPORT_FOLDER: &str = lcc_brand::msgid("Choose an export folder first.");
 
 /// Default export folder: `~/Pictures/<app> Exports` (`%USERPROFILE%\Pictures\<app> Exports`
 /// on Windows, where `HOME` usually isn't set). Empty when no home folder is known.
@@ -904,7 +921,7 @@ pub fn export_active(app: &mut LccApp, p: &Value) -> Result<Value, String> {
         None => app.session.active().into_iter().collect(),
     };
     if ids.is_empty() {
-        return Err("no photo selected".into());
+        return Err(lcc_brand::msgid("no photo selected").into());
     }
     // An exact output file needs no folder. A folder given but left blank (the Export dialog's Folder
     // field cleared) is an error, like Lightroom refusing to export to an unspecified folder, rather
@@ -994,7 +1011,8 @@ pub fn export_active(app: &mut LccApp, p: &Value) -> Result<Value, String> {
         if let Some(first) = failed.first()
             && let Some(ctx) = app.tasks.repaint.clone()
         {
-            let e = if failed.len() == 1 { first.to_string() } else { format!("{first} (and {} more)", failed.len() - 1) };
+            let first = crate::command_error::in_language(first);
+            let e = if failed.len() == 1 { first } else { crate::i18n::tr_format!("{first} (and {n} more)", first = first, n = failed.len() - 1) };
             app.toast_error(&ctx, e.clone());
         }
         let stopped = outcome.stopped.as_ref().map(BatchStop::name);

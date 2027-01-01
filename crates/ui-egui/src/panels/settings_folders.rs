@@ -17,7 +17,7 @@ pub fn folders(app: &mut LccApp) -> Value {
     let can_pick = app.services.pick_folder.is_some();
     let mut out = Vec::new();
     let library = app.session.library.as_ref().map(|l| l.dir.display().to_string());
-    out.push(entry("library", "Library", library, true, can_pick, false, "The open catalog: its records, previews and settings."));
+    out.push(entry("library", "Library", library, true, can_pick, false, lcc_brand::msgid("The open catalog: its records, previews and settings.")));
     let last = last_export_dir(app);
     let export = last.clone().or_else(|| Some(crate::control::default_export_dir()).filter(|d| !d.is_empty()));
     out.push(entry(
@@ -27,12 +27,20 @@ pub fn folders(app: &mut LccApp) -> Value {
         last.is_some(),
         true,
         last.is_some(),
-        "Where File → Export puts photos unless you choose another folder.",
+        lcc_brand::msgid("Where File → Export puts photos unless you choose another folder."),
     ));
     if !cfg!(target_arch = "wasm32") {
         let auto = app.session.import_defaults.auto_folder.clone();
         let on = app.session.import_defaults.auto_active_folder().is_some();
-        out.push(entry("autoImport", "Auto Import", auto, on, can_pick, on, "Photos that arrive here are added as soon as they're complete."));
+        out.push(entry(
+            "autoImport",
+            "Auto Import",
+            auto,
+            on,
+            can_pick,
+            on,
+            lcc_brand::msgid("Photos that arrive here are added as soon as they're complete."),
+        ));
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -58,12 +66,14 @@ pub fn folders(app: &mut LccApp) -> Value {
     if app.services.camera_roll.is_some() {
         let mut e = entry(
             "cameraRoll",
-            "Camera roll",
+            lcc_brand::msgid("Camera roll"),
             Some("DCIM/Camera".to_string()),
             true,
             true,
             false,
-            "Adds the photos taken with this device to the catalog (asks for access to your photos). While watched, new photos are added on their own.",
+            lcc_brand::msgid(
+                "Adds the photos taken with this device to the catalog (asks for access to your photos). While watched, new photos are added on their own.",
+            ),
         );
         *e.field_mut("watch") = json!(app.ui.camera_roll_watch);
         out.push(e);
@@ -78,15 +88,15 @@ pub fn folders(app: &mut LccApp) -> Value {
         st.field("configured").is_string(),
         !env,
         false,
-        "The lens database lens corrections fall back to.",
+        lcc_brand::msgid("The lens database lens corrections fall back to."),
     ));
     for (id, label, cmd) in [
-        ("faceModels", "Face models", "faces.models.list"),
-        ("denoiseModels", "Denoise models", "denoise.models.list"),
-        ("mlModels", "Semantic search models", "ml.models.list"),
+        ("faceModels", lcc_brand::msgid("Face models"), "faces.models.list"),
+        ("denoiseModels", lcc_brand::msgid("Denoise models"), "denoise.models.list"),
+        ("mlModels", lcc_brand::msgid("Semantic search models"), "ml.models.list"),
     ] {
         let dir = app.session.execute(cmd, &json!({})).ok().and_then(|v| v.field("dir").as_str().map(str::to_string));
-        out.push(entry(id, label, dir, false, false, false, "Models you install are kept here."));
+        out.push(entry(id, label, dir, false, false, false, lcc_brand::msgid("Models you install are kept here.")));
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -208,7 +218,7 @@ pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
                 action = Some((id.to_string(), false));
             }
             if reset {
-                let label = if id == "autoImport" { "Turn Off" } else { "Use Default" };
+                let label = if id == "autoImport" { "Turn Off" } else { lcc_brand::msgid("Use Default") };
                 if crate::widgets::text_button(ui, &format!("folderReset-{id}"), label, false).clicked() {
                     action = Some((id.to_string(), true));
                 }
@@ -219,7 +229,14 @@ pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
                 crate::camera_roll::set_watch(app, on);
                 ui.data_mut(|d| d.remove::<(f64, Value)>(cache));
             }
-            ui.label(RichText::new(tr(f["note"].as_str().unwrap_or_default())).size(11.0).color(t.text_dim));
+            let note = f["note"].as_str().unwrap_or_default();
+            let note = if id == "settings" {
+                let variable = lcc_brand::env_var("CONFIG_DIR");
+                crate::i18n::tr_format!("App settings, keymaps and downloads. Set {variable} to keep them elsewhere.", variable = variable)
+            } else {
+                tr(note).to_string()
+            };
+            ui.label(RichText::new(note).size(11.0).color(t.text_dim));
         });
     }
     if let Some((id, reset)) = action {

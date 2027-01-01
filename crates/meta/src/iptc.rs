@@ -4,6 +4,8 @@
 //! Stream of `0x1C record dataset size(u16 BE, or extended) data` tags. Text is UTF-8 when the record-1
 //! `CodedCharacterSet` (1:90) is `ESC % G`, otherwise decoded as UTF-8 when valid and Latin-1 otherwise.
 
+use std::collections::HashSet;
+
 use crate::{DateTime, Metadata};
 
 fn decode(b: &[u8], utf8: bool) -> String {
@@ -14,7 +16,22 @@ fn decode(b: &[u8], utf8: bool) -> String {
     }
 }
 
-/// IPTC `Date Created` (+ optional `Time Created`) as a capture time. The whole time must be valid: blank or
+/// Add one value of a repeatable single-line field: distinct values are kept, in order, joined as XMP creators are.
+fn append(field: &mut Option<String>, seen: &mut HashSet<String>, value: String) {
+    if value.is_empty() || !seen.insert(value.clone()) {
+        return;
+    }
+    match field {
+        Some(all) => {
+            all.push_str("; ");
+            all.push_str(&value);
+        }
+        None => *field = Some(value),
+    }
+}
+
+/// IPTC `Date Created` (+ optional `Time Created`) as a capture time. A month or day of `00` is unknown: the date
+/// keeps the precision it states, and there is no day for a time to be on. The whole time must be valid: blank or
 /// absent keeps the date alone, six digits are a local clock, eleven characters `HHMMSS+HHMM` carry an offset;
 /// anything else (partial offset, extra digits, trailing text) gives `None`, so it cannot block a valid XMP
 /// or file-date fallback.
@@ -39,7 +56,12 @@ fn parse_created(date: Option<&str>, time: Option<&str>) -> Option<DateTime> {
         }
     }
 
-    let mut iso = format!("{}-{}-{}", date.get(..4)?, date.get(4..6)?, date.get(6..8)?);
+    let (year, month, day) = (date.get(..4)?, date.get(4..6)?, date.get(6..8)?);
+    let mut iso = match (month, day) {
+        ("00", "00") => return DateTime::parse_iso(year),
+        (_, "00") => return DateTime::parse_iso(&format!("{year}-{month}")),
+        _ => format!("{year}-{month}-{day}"),
+    };
     if let Some(time) = time {
         iso.push('T');
         iso.push_str(time.get(..2)?);
@@ -62,7 +84,9 @@ fn parse_created(date: Option<&str>, time: Option<&str>) -> Option<DateTime> {
 pub fn parse_iptc(b: &[u8]) -> Metadata {
     let mut m = Metadata::default();
     let mut utf8 = false;
-    let mut seen_keywords = std::collections::HashSet::new();
+    let mut seen_keywords = HashSet::new();
+    let (mut seen_subjects, mut seen_categories) = (HashSet::new(), HashSet::new());
+    let (mut seen_artists, mut seen_writers) = (HashSet::new(), HashSet::new());
     let mut date: Option<String> = None;
     let mut time: Option<String> = None;
     let mut i = 0usize;
@@ -87,14 +111,14 @@ pub fn parse_iptc(b: &[u8]) -> Metadata {
             (2, 12) => {
                 let number = decode(data, utf8);
                 let number = number.split(':').nth(1).unwrap_or("").trim();
-                if !number.is_empty() && !m.subject_code.iter().any(|c| c == number) {
+                if !number.is_empty() && seen_subjects.insert(number.to_string()) {
                     m.subject_code.push(number.to_string());
                 }
             }
             (2, 15) => m.category = Some(decode(data, utf8)).filter(|s| !s.is_empty()),
             (2, 20) => {
                 let c = decode(data, utf8);
-                if !c.is_empty() && !m.supplemental_categories.contains(&c) {
+                if !c.is_empty() && seen_categories.insert(c.clone()) {
                     m.supplemental_categories.push(c);
                 }
             }
@@ -105,10 +129,10 @@ pub fn parse_iptc(b: &[u8]) -> Metadata {
                 }
             }
             (2, 105) => m.headline = Some(decode(data, utf8)).filter(|s| !s.is_empty()),
-            (2, 80) => m.artist = Some(decode(data, utf8)).filter(|s| !s.is_empty()),
+            (2, 80) => append(&mut m.artist, &mut seen_artists, decode(data, utf8)),
             (2, 116) => m.copyright = Some(decode(data, utf8)).filter(|s| !s.is_empty()),
             (2, 120) => m.caption = Some(decode(data, utf8)).filter(|s| !s.is_empty()),
-            (2, 122) => m.description_writer = Some(decode(data, utf8)).filter(|s| !s.is_empty()),
+            (2, 122) => append(&mut m.description_writer, &mut seen_writers, decode(data, utf8)),
             // the place shown (IPTC Core maps these to `Iptc4xmpCore:Location`, `photoshop:City`, …): read so
             // an export's Remove Location sees a place named only here
             (2, 90) => m.city = Some(decode(data, utf8)).filter(|s| !s.is_empty()),
@@ -146,6 +170,54 @@ pub(crate) mod tests {
         let m = parse_iptc(&b);
         assert_eq!(m.keywords.len(), 50_001);
         assert_eq!(m.keywords.iter().filter(|k| *k == "same").count(), 1);
+    }
+
+    /// Hostile IIM repeats these datasets by the hundred thousand: each is kept once, in time linear in their number.
+    #[test]
+    fn subject_codes_and_categories_are_deduplicated_without_rescanning() {
+        let mut b = Vec::new();
+        for i in 0..150_000u32 {
+            ds(&mut b, 2, 12, format!("IPTC:{i:08}:matter").as_bytes());
+            ds(&mut b, 2, 20, format!("c{i:08}").as_bytes());
+        }
+        ds(&mut b, 2, 12, b"IPTC:00000000:again");
+        ds(&mut b, 2, 20, b"c00000000");
+        let start = std::time::Instant::now();
+        let m = parse_iptc(&b);
+        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+        assert_eq!((m.subject_code.len(), m.supplemental_categories.len()), (150_000, 150_000));
+        assert_eq!(m.subject_code.first().map(String::as_str), Some("00000000"));
+    }
+
+    /// By-line and Writer/Editor repeat, one value each.
+    #[test]
+    fn repeated_bylines_are_all_kept() {
+        let mut b = Vec::new();
+        for (dataset, value) in [(80u8, "Ann"), (80, "Bo"), (80, "Ann"), (80, ""), (122, "Cy"), (122, "Di")] {
+            ds(&mut b, 2, dataset, value.as_bytes());
+        }
+        let m = parse_iptc(&b);
+        assert_eq!((m.artist.as_deref(), m.description_writer.as_deref()), (Some("Ann; Bo"), Some("Cy; Di")));
+    }
+
+    /// IIM writes an unknown month or day as `00`.
+    #[test]
+    fn partial_creation_dates_keep_what_they_state() {
+        let taken = |date: &str, time: Option<&str>| {
+            let mut b = Vec::new();
+            ds(&mut b, 2, 55, date.as_bytes());
+            if let Some(t) = time {
+                ds(&mut b, 2, 60, t.as_bytes());
+            }
+            parse_iptc(&b).capture_time.map(|d| d.to_iso())
+        };
+        assert_eq!(taken("19830000", None).as_deref(), Some("1983"));
+        assert_eq!(taken("19830400", None).as_deref(), Some("1983-04"));
+        assert_eq!(taken("19830400", Some("101112")).as_deref(), Some("1983-04"), "no day for the clock to be on");
+        assert_eq!(taken("19830400", Some("10")), None, "a broken time still spoils the whole");
+        for bad in ["00000000", "19830015", "19831300"] {
+            assert_eq!(taken(bad, None), None, "{bad}");
+        }
     }
 
     pub(crate) fn sample_iim() -> Vec<u8> {

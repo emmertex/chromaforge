@@ -4,13 +4,13 @@
 //! same library twice.
 //!
 //! The running copy listens on a loopback TCP port (pure Rust, the same on every platform) and
-//! writes `instance.json` (port, a random token, process id) into the settings folder. A new
-//! launch reads that file, connects, sends one JSON line `{"v":1,"token":…,"args":[…]}` and waits
-//! for `ok`. Anything else — no file, a stale file, nobody listening, a wrong token, a slow
-//! answer — and the new launch simply starts as its own copy. A message is input from another
-//! process: it is read with a size limit and a timeout, checked against the token, and capped in
-//! argument count and length ([`parse_message`]); the app follows links through
-//! [`crate::link::parse`], which allows a few actions only.
+//! writes `instance.json` (port, a random token, process id; on Unix only its owner may read it)
+//! into the settings folder. A new launch reads that file, connects, sends one JSON line
+//! `{"v":1,"token":…,"args":[…]}` and waits for `ok`. Anything else — no file, a stale file,
+//! nobody listening, a wrong token, a slow answer — and the new launch simply starts as its own
+//! copy. A message is input from another process: it is read with a size limit and a timeout,
+//! checked against the token, and capped in argument count and length ([`parse_message`]); the
+//! app follows links through [`crate::link::parse`], which allows a few actions only.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
@@ -116,7 +116,7 @@ impl Server {
         let path = dir.join(FILE);
         let rec = Record { port, token: token.clone(), pid: std::process::id() };
         let text = serde_json::to_string(&rec).map_err(|e| e.to_string())?;
-        std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+        crate::control_auth::write_private(&path, &text)?;
         let (tx, rx) = channel();
         let t = token.clone();
         std::thread::Builder::new()
@@ -229,6 +229,33 @@ mod tests {
             std::fs::write(d.join(FILE), &text).unwrap();
             assert!(!hand_off(&d, &["a".into()]).unwrap(), "{text:.40}");
         }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_instance_file_is_private_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = dir("mode");
+        std::fs::create_dir_all(&d).unwrap();
+        // an earlier version left a file others can read
+        let path = d.join(FILE);
+        std::fs::write(&path, "{}").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let server = Server::start(&d).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600, "only the owner may read the token");
+        drop(server);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn an_unwritable_instance_file_is_an_error_and_leaves_nothing_behind() {
+        let d = dir("unwritable");
+        // a folder where the file should go
+        std::fs::create_dir_all(d.join(FILE)).unwrap();
+        let why = Server::start(&d).err().expect("the file can't be written");
+        assert!(why.contains(FILE), "the log says which file: {why}");
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1, "no temporary file with the token is left");
         let _ = std::fs::remove_dir_all(&d);
     }
 

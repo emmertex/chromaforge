@@ -20,6 +20,8 @@ use std::path::Path;
 
 /// Bytes kept at the start of each image block.
 pub const BLOCK_HEAD: u64 = 64 * 1024;
+/// The compression code of an Epson ERF's raw strip.
+const ERF_COMPRESSED: u16 = 32769;
 
 /// Directories followed at most (a loop or a damaged file stops the walk).
 const MAX_IFDS: usize = 256;
@@ -217,6 +219,7 @@ fn image_blocks<F: Read + Seek>(f: &mut F, head: &[u8], len: u64, keep: u64) -> 
     // the camera's maker (IFD0 comes first): a Nikon compressed raw keeps more of its image ([`NIKON_HEAD_ROWS`]); a
     // Samsung one is an SRW for [`lcc_raw::sparse::header_probe_decodes_image`]
     let mut nikon = false;
+    let mut epson = false;
     while let Some(off) = todo.pop() {
         if off == 0 {
             continue;
@@ -230,10 +233,16 @@ fn image_blocks<F: Read + Seek>(f: &mut F, head: &[u8], len: u64, keep: u64) -> 
             if e.tag == 271 {
                 let make = ascii(f, order, e, len)?.map(|m| m.trim_start().to_ascii_uppercase()).unwrap_or_default();
                 nikon |= make.starts_with("NIKON");
-                // (the format probe sees only the head, where an SRW's raw directory may not be: it then says a plain
-                // TIFF, or nothing. Samsung's raw IFDs use private compressions, so the Make says enough)
-                if matches!(format, None | Some(lcc_raw::RawFormat::OtherTiff)) && make.starts_with("SAMSUNG") {
-                    format = Some(lcc_raw::RawFormat::Srw);
+                // (the format probe sees only the head, where an SRW's raw directory may not be, and an ERF's or MEF's
+                // strip doesn't fit: it then says a plain TIFF, or nothing. The Make says enough)
+                if matches!(format, None | Some(lcc_raw::RawFormat::OtherTiff)) {
+                    if make.starts_with("SAMSUNG") {
+                        format = Some(lcc_raw::RawFormat::Srw);
+                    } else if make.starts_with("MAMIYA") {
+                        format = Some(lcc_raw::RawFormat::Mef);
+                    }
+                    // (Epson also makes scanners: only its raw coding, below, says ERF)
+                    epson = make.contains("EPSON");
                 }
             }
             if SUB_IFD_TAGS.contains(&e.tag) {
@@ -262,6 +271,9 @@ fn image_blocks<F: Read + Seek>(f: &mut F, head: &[u8], len: u64, keep: u64) -> 
                 }
             };
             let compression = scalar(259, f, &mut budget)?.and_then(|c| u16::try_from(c).ok());
+            if epson && compression == Some(ERF_COMPRESSED) {
+                format = Some(lcc_raw::RawFormat::Erf);
+            }
             if compression.is_some_and(|c| lcc_raw::sparse::header_probe_decodes_image(format, Some(c)).is_some()) {
                 return Ok(None);
             }
@@ -586,6 +598,20 @@ mod tests {
         assert!(read(&path, u64::MAX).unwrap().is_some_and(|s| s.read < 3 * mb as u64), "an uncompressed Samsung strip");
     }
 
+    /// ERF and MEF probes measure their white balance over the whole strip, so a browse reads them whole. Their raw
+    /// directory lies beyond what the format probe of the head accepts, so the Make says which they are.
+    #[test]
+    fn an_erf_or_mef_is_left_to_a_whole_read() {
+        let dir = lcc_testkit::TempDir::new("lc-sparse-read-erf-mef");
+        let path = dir.path().join("x.raw");
+        let mb = 1024 * 1024;
+        let strip = [(mb as u32, 8 * mb as u32)];
+        for (make, compression) in [(&b"SEIKO EPSON CORP.\0"[..], 32769), (&b"Mamiya-OP Co.,Ltd.\0"[..], 1)] {
+            std::fs::write(&path, maker_tiff(10 * mb, make, compression, 4096, &strip)).unwrap();
+            assert!(read(&path, u64::MAX).unwrap().is_none(), "{}", String::from_utf8_lossy(make));
+        }
+    }
+
     /// A Samsung raw whose raw directory lies past the head (an NX3000's, NX500's, NX mini's layout), where the format
     /// probe of the head can't see it, is still known as an SRW by its Make: compressed, it is left to a whole read.
     #[test]
@@ -669,50 +695,31 @@ mod tests {
     /// the first rows, [`NIKON_HEAD_ROWS`]) and the other raws of the corpus read sparsely give the same facts.
     #[test]
     fn corpus_raws_probe_the_same_from_their_sparse_reads() {
-        let root = lcc_brand::env_os("CORPUS")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
-            .join("raw");
-        let Ok(dir) = std::fs::read_dir(&root) else {
-            lcc_testkit::skip!(Corpus, "{} absent", root.display());
-            return;
-        };
         // raws the walk finds no image blocks worth leaving out of (Panasonic's and Leica's RW2 and RWL, whose raw data
         // is not a strip; Sony's SRF, whose raw is in its own blocks), read nearly whole as before; and the Nikon D2H,
         // a small file whose 512 kept rows (`NIKON_HEAD_ROWS`) are 31% of its 1648, 35% with its headers and preview
         const READ_MOST: [&str; 4] = [".rw2", ".rwl", ".srf", "nef-nikon-d2h.nef"];
-        let mut checked = 0;
-        // every failing raw, so one run names them all
-        let mut failures = Vec::new();
-        let mut whole = 0;
-        let mut paths: Vec<_> = dir.filter_map(Result::ok).map(|e| e.path()).collect();
-        paths.sort();
-        for path in paths {
-            let Ok(Some(s)) = read(&path, u64::MAX) else {
-                // not TIFF-based, or a raw read whole by design (`lcc_raw::sparse::header_probe_decodes_image`)
-                whole += 1;
-                continue;
-            };
-            let file = std::fs::read(&path).unwrap();
+        let mut sparsely = 0;
+        let walked = lcc_testkit::corpus::each_file("raw", |file_name, path| {
+            // not TIFF-based, or a raw read whole by design (`lcc_raw::sparse::header_probe_decodes_image`)
+            let Ok(Some(s)) = read(path, u64::MAX) else { return };
+            let file = std::fs::read(path).unwrap();
             let name = path.to_string_lossy();
+            sparsely += 1;
             let sparse = crate::files::probe_bytes_hashed(&name, &s.bytes, false);
-            let file_name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            checked += 1;
-            if let Err(e) = &sparse {
-                failures.push(format!("{file_name}: the sparse read was refused: {e}"));
-                continue;
-            }
-            let probe = |r: &Result<crate::media::ProbeInfo, String>| format!("{r:?}");
+            assert!(sparse.is_ok(), "the sparse read was refused: {sparse:?}");
             let full = crate::files::probe_bytes_hashed(&name, &file, false);
-            if probe(&sparse) != probe(&full) {
-                failures.push(format!("{file_name}: the sparse read probes differently: {} vs {}", probe(&sparse), probe(&full)));
-            } else if s.read >= file.len() as u64 / 3 && !READ_MOST.iter().any(|suffix| file_name.ends_with(suffix)) {
-                failures.push(format!("{file_name}: {} of {} bytes read", s.read, file.len()));
-            }
+            assert_eq!(format!("{sparse:?}"), format!("{full:?}"), "the sparse read probes differently");
+            assert!(
+                s.read < file.len() as u64 / 3 || READ_MOST.iter().any(|suffix| file_name.ends_with(suffix)),
+                "{} of {} bytes read",
+                s.read,
+                file.len()
+            );
+        });
+        if walked > 0 && sparsely == 0 {
+            lcc_testkit::skip!(Corpus, "none of the {walked} corpus raws reads sparsely");
         }
-        assert!(failures.is_empty(), "{} of {checked} raws failed ({whole} more read whole):\n{}", failures.len(), failures.join("\n"));
-        if checked == 0 {
-            lcc_testkit::skip!(Corpus, "no TIFF-based raw in {}", root.display());
-        }
+        eprintln!("{sparsely} of {walked} corpus raws read sparsely");
     }
 }

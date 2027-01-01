@@ -132,6 +132,9 @@ fn a_file_copy_stops_when_cancelled_and_refuses_a_source_that_changed() {
     for (expected, why) in [(len - 1, "grew"), (len + 1, "got shorter")] {
         let e = copy_file(&src, expected, &to, false, &|| false).unwrap_err();
         assert!(e.contains(why) && e.contains("big.bin") && e.contains("copy.bin"), "{e}");
+        let said = crate::said::recall(&e).expect("the copy's error keeps its template");
+        assert_eq!(said.values[0], ("name", to.clone()));
+        assert!(crate::said::recall(&said.values[1].1).is_some(), "and so does its reason: {e}");
     }
     assert_eq!(std::fs::read(&dest).unwrap(), b"earlier");
     assert_eq!(names(&dir), ["big.bin", "copy.bin"], "no temp file left");

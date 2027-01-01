@@ -14,6 +14,7 @@
 //! equally close. Only the rows on screen ask for a face render (the engine caches them, memory and disk).
 
 use crate::popup_typeahead::PopupItems;
+use crate::widgets::FollowFocus as _;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -487,7 +488,7 @@ fn confirmed(app: &mut LccApp, ui: &mut egui::Ui) {
     let selecting_people = !app.ui.people_confirmed_selected.is_empty();
     let edge = card_edge(thumb);
     let mut card_hit: Option<(CardHit, usize)> = None;
-    egui::ScrollArea::vertical().auto_shrink(false).show_viewport(ui, |ui, viewport| {
+    egui::ScrollArea::vertical().auto_shrink(false).show_viewport_following(ui, |ui, viewport| {
         let width = ui.available_width();
         let cols = columns(width, edge);
         let row_h = edge + NAME_H + GAP;
@@ -779,7 +780,7 @@ fn unknown(app: &mut LccApp, ui: &mut egui::Ui) {
             app.ui.unnamed_focus = true;
         }
     }
-    egui::ScrollArea::vertical().auto_shrink(false).show_viewport(ui, |ui, viewport| {
+    egui::ScrollArea::vertical().auto_shrink(false).show_viewport_following(ui, |ui, viewport| {
         clustered_face_grid(app, ui, &faces, viewport, ppp);
     });
 }

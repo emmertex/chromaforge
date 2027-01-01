@@ -181,6 +181,7 @@ fn the_frame_loop_reads_focus_points_for_photos_imported_earlier() {
         std::fs::write(&path, lcc_meta::focus::synthetic_arw(3, 200_000)).expect("write");
         let mut p = Photo::new(PhotoId(id), Source::File { path: path.to_string_lossy().into() }, name, "ARW", 8640, 5760, "2026-10-13T00:00:00");
         p.meta.camera = "SONY ILCE-1".into();
+        p.content_hash = Some(format!("hash {id}"));
         app.session.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).expect("add");
     };
     let mut app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });

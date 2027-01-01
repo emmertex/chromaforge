@@ -540,9 +540,9 @@ impl SliderControl {
 
     pub fn label(self) -> &'static str {
         match self {
-            SliderControl::Absolute => "Absolute",
-            SliderControl::AccelSlider => "Acceleration on Slider",
-            SliderControl::AccelNumber => "Acceleration on Number",
+            SliderControl::Absolute => lcc_brand::msgid("Absolute"),
+            SliderControl::AccelSlider => lcc_brand::msgid("Acceleration on Slider"),
+            SliderControl::AccelNumber => lcc_brand::msgid("Acceleration on Number"),
             SliderControl::Accel => "Acceleration",
         }
     }

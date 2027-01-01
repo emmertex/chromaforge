@@ -18,7 +18,7 @@ use crate::export_fit::Kind;
 use crate::export_hdr::{self, Part, Rendered, Screen};
 
 pub(crate) const KIND: &str = "exportTabPreview";
-pub(crate) const TASK: &str = "Rendering export preview";
+pub(crate) const TASK: &str = lcc_brand::msgid("Rendering export preview");
 /// How long a wish must stand still before it is rendered (s): a slider being dragged renders nothing.
 const DEBOUNCE: f64 = 0.15;
 

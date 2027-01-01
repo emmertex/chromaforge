@@ -32,6 +32,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("zipread", Class::Layer(0)),
     // reading a file a user or a program named, up to a cap that holds (plain files only)
     ("readcap", Class::Layer(0)),
+    ("pluginkit", Class::Layer(0)),
     ("diag", Class::Layer(0)),
     ("hdrmeta", Class::Layer(0)),
     ("gpumem", Class::Layer(0)),
@@ -132,7 +133,12 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["brand", "raster"],
     &["brand", "tiff"],
     &["brand", "sysmem"],
+    // a finished download is flushed with the fallback for shares that refuse the full flush
+    &["sysmem", "net"],
+    &["sysmem", "fetch"],
     &["brand", "diag"],
+    // the gallery's settings record which rules their text codes follow, a number `meta` defines
+    &["meta", "webgallery"],
     // the recorder, the model runtime and the pairing file read their own files up to a cap
     &["readcap", "diag"],
     &["readcap", "onnxrt"],

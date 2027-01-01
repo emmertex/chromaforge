@@ -18,6 +18,7 @@
 
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
+use crate::widgets::FollowFocus as _;
 use egui::{Align2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -443,7 +444,7 @@ pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String
         },
         "import.saveSettings" => match p.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()) {
             Some(n) => save_preset(app, n),
-            None => Err("give the preset a name".into()),
+            None => Err(lcc_brand::msgid("give the preset a name").into()),
         },
         "import.settings" => serde_json::to_value(&app.ui.settings.import_tab).map_err(|e| e.to_string()),
         _ => return None,
@@ -824,7 +825,7 @@ fn sources(app: &mut LccApp, ui: &mut egui::Ui) {
     let mut scroll = ui.new_child(egui::UiBuilder::new().max_rect(body).layout(egui::Layout::top_down(egui::Align::Min)));
     scroll.spacing_mut().item_spacing.y = 0.0;
     crate::panels::left::in_own_column(&mut scroll, body, |scroll| {
-        egui::ScrollArea::vertical().id_salt("import-tab-sources-scroll").auto_shrink([false, false]).show(scroll, |ui| {
+        egui::ScrollArea::vertical().id_salt("import-tab-sources-scroll").auto_shrink([false, false]).show_following(scroll, |ui| {
             if dense.is_some() {
                 ui.add_space(crate::look::style_of(ui).grid.step);
             }
@@ -1284,7 +1285,7 @@ fn settings(app: &mut LccApp, ui: &mut egui::Ui) {
     // (one ordered stack: a single preset from older settings goes first, the import preset's name stays)
     app.ui.settings.import_tab.opts.fold_preset();
     let mut s = app.ui.settings.import_tab.clone();
-    egui::ScrollArea::vertical().id_salt("import-tab-settings-scroll").auto_shrink([false, false]).show(ui, |ui| {
+    egui::ScrollArea::vertical().id_salt("import-tab-settings-scroll").auto_shrink([false, false]).show_following(ui, |ui| {
         ui.add_space(12.0);
         ui.label(egui::RichText::new(crate::i18n::tr("Import Settings")).color(t.text).size(14.0).strong());
         ui.add_space(6.0);
@@ -1330,7 +1331,7 @@ fn settings_dense(app: &mut LccApp, ui: &mut egui::Ui) {
     let mut s = app.ui.settings.import_tab.clone();
     let Some(style) = crate::look::dense(ui) else { return };
     let was = crate::dialog_frame::set_lib_form(ui.ctx(), true);
-    egui::ScrollArea::vertical().id_salt("import-tab-settings-scroll").auto_shrink([false, false]).show(ui, |ui| {
+    egui::ScrollArea::vertical().id_salt("import-tab-settings-scroll").auto_shrink([false, false]).show_following(ui, |ui| {
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
         let g = style.grid;
         let (head, _) = ui.allocate_exact_size(vec2(ui.max_rect().width(), g.header_h), Sense::hover());

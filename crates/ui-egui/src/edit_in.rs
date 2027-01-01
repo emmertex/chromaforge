@@ -1,6 +1,7 @@
 use crate::dialog_window::HoldWidth as _;
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
+use crate::widgets::FollowFocus as _;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 
@@ -24,9 +25,9 @@ const SPACES: &[(&str, &str)] =
 fn depth_label(format: &str, depth: u8) -> &'static str {
     match (format, depth) {
         ("exr", 16) => "16-bit half float",
-        (_, 32) => "32-bit float",
-        (_, 16) => "16-bit",
-        _ => "8-bit",
+        (_, 32) => lcc_brand::msgid("32-bit float"),
+        (_, 16) => lcc_brand::msgid("16-bit"),
+        _ => lcc_brand::msgid("8-bit"),
     }
 }
 const MODES: &[(&str, &str)] = &[
@@ -485,9 +486,11 @@ fn start_editor(app: &mut LccApp, tool: String, args: Vec<String>, label: String
         let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         let task = activity.start(
             "editIn",
-            &format!("Editing {name} in {label}…"),
+            "Editing {file} in {editor}…",
             lcc_engine::activity::Cancel::MustFinish("the editor has the photo; cut off, its saved edits are not reloaded"),
         );
+        task.name("file", &name);
+        task.name("editor", &label);
         let r = desktop.run_and_wait(&line);
         drop(task);
         match r {
@@ -626,7 +629,7 @@ fn presets_window(app: &mut LccApp, ctx: &egui::Context, st: &mut WorkflowUi) {
                 for (kind, builtin) in [("builtin", true), ("user", false)] {
                     for p in list.as_ref().and_then(|l| l[kind].as_array()).into_iter().flatten() {
                         let name = p["name"].as_str().unwrap_or_default();
-                        let label = if builtin { format!("{name} ({})", tr("built-in")) } else { name.to_string() };
+                        let label = if builtin { format!("{} ({})", tr(name), tr("built-in")) } else { name.to_string() };
                         if ui.pick_label(st.draft.name == name, label).clicked() {
                             st.draft = Draft::from_preset(p);
                             if builtin {
@@ -1047,7 +1050,7 @@ fn actions_window(app: &mut LccApp, ctx: &egui::Context, st: &mut WorkflowUi) {
                     (Vec::new(), None)
                 }
             };
-            egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().max_height(260.0).show_following(ui, |ui| {
                 if actions.is_empty() {
                     ui.label(tr("No actions yet: record one below."));
                 }

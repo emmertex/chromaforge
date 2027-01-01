@@ -28,8 +28,8 @@ use crate::sidecar::{ForeignChange, LEFT_AS_IS_REASON, SidecarSaveOutcome};
 use crate::{AiModel, EngineError, Session};
 
 pub(crate) const ROW_KIND: &str = "mlCaptions";
-const ROW_LABEL: &str = "Writing captions";
-const DOWNLOAD_LABEL: &str = "Downloading the caption model";
+const ROW_LABEL: &str = lcc_brand::msgid("Writing captions");
+const DOWNLOAD_LABEL: &str = lcc_brand::msgid("Downloading the caption model");
 pub(crate) const KEY: &str = "caption:";
 const STEP: &str = "AI Captions";
 /// The long edge each photo is rendered at: Florence-2's input.

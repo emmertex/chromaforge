@@ -94,24 +94,61 @@ impl Profile {
         out
     }
 
+    /// Call page `old` `new`, everywhere the profile names it: its contexts and the keys that go there.
+    pub fn rename_page(&mut self, old: &str, new: &str) {
+        if let Some(p) = self.pages.iter_mut().find(|p| p.name == old) {
+            p.name = new.to_string();
+        }
+        for name in self.contexts.values_mut().flatten().filter(|n| *n == old) {
+            *name = new.to_string();
+        }
+        for b in self.base.values_mut().chain(self.pages.iter_mut().flat_map(|p| p.bindings.values_mut())) {
+            if let Binding::Page { page } = b
+                && page == old
+            {
+                *page = new.to_string();
+            }
+        }
+    }
+
     pub fn sanitize(&mut self) {
-        let mut seen = std::collections::BTreeSet::new();
+        let mut names = UniqueNames::default();
         for (i, p) in self.pages.iter_mut().enumerate() {
             if p.name.trim().is_empty() {
                 p.name = format!("Page {}", i + 1);
             }
-            let base = p.name.clone();
-            let mut n = 2;
-            while !seen.insert(p.name.clone()) {
-                p.name = format!("{base} {n}");
-                n += 1;
-            }
+            p.name = names.claim(&p.name);
         }
         let names: std::collections::BTreeSet<String> = self.pages.iter().map(|p| p.name.clone()).collect();
         for list in self.contexts.values_mut() {
             list.retain(|n| names.contains(n));
         }
         self.contexts.retain(|_, l| !l.is_empty());
+    }
+}
+
+/// Numbers names that repeat (`Cull`, `Cull 2`, `Cull 3`). For each name it goes on from the last number given, so a
+/// file that names thousands of things alike costs one look each.
+#[derive(Default)]
+pub(crate) struct UniqueNames {
+    taken: std::collections::BTreeSet<String>,
+    next: BTreeMap<String, usize>,
+}
+
+impl UniqueNames {
+    /// `base`, or `base` with the lowest free number when it is taken; the result is taken from now on.
+    pub(crate) fn claim(&mut self, base: &str) -> String {
+        if self.taken.insert(base.to_string()) {
+            return base.to_string();
+        }
+        let n = self.next.entry(base.to_string()).or_insert(2);
+        loop {
+            let name = format!("{base} {n}");
+            *n = n.saturating_add(1);
+            if self.taken.insert(name.clone()) {
+                return name;
+            }
+        }
     }
 }
 
@@ -179,5 +216,20 @@ mod tests {
         let names: Vec<_> = p.pages.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, ["Cull", "Edit", "Light", "Crop", "Cull 2", "Page 6"]);
         assert!(!p.contexts.contains_key("x"));
+    }
+
+    #[test]
+    fn many_pages_of_one_name_are_numbered_without_delay() {
+        // a crafted .lp5 names thousands of pages alike; numbering them must not try every number again each time
+        let mut p = Profile {
+            name: "T".into(),
+            pages: (0..6000).map(|_| Page { name: "Page".into(), ..Default::default() }).collect(),
+            ..Default::default()
+        };
+        p.pages.push(Page { name: "Page 2".into(), ..Default::default() });
+        let start = std::time::Instant::now();
+        p.sanitize();
+        assert!(start.elapsed().as_secs_f64() < 2.0, "{:?}", start.elapsed());
+        assert_eq!((p.pages[1].name.as_str(), p.pages[5999].name.as_str(), p.pages[6000].name.as_str()), ("Page 2", "Page 6000", "Page 2 2"));
     }
 }

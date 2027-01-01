@@ -15,6 +15,17 @@ pub struct GalleryPhoto {
     pub fields: BTreeMap<String, String>,
     /// Cropped aspect ratio (`width / height`).
     pub aspect: f32,
+    /// The title and caption already filled in, for settings whose text codes follow the current rules: the caller
+    /// reads those codes (`lcc_layout::tokens`, above this crate). `None` fills the settings' templates from `fields`
+    /// by the earlier rules ([`crate::tokens`]).
+    pub filled: Option<Filled>,
+}
+
+/// One photo's title and caption, filled in.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Filled {
+    pub title: String,
+    pub caption: String,
 }
 
 /// Image for the caller to render and write at `path`.
@@ -67,8 +78,10 @@ pub fn generate(settings: &GallerySettings, photos: &[GalleryPhoto]) -> Result<S
             let thumb = format!("images/thumb/{n:04}.jpg");
             images.push(ImageRequest { photo: i, path: large.clone(), long_edge: s.output.large_size, large: true });
             images.push(ImageRequest { photo: i, path: thumb.clone(), long_edge: s.appearance.thumb_size.saturating_mul(2), large: false });
-            let title = expand(&s.image_info.title, &p.fields);
-            let caption = expand(&s.image_info.caption, &p.fields);
+            let (title, caption) = match &p.filled {
+                Some(f) => (f.title.trim().to_string(), f.caption.trim().to_string()),
+                None => (expand(&s.image_info.title, &p.fields), expand(&s.image_info.caption, &p.fields)),
+            };
             let alt = [title.as_str(), caption.as_str()].iter().filter(|t| !t.is_empty()).copied().collect::<Vec<_>>().join(". ");
             let alt = if alt.is_empty() { p.fields.get("filename").cloned().unwrap_or_else(|| format!("Photo {n}")) } else { alt };
             let aspect = if p.aspect.is_finite() && p.aspect > 0.01 { p.aspect.min(100.0) } else { 1.5 };
@@ -415,7 +428,7 @@ mod tests {
                 fields.insert("title".into(), format!("Photo <{i}>"));
                 fields.insert("caption".into(), "a \"quoted\" </script> caption".into());
                 fields.insert("filename".into(), format!("IMG_{i}.jpg"));
-                GalleryPhoto { fields, aspect: 1.5 }
+                GalleryPhoto { fields, aspect: 1.5, filled: None }
             })
             .collect()
     }
@@ -490,7 +503,7 @@ mod tests {
         assert!(generate(&GallerySettings::default(), &[]).is_err());
         let many = vec![GalleryPhoto::default(); MAX_PHOTOS + 1];
         assert!(generate(&GallerySettings::default(), &many).is_err());
-        let site = generate(&GallerySettings::default(), &[GalleryPhoto { fields: BTreeMap::new(), aspect: f32::NAN }]).unwrap();
+        let site = generate(&GallerySettings::default(), &[GalleryPhoto { fields: BTreeMap::new(), aspect: f32::NAN, filled: None }]).unwrap();
         assert!(file(&site, "index.html").contains("alt=\"Photo 1\""));
     }
 }

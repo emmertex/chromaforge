@@ -187,7 +187,7 @@ pub fn specs() -> Vec<CommandSpec> {
             };
             let read = match &s.media.file_bytes {
                 Some(r) => r(path),
-                None => std::fs::read(path).map_err(|e| format!("{path}: {e}")),
+                None => crate::bounded_read::read_media(path).map_err(|e| format!("{path}: {e}")),
             };
             let bytes = match read {
                 Ok(bytes) => bytes,
@@ -363,7 +363,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 .collect();
             Ok(json!({"groups": groups, "cursor": ph.history_index(), "latest": ph.history_cursor.is_none()}))
         }),
-        cmd!(query "app.gpu", "GPU Rendering", [], None, "{enabled?: bool, card?: string, helper?: string}: allow/forbid GPU rendering (CPU fallback; `{ENV_PREFIX}_GPU=0` forbids it for the process); returns {enabled, available, adapter, reason (why the GPU is off), lastFallback (latest render redone on the CPU, and why), recoveries (lost devices replaced in the current run of losses: five, with failed attempts counted, stop the GPU until the app is started again; a replacement that worked for ten minutes is forgiven at the next loss, which starts the count again), events [{seq, kind: lost|recovered|gaveUp, text}] (what happened to the graphics card, in plain words), batch {jobs, bytes, waiting, limitBytes, limitJobs, waits, waitedMs, pauses, pausedMs (running batch renders that paused for the interface), cards (cards taking batch work now), rate {editing, helper} (each card's measured batch speed, bytes/s, null before any), renders {editingInteractive, editingBatch, helperInteractive, helperBatch} (GPU renders so far by card), interfaceBusy} (exports' and preview builds' turns at the cards), card {choice, inUse, switching} (the graphics card for editing: `card` takes a card's key or \"\" for Automatic), helper {state: off|starting|ready|failed|lost, detail, jobs, bytes, waiting} (the second graphics card: `helper` takes \"\" Automatic, \"off\" or a key), adapters [{key, name, kind, memory, backend, drivesScreen, usable, whyNot}]}", always, |_, p| {
+        cmd!(query "app.gpu", "GPU Rendering", [], None, "{enabled?: bool, card?: string, helper?: string}: allow/forbid GPU rendering (CPU fallback; `{ENV_PREFIX}_GPU=0` forbids it for the process); returns {enabled, available (false, with no adapter, while the running app is still listing the graphics cards), adapter, reason (why the GPU is off), lastFallback (latest render redone on the CPU, and why), recoveries (lost devices replaced in the current run of losses: five, with failed attempts counted, stop the GPU until the app is started again; a replacement that worked for ten minutes is forgiven at the next loss, which starts the count again), events [{seq, kind: lost|recovered|gaveUp, text}] (what happened to the graphics card, in plain words), batch {jobs, bytes, waiting, limitBytes, limitJobs, waits, waitedMs, pauses, pausedMs (running batch renders that paused for the interface), cards (cards taking batch work now), rate {editing, helper} (each card's measured batch speed, bytes/s, null before any), renders {editingInteractive, editingBatch, helperInteractive, helperBatch} (GPU renders so far by card), interfaceBusy} (exports' and preview builds' turns at the cards), card {choice, inUse, switching} (the graphics card for editing: `card` takes a card's key or \"\" for Automatic), helper {state: off|starting|ready|failed|lost, detail, jobs, bytes, waiting} (the second graphics card: `helper` takes \"\" Automatic, \"off\" or a key), adapters [{key, name, kind, memory, backend, drivesScreen, usable, whyNot}]}", always, |s, p| {
             if let Some(on) = p.get("enabled").and_then(Value::as_bool) {
                 lcc_gpu::set_enabled(on);
             }
@@ -383,10 +383,15 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
             }
             let b = lcc_gpu::batch_usage();
+            // the app's own thread answers this: no wait while the cards are still being listed
+            #[cfg(not(target_arch = "wasm32"))]
+            let listing = s.draws_a_window && lcc_gpu::enabled() && !lcc_gpu::ready() && lcc_gpu::adapters_or_list_later().is_none();
+            #[cfg(target_arch = "wasm32")]
+            let listing = false;
             Ok(json!({
                 "enabled": lcc_gpu::enabled(),
-                "available": lcc_gpu::available(),
-                "adapter": lcc_gpu::adapter_name(),
+                "available": !listing && lcc_gpu::available(),
+                "adapter": if listing { None } else { lcc_gpu::adapter_name() },
                 "reason": lcc_gpu::unavailable_reason(),
                 "lastFallback": lcc_gpu::last_fallback(),
                 "recoveries": lcc_gpu::recoveries(),

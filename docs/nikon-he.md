@@ -26,7 +26,7 @@ Exact sensor-sample match against independent reference:
   - Decoded u16 LE sensor array: `eb1546abec8a945d1dc5113083bd8e64d3cdecdcca1e9b476e63ac3aa487c384`
   - [NEF](https://discuss.pixls.us/uploads/short-url/pRJ75daXsaq4sXrfeu1nIvNqZYv.NEF): `4111fa11f86a4b3f595999ecf035078944a834ef4283df625b2bb0a968e78946`
   - [Reference DNG](https://discuss.pixls.us/uploads/short-url/1HYsrQs0bWnCHt3MSdAyYOEPR3X.dng): `42786ae1becd9bc9978ff029c53143ad8bc294d6de08cb8f2161e941c6553708`
-- `nikon_he_corpus.rs` pins CC0 input & sensor hashes (skips if absent):
+- `nikon_he_corpus.rs` pins CC0 input & sensor hashes (skips if absent; `cargo xtask corpus` doesn't fetch these two):
   ```sh
   mkdir -p corpus/nikon-he
   curl -fL 'https://raw.pixls.us/getfile.php/7764/nice/Nikon%20-%20Z50_2%20-%208bit%20compressed%20%283:2%29.NEF' \

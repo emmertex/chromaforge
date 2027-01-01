@@ -173,6 +173,8 @@ fn thumbnails_come_from_the_disk_cache_after_restart() {
         let img = r.rendered.unwrap().image;
         assert_eq!(img.width.max(img.height), 256);
     }
+    // (each kept thumbnail is written behind the render: the next session must find it)
+    crate::tests_previews::wait_for_preview_writes(&s);
     drop(s);
 
     let mut s = open(&dir, true);

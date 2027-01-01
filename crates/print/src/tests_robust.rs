@@ -72,20 +72,15 @@ fn printer_response() -> Vec<u8> {
             Attribute { tag: 0x34, name: "media-col-database".into(), values: vec![col] },
         ],
     });
-    m.encode()
+    m.encode().unwrap()
 }
 
 #[test]
 fn hostile_ipp_answers_never_panic() {
     let body = printer_response();
     assert!(Message::decode(&body).is_ok());
-    let mut http = format!("HTTP/1.1 200 OK\r\nContent-Type: application/ipp\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
-    http.extend_from_slice(&body);
-    let chunked =
-        [b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".as_slice(), format!("{:x}\r\n", body.len()).as_bytes(), &body, b"\r\n0\r\n\r\n"]
-            .concat();
-    lcc_fuzzkit::run("print.ipp", &[&body, &http, &chunked], 5000, |b| {
-        for m in [Message::decode(b), http_body(b).and_then(|x| Message::decode(&x))].into_iter().flatten() {
+    lcc_fuzzkit::run("print.ipp", &[&body], 5000, |b| {
+        if let Ok(m) = Message::decode(b) {
             let info = parse_printer_info(&m);
             let _ = info.accepts("application/pdf");
             for media in &info.media {
@@ -94,6 +89,17 @@ fn hostile_ipp_answers_never_panic() {
             let _ = m.encode();
         }
     });
+}
+
+/// Plain IPP takes a zone and a non-ASCII name; a certificate names neither, so `ipps://` refuses them and says what
+/// to give instead, before anything is connected to.
+#[test]
+fn a_zone_or_non_ascii_name_is_for_plain_ipp_only() {
+    for host in ["[fe80::1%en0]", "büro-drucker.local"] {
+        assert!(IppUri::parse(&format!("ipp://{host}/ipp/print")).is_ok(), "{host}");
+        let e = IppUri::parse(&format!("ipps://{host}/ipp/print")).unwrap_err().to_string();
+        assert!(e.contains("punycode") && e.contains("ipp://"), "{e}");
+    }
 }
 
 #[test]

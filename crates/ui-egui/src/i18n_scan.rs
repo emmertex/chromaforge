@@ -7,9 +7,30 @@ pub struct Source {
 }
 
 pub fn sources() -> Vec<Source> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    sources_in(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"))
+}
+
+/// The sources of every crate but this one, each file named `<crate>/<path in its src>`: they translate nothing
+/// themselves, but hand the UI texts that it does ([`texts_of_other_crates`]).
+fn other_crates() -> Vec<Source> {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut out = Vec::new();
+    for dir in std::fs::read_dir(crates).unwrap().map(|entry| entry.unwrap().path()) {
+        let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
+        // the test kits' own rows are never on a person's screen
+        if name != "ui-egui" && name != "testkit" && name != "fuzzkit" && dir.join("src").is_dir() {
+            out.extend(sources_in(&dir.join("src")).into_iter().map(|s| Source { file: format!("{name}/{}", s.file), code: s.code }));
+        }
+    }
+    // the app's own launcher also hands the UI notices to show
+    let app = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/app/src");
+    out.extend(sources_in(&app).into_iter().map(|s| Source { file: format!("app/{}", s.file), code: s.code }));
+    out
+}
+
+fn sources_in(root: &Path) -> Vec<Source> {
     let mut files: Vec<PathBuf> = Vec::new();
-    let mut dirs = vec![root.clone()];
+    let mut dirs = vec![root.to_path_buf()];
     while let Some(dir) = dirs.pop() {
         for path in std::fs::read_dir(&dir).unwrap().map(|entry| entry.unwrap().path()) {
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
@@ -28,7 +49,7 @@ pub fn sources() -> Vec<Source> {
         .map(|path| {
             let text = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
             let code = text.split("#[cfg(test)]\nmod tests {").next().unwrap_or_default().to_string();
-            let file = path.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
+            let file = path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
             Source { file, code }
         })
         .collect()
@@ -126,9 +147,11 @@ fn literal_args(arg: &str) -> Vec<String> {
     }
     let mut out = Vec::new();
     for (at, _) in arg.match_indices('{') {
-        let rest = &arg[at + 1..];
-        if let Some(end) = rest.find('}')
-            && let Some(text) = literal_arg(&rest[..end])
+        // a branch that is one literal, which may hold braces of its own ("{n} photos")
+        let rest = arg[at + 1..].trim_start();
+        if let Some(body) = rest.strip_prefix('"')
+            && let Some((text, len)) = literal(body)
+            && body.get(len..).is_some_and(|after| after.trim_start().starts_with('}'))
         {
             out.push(text);
         }
@@ -327,6 +350,9 @@ pub fn translated_texts() -> BTreeMap<String, BTreeSet<String>> {
             }
         }
     };
+    for (text, file) in kept_texts(&sources).into_iter().chain(kept_texts(&other_crates())) {
+        add(&format!("{text:?}"), &file);
+    }
     for source in &sources {
         let code = &source.code;
         for (at, _) in code.match_indices('(') {
@@ -377,12 +403,56 @@ pub fn translated_texts() -> BTreeMap<String, BTreeSet<String>> {
     found
 }
 
+/// Names that are the same in every language.
+const NAMES: &[&str] = &["GeoNames", "lensfun"];
+
+/// The texts `sources` keep for the UI to translate, with their files: what is marked with `lcc_brand::msgid`, and the
+/// literal labels and detail lines of activity rows.
+fn kept_texts(sources: &[Source]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for source in sources {
+        let code = &source.code;
+        for (at, _) in code.match_indices('(') {
+            let before = &code[..at];
+            // (`which_argument`: the label of a row is after its kind, and a child's after its parent too)
+            let which = if before.ends_with("msgid") || before.ends_with(".detail") {
+                0
+            } else if before.ends_with("activity.start") || before.ends_with("activity.start_batch") || before.ends_with(".child") {
+                1
+            } else if before.ends_with(".start_child") {
+                2
+            } else {
+                continue;
+            };
+            if before.ends_with("fn msgid") {
+                continue;
+            }
+            if let Some(arg) = args(&code[at + 1..]).get(which) {
+                let texts = literal_args(arg).into_iter().filter(|t| !NAMES.contains(&t.as_str()) && !looks_like_an_id(t));
+                out.extend(texts.map(|t| (t, source.file.clone())));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn the_scan_reads_marked_texts_and_activity_rows() {
+    let code = r#"const A: &str = lcc_brand::msgid("Marked"); s.activity.start("kind", "Row label", c); g.detail("Row detail");
+        s.activity.start_child(1, "kind", "Child label", c); g.detail(&name); thread.start("kind", "Not a row")"#;
+    let found = kept_texts(&[Source { file: "x.rs".into(), code: code.into() }]);
+    let found: Vec<&str> = found.iter().map(|(t, _)| t.as_str()).collect();
+    assert_eq!(found, ["Marked", "Row label", "Row detail", "Child label"]);
+    assert!(translated_texts().contains_key("Subject and Background masks"), "a text another crate marked");
+}
+
 #[test]
 fn the_scan_reads_calls_helpers_and_buttons() {
     assert_eq!(args(r#""a, b", (1, 2), ',' ) tail"#), vec![r#""a, b""#, " (1, 2)", " ',' "]);
     assert_eq!(literal_arg(r#" Some("Zoom \u{2192} In") "#).as_deref(), Some("Zoom → In"));
     assert_eq!(literal_arg(r#""a" + b"#), None, "only a whole literal is a message");
     assert_eq!(literal_args(r#" if z { "Zoom In" } else { "Zoom Out" }"#), vec!["Zoom In", "Zoom Out"]);
+    assert_eq!(literal_args(r#" if n == 1 { "{n} photo" } else { "{n} photos" }"#), vec!["{n} photo", "{n} photos"]);
     assert!(literal_args(r#"&f("{n} file{}", if n == 1 { "" } else { "s" })"#).is_empty(), "a branch inside another call isn't the argument");
     assert_eq!(module_of("panels/mod.rs"), vec!["panels"]);
     assert_eq!(module_of("panels/settings.rs"), vec!["panels", "settings"]);

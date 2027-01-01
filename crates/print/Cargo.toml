@@ -12,9 +12,11 @@ workspace = true
 lcc-codecs = { workspace = true }
 lcc-layout = { workspace = true }
 lcc-pdf = { workspace = true }
+lcc-readcap = { workspace = true }
 lcc-raster = { workspace = true }
 lcc-text = { workspace = true }
 lcc-winspool = { workspace = true }
+log = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
@@ -28,5 +30,6 @@ lcc-fuzzkit = { workspace = true }
 lcc-testkit = { workspace = true }
 lopdf = { version = "0.45", default-features = false }
 lcc-brand = { workspace = true }
+moxcms = { workspace = true }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
 rustls-rustcrypto = "0.0.2-alpha"

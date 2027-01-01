@@ -19,19 +19,29 @@ const SIGNATURE: &[u8; 12] = b"\0\0\0\x0cJXL \r\n\x87\n";
 /// A decompressed `brob` payload larger than this is left out, like HEIF's item cap.
 const MAX_BROB: usize = 32 << 20;
 
+/// Decompressed bytes all of one file's `brob` boxes may cost, failed and oversized ones included.
+const MAX_BROB_TOTAL: usize = 2 * MAX_BROB;
+
+/// `brob` boxes decompressed per file (a container has one for Exif and one for XMP). Each costs a
+/// decompressor, however little it yields.
+const MAX_BROB_TRIES: usize = 8;
+
 /// Whether `bytes` are a JPEG XL container (a bare codestream is not: it carries no metadata).
 pub fn is_jxl_container(bytes: &[u8]) -> bool {
     bytes.starts_with(SIGNATURE)
 }
 
 /// The Exif and XMP blocks of a JPEG XL container: the first `Exif` and the first `xml ` box,
-/// plain or inside `brob`. Anything malformed is left out rather than reported.
+/// plain or inside `brob`. Anything malformed is left out rather than reported. Decompression is
+/// bounded over the whole file ([`MAX_BROB_TOTAL`], [`MAX_BROB_TRIES`]); a wanted box left unread for
+/// that marks the walk incomplete.
 pub fn metadata(bytes: &[u8]) -> Embedded {
     let mut out = Embedded::default();
     if !is_jxl_container(bytes) {
         return out;
     }
     let mut budget = MAX_BOXES;
+    let (mut inflate, mut tries) = (MAX_BROB_TOTAL, MAX_BROB_TRIES);
     for b in boxes(bytes, SIGNATURE.len(), bytes.len(), &mut budget) {
         if out.exif.is_some() && out.xmp.is_some() {
             break;
@@ -43,7 +53,14 @@ pub fn metadata(bytes: &[u8]) -> Embedded {
                 let mut k = [0u8; 4];
                 k.copy_from_slice(kind);
                 if (&k == b"Exif" && out.exif.is_none()) || (&k == b"xml " && out.xmp.is_none()) {
-                    let Some(data) = unbrotli(stream) else { continue };
+                    if inflate == 0 || tries == 0 {
+                        out.chunk_walk_incomplete = true;
+                        continue;
+                    }
+                    tries = tries.saturating_sub(1);
+                    let (data, cost) = unbrotli(stream, MAX_BROB.min(inflate));
+                    inflate = inflate.saturating_sub(cost);
+                    let Some(data) = data else { continue };
                     (k, std::borrow::Cow::Owned(data))
                 } else {
                     continue;
@@ -67,13 +84,15 @@ pub(crate) fn exif_tiff(payload: &[u8]) -> Option<&[u8]> {
     payload.get(skip..).filter(|b| !b.is_empty())
 }
 
-/// Decompress a `brob` stream, giving up on a malformed stream or one past [`MAX_BROB`].
-fn unbrotli(stream: &[u8]) -> Option<Vec<u8>> {
+/// Decompress a `brob` stream, giving up on a malformed stream or one past `cap` bytes. Also
+/// returns the bytes it produced, which a failed stream has cost all the same.
+fn unbrotli(stream: &[u8], cap: usize) -> (Option<Vec<u8>>, usize) {
     use std::io::Read;
     let mut out = Vec::new();
-    let limit = u64::try_from(MAX_BROB).ok()?.checked_add(1)?;
-    brotli_decompressor::Decompressor::new(stream, 4096).take(limit).read_to_end(&mut out).ok()?;
-    (out.len() <= MAX_BROB).then_some(out)
+    let limit = u64::try_from(cap).unwrap_or(u64::MAX).saturating_add(1);
+    let read = brotli_decompressor::Decompressor::new(stream, 4096).take(limit).read_to_end(&mut out);
+    let cost = out.len();
+    ((read.is_ok() && cost <= cap).then_some(out), cost)
 }
 
 #[cfg(test)]
@@ -172,6 +191,28 @@ mod tests {
         assert_eq!(e.xmp.as_deref(), Some("<one/>"));
         assert_eq!(embedded(&[0xff, 0x0a, 1, 2, 3, 4]), Embedded::default());
         assert!(!is_jxl_container(b"\0\0\0\x0cJXL \r\n\x87"));
+    }
+
+    /// Every `brob` box decompressed is paid for, whether or not it yields anything.
+    #[test]
+    fn decompression_is_bounded_over_the_whole_file() {
+        let good = brob(b"xml ", XMP.as_bytes());
+        // boxes that inflate past the cap leave the slot empty; after two of them nothing more is decompressed
+        let big = brob(b"xml ", &vec![0u8; MAX_BROB + 1]);
+        let e = embedded(&container(&[big.clone(), big.clone(), good.clone()]));
+        assert_eq!(e.xmp, None);
+        assert!(e.chunk_walk_incomplete);
+        // and so do boxes that are not Brotli at all, however little each of them costs
+        let mut boxes = vec![bx(b"brob", b"xml \xff\xff\xff\xff"); 64];
+        boxes.push(good.clone());
+        let e = embedded(&container(&boxes));
+        assert_eq!(e.xmp, None);
+        assert!(e.chunk_walk_incomplete);
+        // plain boxes cost no decompression and are still read
+        boxes.push(bx(b"xml ", b"<plain/>"));
+        assert_eq!(embedded(&container(&boxes)).xmp.as_deref(), Some("<plain/>"));
+        // one oversized box does not use up what a good one needs
+        assert_eq!(embedded(&container(&[big, good])).xmp.as_deref(), Some(XMP));
     }
 
     #[test]

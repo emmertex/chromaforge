@@ -32,8 +32,8 @@ jobs:
   package-size:
     name: Package size (Linux x86_64)
     runs-on: [self-hosted, Linux, X64, lcc]
-    # a first run is a cold build of the dist profile; lower this once a dispatch has measured it
-    timeout-minutes: 120
+    # the first nightly run, a cold build of the dist profile, took 13 minutes
+    timeout-minutes: 45
     container:
       image: ubuntu:22.04
       volumes:
@@ -77,10 +77,10 @@ jobs:
       - name: Install Rust (kept in a volume)
         run: |
           if [ ! -x "$CARGO_HOME/bin/rustup" ]; then
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.100.1 --no-modify-path
           fi
-          "$CARGO_HOME/bin/rustup" update stable --no-self-update
-          "$CARGO_HOME/bin/rustup" default stable
+          "$CARGO_HOME/bin/rustup" toolchain install 1.100.1 --profile minimal --component rustfmt,clippy --no-self-update
+          "$CARGO_HOME/bin/rustup" default 1.100.1
           echo "$CARGO_HOME/bin" >>"$GITHUB_PATH"
       - name: Build and package (AppImage, deb, rpm, tar.gz)
         env:

@@ -1,3 +1,4 @@
+use crate::widgets::FollowFocus as _;
 use egui::{Align, Layout, Margin, Rect, RichText, Sense, Stroke, pos2, vec2};
 use lcc_engine::activity::{BatchSummary, Controls, TaskInfo, Unit, fill};
 use serde_json::json;
@@ -40,7 +41,7 @@ pub fn summary_text(s: &BatchSummary) -> String {
     if s.failed > 0 {
         m += &tr_format!(", {n} failed", n = s.failed);
         if let Some(why) = s.reasons.first() {
-            m += &format!(": {why}");
+            m += &format!(": {}", crate::command_error::in_language(why));
         }
     }
     if s.cancelled {
@@ -294,7 +295,7 @@ fn rows(ui: &mut egui::Ui, t: &Tokens, tasks: &[(&TaskInfo, u8, usize)], open: &
     };
     ui.set_width(inner);
     ui.spacing_mut().item_spacing.y = 3.0;
-    egui::ScrollArea::vertical().max_height(max_height).auto_shrink([false, true]).show(ui, |ui| {
+    egui::ScrollArea::vertical().max_height(max_height).auto_shrink([false, true]).show_following(ui, |ui| {
         for (i, (task, depth, kids)) in tasks.iter().enumerate() {
             if i > 0 {
                 ui.add_space(6.0);
@@ -608,7 +609,7 @@ fn row(ui: &mut egui::Ui, t: &Tokens, task: &TaskInfo, width: f32, kids: usize, 
             let size = crate::look::dense(ui).map_or(11.0, |s| s.text.body);
             let r = ui.add(egui::Label::new(RichText::new(line).font(t.font(size)).color(t.text_dim)).truncate());
             if let Some(why) = task.first_failure.as_deref().filter(|_| task.failed > 0) {
-                r.on_hover_text(why);
+                r.on_hover_text(crate::command_error::in_language(why));
             }
         }
         if stoppable && task.stop_warning.is_some() {

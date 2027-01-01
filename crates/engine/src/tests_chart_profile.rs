@@ -338,7 +338,7 @@ fn a_full_disk_mid_write_leaves_the_old_profile_intact() {
 #[test]
 fn a_spydercheckr_rw2_is_found_and_profiled() {
     let Some(path) = lcc_brand::env_os("TEST_SPYDER_RW2").filter(|p| !p.is_empty()).map(PathBuf::from) else {
-        lcc_testkit::skip!(Corpus, "set <PREFIX>_TEST_SPYDER_RW2 to an RW2 of a SpyderCHECKR 24");
+        lcc_testkit::skip!(Input, "set <PREFIX>_TEST_SPYDER_RW2 to an RW2 of a SpyderCHECKR 24");
         return;
     };
     let prep = cp::prepare_path(&path.to_string_lossy()).unwrap();
@@ -355,4 +355,17 @@ fn a_spydercheckr_rw2_is_found_and_profiled() {
     let uneven = lcc_camprof::BuildOptions { even_light: false, ..Default::default() };
     let raw = cp::build((&prep, &req), None, &uneven).unwrap();
     assert!(raw.calibrations[0].built.matrix_mean_delta_e > built.matrix_mean_delta_e + 0.5);
+}
+
+/// A camera profile filed in a library on an SMB share (issue #1407), where the full flush is refused.
+#[test]
+fn a_profile_is_written_where_the_full_flush_is_refused() {
+    let d = temp_dir("smb");
+    let path = d.join("camera.dcp");
+    let _smb = lcc_sysmem::full_sync_unsupported();
+    let before = lcc_sysmem::plain_fsyncs_on_this_thread();
+    cp::write_atomic(&path, b"profile", &|p, b| std::fs::write(p, b)).unwrap();
+    assert_eq!(lcc_sysmem::plain_fsyncs_on_this_thread() - before, 1);
+    assert_eq!(std::fs::read(&path).unwrap(), b"profile");
+    let _ = std::fs::remove_dir_all(&d);
 }

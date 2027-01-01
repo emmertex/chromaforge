@@ -340,3 +340,20 @@ fn hovering_the_source_line_shows_where_the_photos_are() {
     assert!(shows(&h), "hovering the Source line lists every source's path: {:?}", h.painted_text());
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn a_subfolder_the_import_refuses_is_explained_in_the_language() {
+    let dir = lcc_testkit::TempDir::new("lcc-import-screen-subfolder-de");
+    let mut h = review(&dir, 1);
+    h.app.ui.language = crate::i18n::Locale::De;
+    if let Some(Dialog::Import { opts }) = &mut h.app.ui.dialog {
+        opts.copy = true;
+        opts.into_subfolder = true;
+        opts.subfolder = "a/b".into();
+    }
+    h.settle(SETTLE);
+    let text = h.painted_text().join("\n");
+    crate::i18n::set_language(crate::i18n::Locale::En);
+    assert!(text.contains("der Unterordner ist ein einzelner"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

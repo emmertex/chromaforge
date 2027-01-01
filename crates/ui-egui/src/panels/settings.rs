@@ -15,6 +15,7 @@
 
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
+use crate::widgets::FollowFocus as _;
 use egui::RichText;
 use serde_json::{Value, json};
 
@@ -196,7 +197,7 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, tab: &mut String, footer: f32) 
         let mut page =
             frame.new_child(egui::UiBuilder::new().id_salt("settingsPage").max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)));
         page.set_clip_rect(inner.expand(1.0).intersect(frame.clip_rect()));
-        egui::ScrollArea::vertical().id_salt(("settingsTab", tab.as_str())).auto_shrink([false, false]).show(&mut page, |ui| {
+        egui::ScrollArea::vertical().id_salt(("settingsTab", tab.as_str())).auto_shrink([false, false]).show_following(&mut page, |ui| {
             ui.set_max_width((ui.available_width() - 10.0).max(120.0));
             tab_body(app, ui, &t, tab);
             register(ui.ctx(), "settings:page", ui.min_rect());
@@ -204,7 +205,7 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, tab: &mut String, footer: f32) 
         });
         return;
     }
-    egui::ScrollArea::both().id_salt(("settingsTab", tab.as_str())).auto_shrink([false, false]).show(&mut frame, |ui| {
+    egui::ScrollArea::both().id_salt(("settingsTab", tab.as_str())).auto_shrink([false, false]).show_following(&mut frame, |ui| {
         // room for the vertical scroll bar, so it never covers a control
         ui.set_max_width((ui.available_width() - 12.0).max(120.0));
         crate::dialog_frame::plain_form(ui, LABEL_W, |ui| {
@@ -334,9 +335,6 @@ fn tab_strip(ui: &mut egui::Ui, t: &Tokens, tab: &mut String) {
         if active {
             let line = egui::Rect::from_min_max(egui::pos2(r.left() + 6.0, r.bottom() - 2.0), egui::pos2(r.right() - 6.0, r.bottom()));
             painter.rect_filled(line, 1.0, t.accent);
-        }
-        if resp.has_focus() {
-            painter.rect_stroke(r.shrink(2.0), 4.0, egui::Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
         }
         if resp.clicked() {
             *tab = id.to_string();
@@ -498,7 +496,7 @@ fn heading_topic(ui: &mut egui::Ui, t: &Tokens, text: &str, topic: Option<&str>)
             ui.add_space(indent.min(ui.available_width() * 0.5));
             let r = ui.label(name);
             if let Some(topic) = topic {
-                crate::help_link::beside(ui, r.rect, topic);
+                crate::help_link::beside(ui, r.rect, text, topic);
             }
         });
         if first {
@@ -513,7 +511,7 @@ fn heading_topic(ui: &mut egui::Ui, t: &Tokens, text: &str, topic: Option<&str>)
     ui.add_space(4.0);
     let r = ui.label(RichText::new(crate::i18n::tr(text)).font(t.semibold(12.5)).color(t.text));
     if let Some(topic) = topic {
-        crate::help_link::beside(ui, r.rect, topic);
+        crate::help_link::beside(ui, r.rect, text, topic);
     }
 }
 
@@ -711,7 +709,7 @@ fn shortcuts_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     let mut set = app.ui.settings.keymap_set;
     row(ui, t, "Keymap", |ui| {
         let picked = leave_room_for_help(ui, |ui| {
-            choices(ui, "keymapSet", &[(KeymapSet::Classic, "Classic"), (KeymapSet::Alternative, "Alternative")], &mut set)
+            choices(ui, "keymapSet", &[(KeymapSet::Classic, "Classic"), (KeymapSet::Alternative, lcc_brand::msgid("Alternative"))], &mut set)
         });
         if picked {
             let key = if set == KeymapSet::Classic { "classic" } else { "alternative" };
@@ -1024,7 +1022,7 @@ fn raw_decoder_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         }
     };
     let chosen = app.session.raw_decoders.clone();
-    egui::ScrollArea::vertical().max_height(150.0).id_salt("settingsRawDecoders").show(ui, |ui| {
+    egui::ScrollArea::vertical().max_height(150.0).id_salt("settingsRawDecoders").show_following(ui, |ui| {
         for (i, cam) in cams.iter().enumerate() {
             let key = raw_decoder::camera_key(cam);
             let current = chosen.iter().find(|(k, _)| raw_decoder::camera_key(k) == key).map(|(_, d)| *d).unwrap_or_default();
@@ -1219,7 +1217,7 @@ fn import_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         }
         row(ui, t, crate::i18n::tr("Every"), |ui| {
             let mut m = w.interval_minutes;
-            if choices(ui, "settingsFolderPollInterval", &[(1, "1 min"), (5, "5 min"), (15, "15 min"), (60, "1 hour")], &mut m) {
+            if choices(ui, "settingsFolderPollInterval", &[(1, lcc_brand::msgid("1 min")), (5, lcc_brand::msgid("5 min")), (15, lcc_brand::msgid("15 min")), (60, lcc_brand::msgid("1 hour"))], &mut m) {
                 let _ = app.run("folder.watchPreferences", json!({"intervalMinutes": m}));
             }
         });
@@ -1297,7 +1295,7 @@ fn import_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         if cams.is_empty() {
             hint(ui, t, crate::i18n::tr("No raw photos yet: cameras appear here once their photos are in the catalog."));
         }
-        egui::ScrollArea::vertical().max_height(150.0).id_salt("settingsCameras").show(ui, |ui| {
+        egui::ScrollArea::vertical().max_height(150.0).id_salt("settingsCameras").show_following(ui, |ui| {
             for (i, cam) in cams.iter().enumerate() {
                 let entry = d.cameras.iter().find(|c| c.camera.eq_ignore_ascii_case(cam));
                 row(ui, t, cam, |ui| {
@@ -1404,7 +1402,7 @@ fn import_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     });
     let cams = cameras(app);
     if !cams.is_empty() {
-        egui::ScrollArea::vertical().max_height(150.0).id_salt("settingsCameraProfiles").show(ui, |ui| {
+        egui::ScrollArea::vertical().max_height(150.0).id_salt("settingsCameraProfiles").show_following(ui, |ui| {
             for (i, cam) in cams.iter().enumerate() {
                 let current = defaults.iter().find(|(k, _)| !k.is_empty() && lcc_raw::dcp::covers_model(k, cam)).map(|(_, v)| v);
                 row(ui, t, cam, |ui| {
@@ -1497,6 +1495,57 @@ fn import_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
             }
         });
     });
+    // issue #2258: image files are read and written by the desktop app only
+    if app.session.host.has_files().is_ok() {
+        cards.card(ui, "Metadata in image files", |ui| {
+            const PREFS: &str = "library.embeddedMetadataPreferences";
+            let mut e = app.session.embedded;
+            hint(ui, t, crate::i18n::tr("Only JPEG originals take part. Other photos are reported as not supported."));
+            if app.session.host.writes_when_quitting().is_err() {
+                // (Android: the system ends the app, and no quit asks)
+                hint(
+                    ui,
+                    t,
+                    crate::i18n::tr(
+                        "Android can end {app} without asking: write pending metadata with “Write Pending Metadata Now” in the Metadata menu.",
+                    ),
+                );
+            } else if check(ui, "settings.embeddedOnClose", &mut e.write_on_close, "Write pending metadata into image files when quitting") {
+                let _ = app.run(PREFS, json!({"writeOnClose": e.write_on_close}));
+            }
+            hint(ui, t, crate::i18n::tr("Compared, read and written:"));
+            if check(ui, "settings.embeddedRating", &mut e.rating, "Rating") {
+                let _ = app.run(PREFS, json!({"rating": e.rating}));
+            }
+            if check(ui, "settings.embeddedLabel", &mut e.label, "Label") {
+                let _ = app.run(PREFS, json!({"label": e.label}));
+            }
+            if check(ui, "settings.embeddedPick", &mut e.pick, "Flag") {
+                let _ = app.run(PREFS, json!({"pick": e.pick}));
+            }
+            if check(ui, "settings.embeddedTitle", &mut e.title, "Title") {
+                let _ = app.run(PREFS, json!({"title": e.title}));
+            }
+            if check(ui, "settings.embeddedCaption", &mut e.caption, "Caption") {
+                let _ = app.run(PREFS, json!({"caption": e.caption}));
+            }
+            if check(ui, "settings.embeddedKeywords", &mut e.keywords, "Keywords") {
+                let _ = app.run(PREFS, json!({"keywords": e.keywords}));
+            }
+            if check(ui, "settings.embeddedPeople", &mut e.people, "People") {
+                let _ = app.run(PREFS, json!({"people": e.people}));
+            }
+            if check(ui, "settings.embeddedCreator", &mut e.creator, "Creator") {
+                let _ = app.run(PREFS, json!({"creator": e.creator}));
+            }
+            if check(ui, "settings.embeddedCopyright", &mut e.copyright, "Copyright") {
+                let _ = app.run(PREFS, json!({"copyright": e.copyright}));
+            }
+            if check(ui, "settings.embeddedGps", &mut e.gps, "GPS") {
+                let _ = app.run(PREFS, json!({"gps": e.gps}));
+            }
+        });
+    }
     if app.session.library.is_none() {
         cards.card(ui, "", |ui| hint(ui, t, crate::i18n::tr("In-memory session: these settings last until {app} quits.")));
     }
@@ -1612,7 +1661,7 @@ pub fn lens_db_folder(app: &mut LccApp, p: &Value) -> Result<Value, String> {
 /// Keep recent zoomed HDR views: offered only where the GPU has room for them on this screen;
 /// elsewhere greyed out, with why (an HDR display only: SDR windows keep no HDR textures).
 fn hdr_zoom_cache(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
-    const LABEL: &str = "Keep recent zoomed HDR views in graphics memory";
+    const LABEL: &str = lcc_brand::msgid("Keep recent zoomed HDR views in graphics memory");
     let Some(fit) = app.hdr_cache_fit(ui.ctx()) else { return };
     let mb = |b: u64| b.div_ceil(1 << 20);
     if fit.fits() {
@@ -2041,8 +2090,14 @@ fn background_prep(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     }
     let cur = app.session.prep_settings();
     let mut patch: Option<Value> = None;
-    let scopes = [(Scope::All, "Every photo"), (Scope::Marked, "Picks, rated and labelled"), (Scope::OnScreen, "Only the photo on screen")];
-    for (mode, key, title) in [(Mode::Culling, "culling", "Culling (a folder before import)"), (Mode::Library, "library", "Library")] {
+    let scopes = [
+        (Scope::All, lcc_brand::msgid("Every photo")),
+        (Scope::Marked, lcc_brand::msgid("Picks, rated and labelled")),
+        (Scope::OnScreen, lcc_brand::msgid("Only the photo on screen")),
+    ];
+    for (mode, key, title) in
+        [(Mode::Culling, "culling", lcc_brand::msgid("Culling (a folder before import)")), (Mode::Library, "library", "Library")]
+    {
         let m = cur.mode(mode);
         heading(ui, t, crate::i18n::tr(title));
         let mut previews = m.previews;
@@ -2234,11 +2289,17 @@ let name = match &current {
 Some(d) => d.profile.description.clone(),
 None => crate::i18n::tr("None (the display is treated as sRGB)").to_string(),
 };
-ui.label(RichText::new(name).color(t.text));
-if screen {
-hint(ui, t, crate::i18n::tr("this screen's profile"));
-}
+let r = ui.add(egui::Label::new(RichText::new(name).color(t.text)).wrap());
+register(ui.ctx(), "label:settingsDisplayProfile", r.rect);
 });
+// under the name, not beside it: a long name left the hint a sliver, a letter or two a line. A row
+// of its own with no label, so it starts where the name starts
+if screen {
+row(ui, t, "", |ui| {
+let r = ui.scope(|ui| hint(ui, t, crate::i18n::tr("this screen's profile"))).response;
+register(ui.ctx(), "label:settingsDisplayScreen", r.rect);
+});
+}
 row(ui, t, "", |ui| {
 let can = app.services.pick_display_profile.is_some();
 let r = ui.add_enabled(can, egui::Button::new(crate::i18n::tr("Choose Profile…")));
@@ -2833,6 +2894,8 @@ pub(crate) fn can_switch_library(app: &LccApp) -> Result<(), String> {
     if app.session.restore_running() {
         return Err("wait for the restore to finish before switching catalogs".into());
     }
+    // (closing the catalog is not refused while an import runs, and would stop it)
+    app.session.library_change_refusal().map_err(|e| e.to_string())?;
     // (a catalog an internal error left half changed waits for the backup to end to be opened again; opening another one
     // is not held back by it: the switch stops the backup and writes nothing of that catalog)
     if app.session.backup_running() && !app.session.is_torn() {
@@ -2919,11 +2982,7 @@ fn switch_library(app: &mut LccApp, path: &str, demo: bool) -> Result<Value, Str
     app.session.close_library().map_err(|e| e.to_string())?;
     let new_catalog = crate::catalog_ui::is_new_catalog(&dir);
     let opened = app.session.open_library(&dir, demo).map(|_| ()).map_err(|e| format!("{path}: {e}"));
-    app.lightroom_last = None;
-    app.lightroom_result = None;
-    if matches!(app.ui.dialog.as_ref(), Some(crate::state::Dialog::LightroomResult { .. })) {
-        app.ui.dialog = None;
-    }
+    crate::lightroom_import::forget_library(app);
     app.renderer.forget_all();
     if let Err(err) = opened {
         let Some(prev) = previous_dir else { return Err(err) };
@@ -3068,6 +3127,8 @@ pub fn rename_library(app: &mut LccApp, p: &Value) -> Result<Value, String> {
         "Renaming the catalog",
         lcc_engine::activity::Cancel::MustFinish("closes, renames and reopens the catalog, undoing it on failure"),
     );
+    // (photos kept in the catalog's folder move along with it)
+    app.session.settle_embedded_folders().map_err(|e| format!("{C}: {e}"))?;
     // save and release the catalog (its log file and lock); on failure it stays open as it was
     app.session.close_library().map_err(|e| format!("{C}: the catalog couldn't be saved, so it was not renamed: {e}"))?;
     app.session.library = None;
@@ -3090,8 +3151,7 @@ pub fn rename_library(app: &mut LccApp, p: &Value) -> Result<Value, String> {
             Err(r) => format!("{why}; reopening the old catalog failed too: {r}"),
         });
     }
-    app.lightroom_last = None;
-    app.lightroom_result = None;
+    crate::lightroom_import::forget_library(app);
     app.renderer.forget_all();
     app.ui.reference = None;
     app.ui.compare = None;
