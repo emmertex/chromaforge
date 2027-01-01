@@ -6633,6 +6633,7 @@
   "This format can't carry HDR: JPEG, AVIF, PNG, JPEG XL or 32-bit TIFF can.": "此格式无法承载 HDR：JPEG、AVIF、PNG、JPEG XL 或 32 位 TIFF 可以。",
   "This group is empty: add a rule or remove it.": "此组为空：请添加规则或将其删除。",
   "This is a Lightroom catalog, not a {app} catalog. Import it into a {app} catalog instead?": "这是 Lightroom 目录，不是 {app} 目录。要改为将其导入 {app} 目录吗？",
+  "This is a Capture One catalog, not a {app} catalog. Import it into a {app} catalog instead?": "这是 Capture One 目录，不是 {app} 目录。要改为将其导入 {app} 目录吗？",
   "This is a file, not a catalog folder": "这是文件，不是目录文件夹",
   "This is the album you're editing": "这是正在编辑的相册",
   "This is the collection you're editing": "这是正在编辑的集合",

@@ -6633,6 +6633,7 @@
   "This format can't carry HDR: JPEG, AVIF, PNG, JPEG XL or 32-bit TIFF can.": "Định dạng này không thể chứa HDR: JPEG, AVIF, PNG, JPEG XL hay TIFF 32-bit thì có thể.",
   "This group is empty: add a rule or remove it.": "Nhóm này trống: thêm quy tắc hoặc xóa nhóm.",
   "This is a Lightroom catalog, not a {app} catalog. Import it into a {app} catalog instead?": "Đây là catalog Lightroom, không phải catalog {app}. Bạn có muốn nhập nó vào một catalog {app} không?",
+  "This is a Capture One catalog, not a {app} catalog. Import it into a {app} catalog instead?": "Đây là catalog Capture One, không phải catalog {app}. Bạn có muốn nhập nó vào một catalog {app} không?",
   "This is a file, not a catalog folder": "Đây là một tệp, không phải thư mục catalog",
   "This is the album you're editing": "Đây là album bạn đang chỉnh sửa",
   "This is the collection you're editing": "Đây là bộ sưu tập bạn đang chỉnh sửa",

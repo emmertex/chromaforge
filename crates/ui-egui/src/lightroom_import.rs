@@ -745,6 +745,28 @@ mod tests {
     }
 
     #[test]
+    fn an_import_prepared_for_another_library_is_not_committed() {
+        let dir = lcc_testkit::TempDir::new("c1-other-library");
+        std::fs::create_dir_all(&dir).unwrap();
+        let catalog = dir.join("Example.cocatalogdb");
+        std::fs::write(&catalog, include_bytes!("../../../docs/manual-site/scripts/fixtures/capture-one/Example.cocatalogdb")).unwrap();
+        let mut h = demo();
+        let mut job = lcc_engine::lightroom_job::LightroomJob::new(&mut h.app.session, catalog, false).unwrap();
+        let prepared = job.prepare(&Arc::new(AtomicBool::new(false))).unwrap();
+        assert!(prepared.photo_count() > 0);
+        // another library is opened while the catalog is being read
+        h.app.session = lcc_engine::Session::with_demo();
+        let photos = h.app.session.catalog.len();
+        let (task, tx, _, _) = fake_import(&h);
+        h.app.lightroom = Some(task);
+        tx.send(Message::Prepared(Ok(Box::new(prepared)))).unwrap();
+        h.step();
+        assert_eq!(h.app.session.catalog.len(), photos, "nothing was added to the library that is open now");
+        let last = h.app.lightroom_last.clone().unwrap_or_default();
+        assert!(last["error"].as_str().is_some_and(|e| e.contains("different open catalog")), "{last}");
+    }
+
+    #[test]
     fn lightroom_row_cancels_the_read_not_the_commit_and_cancel_is_the_flag_not_the_words() {
         let mut h = demo();
         let (task, tx, cancel, progress) = fake_import(&h);

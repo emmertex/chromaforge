@@ -6633,6 +6633,7 @@
   "This format can't carry HDR: JPEG, AVIF, PNG, JPEG XL or 32-bit TIFF can.": "Dieses Format kann kein HDR: JPEG, AVIF, PNG, JPEG XL oder 32-Bit-TIFF können es.",
   "This group is empty: add a rule or remove it.": "Diese Gruppe ist leer: Füge eine Regel hinzu oder entferne sie.",
   "This is a Lightroom catalog, not a {app} catalog. Import it into a {app} catalog instead?": "Dies ist ein Lightroom-Katalog, kein {app}-Katalog. Stattdessen in einen {app}-Katalog importieren?",
+  "This is a Capture One catalog, not a {app} catalog. Import it into a {app} catalog instead?": "Dies ist ein Capture-One-Katalog, kein {app}-Katalog. Stattdessen in einen {app}-Katalog importieren?",
   "This is a file, not a catalog folder": "Das ist eine Datei, kein Katalogordner",
   "This is the album you're editing": "Das ist das Album, das du bearbeitest",
   "This is the collection you're editing": "Das ist die Sammlung, die du bearbeitest",
