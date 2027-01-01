@@ -80,3 +80,60 @@ fn photos_with_little_to_match_stay_in_line() {
     eprintln!("corner errors {errors:.3?} px");
     assert!(errors.iter().all(|e| *e < 0.35), "corner errors {errors:.3?} px");
 }
+
+/// The object that sways: left, top, right, foot (px), in the scene.
+const OBJECT: [f64; 4] = [950.0, 450.0, 1500.0, 900.0];
+
+/// The largest error (px) at a corner of any photo, when from the third photo on an object holding all the fine detail has
+/// turned on its foot, its top by `sway` px. The rest of the scene stands still: soft shapes, clear on the small versions,
+/// but at full size under too much noise to match.
+fn error_with_a_swaying_object(sway: f64) -> f64 {
+    const N: usize = 4;
+    let (fine, soft) = (grain(1, 1.6), grain(2, 14.0));
+    let [left, top, right, foot] = OBJECT;
+    let frames: Vec<Rgb32f> = (0..N)
+        .map(|k| {
+            let back = motion(k).inverse().unwrap();
+            let turn = if k >= 2 { sway / (foot - top) } else { 0.0 };
+            let (c, s, px) = (turn.cos(), turn.sin(), (left + right) / 2.0);
+            let mut rng = Rng(k as u64 + 177);
+            let mut noise = Plane::new(W, H);
+            noise.data.iter_mut().for_each(|v| *v = rng.gauss());
+            Rgb32f::from_fn(W, H, |x, y| {
+                let q = back.apply(Point::new(x as f64 + 0.5, y as f64 + 0.5));
+                let at = |p: &Plane, x: f64, y: f64| lcc_merge::features::bilinear(p, x.clamp(0.0, W as f64) as f32, y.clamp(0.0, H as f64) as f32);
+                // on the object before it turned
+                let (ox, oy) = (px + c * (q.x - px) + s * (q.y - foot), foot - s * (q.x - px) + c * (q.y - foot));
+                let own = if (left..right).contains(&ox) && (top..foot).contains(&oy) {
+                    0.15 * at(&fine, ox, oy) + 0.005 * noise.get(x, y)
+                } else {
+                    0.12 * at(&soft, q.x, q.y) + 0.12 * noise.get(x, y)
+                };
+                [(0.15 * (1.0 + own)).max(0.0); 3]
+            })
+        })
+        .collect();
+    let load = |i: usize, what: Load| -> Result<Frame, MergeError> {
+        let small = W * 1200 / 8256;
+        let img = if what == Load::Align { fit(&frames[i], small, small, Filter::Box) } else { frames[i].clone() };
+        Ok(Frame::from_linear_rec2020(img, None))
+    };
+    let r = stack_focus(N, &load, &FocusOptions::default(), &no_progress).unwrap();
+    assert!(r.skipped.is_empty(), "{:?}", r.skipped);
+    let to_scene = motion(r.reference).inverse().unwrap();
+    let errors: Vec<f64> = (0..N).map(|k| corner_error(&r.alignments[k].h, &motion(k).mul(&to_scene), W as f64, H as f64)).collect();
+    eprintln!(
+        "sway {sway} px: reference {}, corner errors {errors:.3?} px, {:?}",
+        r.reference,
+        r.alignments.iter().map(|a| a.inliers).collect::<Vec<_>>()
+    );
+    errors.into_iter().fold(0.0, f64::max)
+}
+
+/// A flower that sways in the wind and holds all the patches must not turn the whole photo along with it (on a real stack
+/// of 75 photos another flower, where nothing had matched, got echoed edges).
+#[test]
+fn a_swaying_object_does_not_turn_the_photo() {
+    let e = error_with_a_swaying_object(2.0);
+    assert!(e < 1.5, "corner error {e:.2} px");
+}

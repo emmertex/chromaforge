@@ -64,6 +64,10 @@ const NOISE_QUANTILE: f64 = 0.1;
 /// Largest search radius (full-resolution pixels) refining a frame against its neighbour: the error left by the
 /// chained small-version alignment, relative to an already refined neighbour.
 const REFINE_RADIUS: usize = 8;
+/// Furthest (pixels of the small versions) refining may move a corner from where the small versions put it. They are right
+/// to a fraction of their pixel: on six stacks of 45 MP photos the largest right correction was 0.6. Above that (0.8, 1.0)
+/// it was part of the subject swaying where all the patches were, and the rest of the frame was turned along with it.
+const MAX_SWING: f64 = 0.7;
 /// How many frames back a frame whose neighbour step fails is tried against.
 pub const BRIDGE: usize = 3;
 /// Long edge of the luminance thumbnails brightness is measured on.
@@ -323,7 +327,7 @@ pub fn stack_focus(n: usize, load: &Loader, opts: &FocusOptions, progress: &Prog
                 let radius = refine::radius_for(scale).min(REFINE_RADIUS);
                 let sites = refine::dense_sites(p, radius + 2);
                 let refined = refine::fit_at(p, &sites, &l, &step, radius, (i + 1) as u64, &refine::SIMILARITY)
-                    .filter(|r| within(&r.h, &step, radius as f64, w as f64, h as f64));
+                    .filter(|r| within(&r.h, &step, (MAX_SWING / scale).min(radius as f64), w as f64, h as f64));
                 alignments[i] = match refined {
                     Some(r) => Alignment { h: r.h.mul(hn), ..r },
                     None => Alignment { h: step.mul(hn), ..alignments[i].clone() },
@@ -384,9 +388,9 @@ pub fn stack_focus(n: usize, load: &Loader, opts: &FocusOptions, progress: &Prog
     })
 }
 
-/// Whether `a` and `b` put every corner of a `w × h` frame within `most` pixels of each other. A refinement is held to
-/// the distance its patches were searched over: one that moves a corner further was not seen there but extrapolated, from
-/// patches crowded in one place or matched wrongly, and every frame after it would follow.
+/// Whether `a` and `b` put every corner of a `w × h` frame within `most` pixels of each other. A refinement that moves a
+/// corner far was not seen there but extrapolated, from patches crowded in one place, on something that moved by itself or
+/// matched wrongly, and every frame after it would follow.
 fn within(a: &Homography, b: &Homography, most: f64, w: f64, h: f64) -> bool {
     [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)].iter().all(|&(x, y)| a.apply(Point::new(x, y)).dist(b.apply(Point::new(x, y))) <= most)
 }
@@ -738,7 +742,7 @@ mod tests {
         assert_eq!(r.unread_opcodes, 3);
     }
 
-    /// A refinement may move a corner as far as its patches were searched, no further.
+    /// A refinement may move a corner a little, no further.
     #[test]
     fn a_refinement_that_swings_a_corner_away_is_refused() {
         let turn = |deg: f64| Homography([1.0, -deg.to_radians(), 0.0, deg.to_radians(), 1.0, 0.0, 0.0, 0.0, 1.0]);
