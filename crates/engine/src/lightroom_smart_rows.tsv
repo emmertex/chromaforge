@@ -51,7 +51,7 @@ SC-EDIT-TODAY	s = { { criteria = "touchTime", operation = "==", value = "2026-11
 SC-EXTDESC-EMPTY	s = { { criteria = "extDescr", operation = "empty", value = "", value2 = "", }, combine = "intersect", }	{"match":"all","rules":[{"field":"extendedDescription","op":"isEmpty","value":null}]}
 SC-FASTLOAD	s = { { criteria = "fastLoadDNG", operation = "isTrue", value = true, }, combine = "intersect", }	static: rule `fastLoadDNG isTrue` has no equivalent
 SC-FILETYPE-DNG	s = { { criteria = "fileFormat", operation = "==", value = "DNG", }, combine = "intersect", }	{"match":"all","rules":[{"field":"format","op":"is","value":"DNG"}]}
-SC-FILETYPE-JPEG	s = { { criteria = "fileFormat", operation = "==", value = "JPG", }, combine = "intersect", }	{"match":"all","rules":[{"field":"format","op":"is","value":"JPG"}]}
+SC-FILETYPE-JPEG	s = { { criteria = "fileFormat", operation = "==", value = "JPG", }, combine = "intersect", }	{"match":"all","rules":[{"group":{"match":"any","rules":[{"field":"format","op":"is","value":"JPEG"},{"field":"format","op":"is","value":"JPG"}]}}]}
 SC-FILETYPE-RAW	s = { { criteria = "fileFormat", operation = "==", value = "RAW", }, combine = "intersect", }	{"match":"all","rules":[{"group":{"match":"all","rules":[{"field":"kind","op":"is","value":"raw"},{"field":"format","op":"isNot","value":"dng"}]}}]}
 SC-FLASH-ON	s = { { criteria = "flashFired", operation = "==", value = true, }, combine = "intersect", }	{"match":"all","rules":[{"field":"flash","op":"is","value":true}]}
 SC-FLASH-UNKNOWN	s = { { criteria = "flashFired", operation = "==", }, combine = "intersect", }	static: rule `flashFired ==` has no equivalent
@@ -153,7 +153,7 @@ SC-OP-exported-yesterday	s = { { criteria = "lastExportTimestamp", operation = "
 SC-OP-fastload-isfalse	s = { { criteria = "fastLoadDNG", operation = "isFalse", value = true, }, combine = "intersect", }	static: rule `fastLoadDNG isFalse` has no equivalent
 SC-OP-filename-all	s = { { criteria = "filename", operation = "all", value = "AE04FF3D jpg", }, combine = "intersect", }	{"match":"all","rules":[{"group":{"match":"all","rules":[{"field":"fileName","op":"contains","value":"AE04FF3D"},{"field":"fileName","op":"contains","value":"jpg"}]}}]}
 SC-OP-filename-noneof	s = { { criteria = "filename", operation = "noneOf", value = "AE04FF3D EOSR81", }, combine = "intersect", }	{"match":"all","rules":[{"group":{"match":"all","rules":[{"field":"fileName","op":"notContains","value":"AE04FF3D"},{"field":"fileName","op":"notContains","value":"EOSR81"}]}}]}
-SC-OP-filetype-isnot	s = { { criteria = "fileFormat", operation = "!=", value = "JPG", }, combine = "intersect", }	{"match":"all","rules":[{"field":"format","op":"isNot","value":"JPG"}]}
+SC-OP-filetype-isnot	s = { { criteria = "fileFormat", operation = "!=", value = "JPG", }, combine = "intersect", }	{"match":"all","rules":[{"group":{"match":"none","rules":[{"field":"format","op":"is","value":"JPEG"},{"field":"format","op":"is","value":"JPG"}]}}]}
 SC-OP-flash-isnot	s = { { criteria = "flashFired", operation = "!=", value = true, }, combine = "intersect", }	{"match":"all","rules":[{"field":"flash","op":"is","value":false}]}
 SC-OP-focal-ge	s = { { criteria = "focalLength", operation = ">=", value = 240, value2 = 200, }, combine = "intersect", }	{"match":"all","rules":[{"field":"focalLength","op":"gte","value":240.0}]}
 SC-OP-focal-is	s = { { criteria = "focalLength", operation = "==", value = 240, value2 = 200, }, combine = "intersect", }	{"match":"all","rules":[{"field":"focalLength","op":"is","value":240.0}]}
@@ -223,8 +223,8 @@ SC-VAL-aiedit-reflections	s = { { criteria = "aiEditStatus", operation = "==", v
 SC-VAL-aiedit-retouch	s = { { criteria = "aiEditStatus", operation = "==", value = "retouch", }, combine = "intersect", }	static: rule `aiEditStatus ==` has no equivalent
 SC-VAL-aiedit-superres	s = { { criteria = "aiEditStatus", operation = "==", value = "superRes", }, combine = "intersect", }	static: rule `aiEditStatus ==` has no equivalent
 SC-VAL-aiedit-unknown	s = { { criteria = "aiEditStatus", operation = "==", value = "unknown", }, combine = "intersect", }	static: rule `aiEditStatus ==` has no equivalent
-SC-VAL-filetype-tiff	s = { { criteria = "fileFormat", operation = "==", value = "TIFF", }, combine = "intersect", }	{"match":"all","rules":[{"field":"format","op":"is","value":"TIFF"}]}
-SC-VAL-filetype-video	s = { { criteria = "fileFormat", operation = "==", value = "VIDEO", }, combine = "intersect", }	{"match":"all","rules":[{"field":"format","op":"is","value":"VIDEO"}]}
+SC-VAL-filetype-tiff	s = { { criteria = "fileFormat", operation = "==", value = "TIFF", }, combine = "intersect", }	{"match":"all","rules":[{"group":{"match":"any","rules":[{"field":"format","op":"is","value":"TIF"},{"field":"format","op":"is","value":"TIFF"}]}}]}
+SC-VAL-filetype-video	s = { { criteria = "fileFormat", operation = "==", value = "VIDEO", }, combine = "intersect", }	{"match":"all","rules":[{"field":"kind","op":"is","value":"video"}]}
 SC-VAL-label-green	s = { { criteria = "labelColor", operation = "==", value = 3, }, combine = "intersect", }	{"match":"all","rules":[{"field":"label","op":"is","value":"green"}]}
 SC-VAL-label-purple	s = { { criteria = "labelColor", operation = "==", value = 5, }, combine = "intersect", }	{"match":"all","rules":[{"field":"label","op":"is","value":"purple"}]}
 SC-VAL-label-yellow	s = { { criteria = "labelColor", operation = "==", value = 2, }, combine = "intersect", }	{"match":"all","rules":[{"field":"label","op":"is","value":"yellow"}]}

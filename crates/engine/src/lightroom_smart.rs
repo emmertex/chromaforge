@@ -17,16 +17,36 @@ use crate::preset_import::{Lua, parse_lua};
 
 const MAX_DEPTH: usize = 16;
 
+/// The most conditions one smart collection's rules may come to, counting each collection a `collection` criterion
+/// matches and each word a criterion is split into. Far past a real collection; it bounds what a crafted catalog's
+/// criteria times matching collections costs in memory and in the saved library. A collection past it is not
+/// shortened: it stays static, with the reason.
+pub(crate) const MAX_CONDITIONS: usize = 5_000;
+
+fn too_many() -> String {
+    format!("its rules come to more than {MAX_CONDITIONS} conditions")
+}
+
+/// How many conditions `rule` is.
+pub(crate) fn conditions(rule: &Rule) -> usize {
+    match rule {
+        Rule::Group { group } => group.rules.iter().map(conditions).fold(0, usize::saturating_add),
+        _ => 1,
+    }
+}
+
 /// The rule set a smart collection's `content` describes, or why it can't be expressed.
 /// `collections` are the imported ordinary collections (not sets, not smart collections), name and
 /// album, which a `collection` rule (a text match on the names of the collections a photo is in)
 /// resolves against.
 pub(crate) fn smart_rules(content: &str, collections: &[(&str, AlbumId)]) -> Result<RuleSet, String> {
     let root = parse_lua(content)?;
-    group(&root, 0, collections)
+    let mut room = MAX_CONDITIONS;
+    group(&root, 0, collections, &mut room)
 }
 
-fn group(t: &Lua, depth: usize, collections: &[(&str, AlbumId)]) -> Result<RuleSet, String> {
+/// `room`: the conditions the collection's rules may still take.
+fn group(t: &Lua, depth: usize, collections: &[(&str, AlbumId)], room: &mut usize) -> Result<RuleSet, String> {
     if depth > MAX_DEPTH {
         return Err("smart rules nest too deeply".into());
     }
@@ -40,9 +60,11 @@ fn group(t: &Lua, depth: usize, collections: &[(&str, AlbumId)]) -> Result<RuleS
     let mut rules = Vec::new();
     for item in items {
         if item.get("criteria").is_some() {
-            rules.push(criterion(item, collections)?);
+            let rule = criterion(item, collections, *room)?;
+            *room = room.checked_sub(conditions(&rule)).ok_or_else(too_many)?;
+            rules.push(rule);
         } else {
-            rules.push(Rule::Group { group: group(item, depth + 1, collections)? });
+            rules.push(Rule::Group { group: group(item, depth + 1, collections, room)? });
         }
     }
     if rules.is_empty() {
@@ -178,11 +200,16 @@ fn number_rule(target: &str, op: &str, c: &Lua) -> Option<Rule> {
     Some(field(target, number_op(op)?, json!(n)))
 }
 
-fn criterion(c: &Lua, collections: &[(&str, AlbumId)]) -> Result<Rule, String> {
+fn criterion(c: &Lua, collections: &[(&str, AlbumId)], room: usize) -> Result<Rule, String> {
     let name = c.get("criteria").and_then(Lua::str).unwrap_or_default();
     let op = c.get("operation").and_then(Lua::str).unwrap_or_default();
     let value = c.get("value");
     let unsupported = || format!("rule `{name} {op}` has no equivalent");
+    // each word of these is a condition of its own: counted before any is built
+    let splits = matches!(op, "all" | "any" | "noneOf") || (name == "folder" && op == "words");
+    if splits && name != "collection" && value.and_then(Lua::str).is_some_and(|v| v.split_whitespace().nth(room).is_some()) {
+        return Err(too_many());
+    }
     match name {
         "collection" => {
             // Resolved now against the collections imported with it: a collection made later
@@ -194,6 +221,9 @@ fn criterion(c: &Lua, collections: &[(&str, AlbumId)]) -> Result<Rule, String> {
             let mut rules = Vec::new();
             for (n, id) in collections {
                 if name_matches(n, op, text).ok_or_else(unsupported)? {
+                    if rules.len() >= room {
+                        return Err(too_many());
+                    }
                     rules.push(field("album", "is", json!(id)));
                 }
             }
@@ -382,18 +412,25 @@ fn criterion(c: &Lua, collections: &[(&str, AlbumId)]) -> Result<Rule, String> {
         "fileFormat" => {
             let raw = value.and_then(Lua::str).unwrap_or_default();
             let raw_upper = raw.to_ascii_uppercase();
-            if raw_upper == "RAW" {
+            // Lightroom's codes that are more than one value here. A photo read from its file carries the file's format
+            // (`JPEG`, `TIF`); one added from the catalog alone may carry Lightroom's code (`JPG`, `TIFF`, `VIDEO`).
+            let mut any_of = match raw_upper.as_str() {
                 // Lightroom's generic "RAW" is every proprietary raw (ARW, NEF, CR2, …), apart from DNG
-                let positive = Rule::Group {
+                "RAW" => vec![Rule::Group {
                     group: RuleSet { mode: Match::All, rules: vec![field("kind", "is", json!("raw")), field("format", "isNot", json!("dng"))] },
-                };
-                match op {
-                    "==" | "" => Ok(positive),
-                    "!=" => Ok(Rule::Group { group: RuleSet { mode: Match::None, rules: vec![positive] } }),
-                    _ => Err(unsupported()),
-                }
-            } else {
-                text_rule("format", op, raw).ok_or_else(unsupported)
+                }],
+                "JPG" => vec![field("format", "is", json!("JPEG")), field("format", "is", json!("JPG"))],
+                "TIFF" => vec![field("format", "is", json!("TIF")), field("format", "is", json!("TIFF"))],
+                // a video's format is its container's (MOV, MP4, …)
+                "VIDEO" => vec![field("kind", "is", json!("video"))],
+                _ => return text_rule("format", op, raw).ok_or_else(unsupported),
+            };
+            let positive = op == "==" || (op.is_empty() && raw_upper == "RAW");
+            match op {
+                "!=" => Ok(Rule::Group { group: RuleSet { mode: Match::None, rules: any_of } }),
+                _ if !positive => Err(unsupported()),
+                _ if any_of.len() == 1 => Ok(any_of.remove(0)),
+                _ => Ok(Rule::Group { group: RuleSet { mode: Match::Any, rules: any_of } }),
             }
         }
         _ => {
@@ -452,6 +489,9 @@ fn criterion(c: &Lua, collections: &[(&str, AlbumId)]) -> Result<Rule, String> {
                 let name = text.trim().trim_matches(['/', '\\']);
                 return if name.is_empty() { Err(unsupported()) } else { Ok(field("folder", "contains", json!(format!("/{name}")))) };
             }
+            // A folder's "contains" takes the whole text as a phrase, where the other text fields' takes each word:
+            // Lightroom's "contains words" asks for each.
+            let op = if target == "folder" && op == "words" { "all" } else { op };
             text_rule(target, op, text).ok_or_else(unsupported)
         }
     }
@@ -781,6 +821,209 @@ mod tests {
             let Rule::Field { field, op: got, .. } = &set.rules[0] else { panic!("{text}") };
             assert_eq!((field.as_str(), got.as_str()), (f, op), "{text}");
         }
+    }
+
+    /// "File Type is JPG / TIFF / Video" find those files however their format was written here: a photo read from its
+    /// file carries `JPEG` or `TIF`, one added from the catalog alone carries Lightroom's own code (`JPG`, `TIFF`,
+    /// `VIDEO`), and a video's format is its container. "Is not" leaves all of those out.
+    #[test]
+    fn file_type_rules_select_the_photos_of_that_type() {
+        use MediaKind::{Image, Raw, Video};
+        use lcc_catalog::{Catalog, MediaKind, Photo, PhotoId, Source};
+        let cat = Catalog::new();
+        let photos = [
+            ("JPEG", Image),
+            ("JPG", Image),
+            ("TIF", Image),
+            ("TIFF", Image),
+            ("MOV", Video),
+            ("MP4", Video),
+            ("VIDEO", Video),
+            ("PNG", Image),
+            ("ARW", Raw),
+        ];
+        for (code, of_that_type) in [
+            ("JPG", &["JPEG", "JPG"][..]),
+            ("jpg", &["JPEG", "JPG"]),
+            ("TIFF", &["TIF", "TIFF"]),
+            ("VIDEO", &["MOV", "MP4", "VIDEO"]),
+            ("PNG", &["PNG"]),
+        ] {
+            for (operation, wanted) in [("==", true), ("!=", false)] {
+                let rule = format!(r#"s = {{ {{ criteria = "fileFormat", operation = "{operation}", value = "{code}" }} }}"#);
+                let set = smart_rules(&rule, &[]).unwrap();
+                assert!(set.check(&cat).is_empty(), "{rule}");
+                for (format, kind) in photos {
+                    let mut p = Photo::new(PhotoId(1), Source::File { path: "/p/a".into() }, "a", format, 10, 10, "2026-01-01T00:00:00");
+                    p.kind = kind;
+                    assert_eq!(set.matches(&p, &cat), of_that_type.contains(&format) == wanted, "{code} {operation}: {format}");
+                }
+            }
+        }
+        // an operator Lightroom doesn't offer for a file type stays static
+        for code in ["JPG", "TIFF", "VIDEO"] {
+            let rule = format!(r#"s = {{ {{ criteria = "fileFormat", operation = "beginsWith", value = "{code}" }} }}"#);
+            assert!(smart_rules(&rule, &[]).is_err(), "{rule}");
+        }
+    }
+
+    /// The same, from a catalog whose originals are real files that are read as they are imported.
+    #[test]
+    fn file_type_albums_hold_the_imported_files_of_that_type() {
+        use lcc_codecs::{ChromaSubsampling, EncodeImage, EncodeMeta, Samples, TiffCompression};
+
+        use crate::lightroom_fixture::{Field, Table, catalog_with, text};
+        let root = lcc_testkit::TempDir::new("lc-engine-lrsmart-types");
+        let codes = [("1.jpg", "jpg", "JPG"), ("2.tif", "tif", "TIFF"), ("3.png", "png", "PNG"), ("4.mov", "mov", "VIDEO")];
+        let lr = catalog_with(&root, "f", 4, |t| {
+            for (i, (file, ext, format)) in codes.iter().enumerate() {
+                t[2].rows[i][3] = text(ext);
+                t[2].rows[i][5] = text(file);
+                t[3].rows[i][2] = text(format);
+            }
+            let rules: Vec<(i64, &str, &str)> =
+                vec![(10, "==", "JPG"), (11, "==", "TIFF"), (12, "==", "VIDEO"), (13, "!=", "JPG"), (14, "!=", "TIFF"), (15, "!=", "VIDEO")];
+            let collections = t.iter_mut().find(|t| t.name == "AgLibraryCollection").unwrap();
+            for (id, op, code) in &rules {
+                let row = vec![Field::Integer(*id), text("com.adobe.ag.library.smart_collection"), text(&format!("{op} {code}")), Field::Null];
+                collections.rows.push(row);
+            }
+            t.push(Table {
+                name: "AgLibraryCollectionContent",
+                columns: "id_local INTEGER PRIMARY KEY, collection, content, owningModule",
+                rows: rules
+                    .iter()
+                    .map(|(id, op, code)| {
+                        let content =
+                            format!(r#"s = {{ {{ criteria = "fileFormat", operation = "{op}", value = "{code}" }}, combine = "intersect" }}"#);
+                        vec![Field::Integer(*id), Field::Integer(*id), text(&content), text("ag.library.smart_collection")]
+                    })
+                    .collect(),
+            });
+        });
+        let rgb = vec![90u8; 16 * 16 * 3];
+        let image = EncodeImage::new(16, 16, 3, Samples::U8(&rgb));
+        let meta = EncodeMeta::default();
+        let photos = root.join("originals-f").join("Photos");
+        std::fs::write(photos.join("1.jpg"), lcc_codecs::encode_jpeg(&image, 90, ChromaSubsampling::S420, &meta).unwrap()).unwrap();
+        std::fs::write(photos.join("2.tif"), lcc_codecs::encode_tiff(&image, TiffCompression::None, &meta).unwrap()).unwrap();
+        std::fs::write(photos.join("3.png"), lcc_codecs::encode_png(&image, &meta).unwrap()).unwrap();
+        std::fs::write(photos.join("4.mov"), b"not a movie").unwrap();
+        let mut s = crate::Session::new().with_fs();
+        let report = crate::lightroom_catalog::import(&mut s, &lr, false).unwrap();
+        let holds = |album: &str| {
+            let a = s.catalog.albums().find(|a| a.name == album).unwrap_or_else(|| panic!("{album}: {report}"));
+            assert!(a.is_smart(), "{album}");
+            let mut names: Vec<String> = s.catalog.album_photos(a.id).iter().map(|p| s.catalog.photo(*p).unwrap().file_name.clone()).collect();
+            names.sort();
+            names
+        };
+        assert_eq!(holds("== JPG"), ["1.jpg"]);
+        assert_eq!(holds("== TIFF"), ["2.tif"]);
+        assert_eq!(holds("== VIDEO"), ["4.mov"]);
+        assert_eq!(holds("!= JPG"), ["2.tif", "3.png", "4.mov"]);
+        assert_eq!(holds("!= TIFF"), ["1.jpg", "3.png", "4.mov"]);
+        assert_eq!(holds("!= VIDEO"), ["1.jpg", "2.tif", "3.png"]);
+    }
+
+    /// Criteria times matching collections is capped: a rule set past the cap stays static with the reason, never a
+    /// shortened one. At the cap it converts.
+    #[test]
+    fn a_smart_collection_past_the_condition_cap_is_refused_whole() {
+        let names: Vec<String> = (0..500).map(|i| format!("a{i}")).collect();
+        let collections: Vec<(&str, AlbumId)> = names.iter().zip(1..).map(|(n, i)| (n.as_str(), AlbumId(i))).collect();
+        let each = r#"{ criteria = "collection", operation = "all", value = "a" },"#;
+        let rule = r#"{ criteria = "rating", operation = ">=", value = 1 },"#;
+        let converted = |lua: &str| smart_rules(lua, &collections).map(|set| leaves(&set));
+        assert_eq!(converted(&format!("s = {{ {} }}", each.repeat(10))), Ok(5_000));
+        for over in [
+            format!("s = {{ {} {rule} }}", each.repeat(10)),
+            format!("s = {{ {rule} {} }}", each.repeat(10)),
+            format!("s = {{ {} {{ {rule} }} }}", each.repeat(10)),
+            format!("s = {{ {} }}", each.repeat(1_000)),
+        ] {
+            let why = converted(&over).unwrap_err();
+            assert!(why.contains("more than 5000 conditions"), "{why}");
+        }
+        // one criterion with many words is as many conditions
+        for operation in ["any", "all", "noneOf"] {
+            let target = if operation == "noneOf" { "all" } else { "keywords" };
+            let words = |n: usize| format!(r#"s = {{ {{ criteria = "{target}", operation = "{operation}", value = "{}" }} }}"#, "w ".repeat(n));
+            assert_eq!(converted(&words(5_000)), Ok(5_000), "{operation}");
+            assert!(converted(&words(5_001)).is_err(), "{operation}");
+            assert!(converted(&words(300_000)).is_err(), "{operation}");
+        }
+        // words in a folder's name are each a condition too
+        let folder = format!(r#"s = {{ {{ criteria = "folder", operation = "words", value = "{}" }} }}"#, "w ".repeat(5_001));
+        assert!(converted(&folder).is_err());
+    }
+
+    fn leaves(set: &RuleSet) -> usize {
+        set.rules.iter().map(|r| if let Rule::Group { group } = r { leaves(group) } else { 1 }).sum()
+    }
+
+    /// Lightroom's "contains words" on the folder: each word is in the folders' names, in any order, as it is for the
+    /// other text fields. One rule for the whole text would ask for it as a phrase.
+    #[test]
+    fn folder_contains_words_asks_for_each_word() {
+        use lcc_catalog::{Catalog, Photo, PhotoId, Source};
+        let cat = Catalog::new();
+        for operation in ["words", "all"] {
+            let rule = format!(r#"s = {{ {{ criteria = "folder", operation = "{operation}", value = "Trip 2017" }} }}"#);
+            let set = smart_rules(&rule, &[]).unwrap();
+            let at = |path: &str| {
+                set.matches(&Photo::new(PhotoId(1), Source::File { path: path.into() }, "a.jpg", "JPEG", 10, 10, "2026-01-01T00:00:00"), &cat)
+            };
+            assert!(at("/Photos/2017/Trip/a.jpg"), "{operation}: the words apart");
+            assert!(at("/Photos/Trip 2017/a.jpg"), "{operation}");
+            assert!(!at("/Photos/Trip/a.jpg"), "{operation}: one word is missing");
+        }
+    }
+
+    /// An import's smart collections are capped together too: each within its own cap, a catalog can hold any number.
+    #[test]
+    fn the_smart_collections_of_one_import_are_capped_together() {
+        use crate::lightroom_albums::NewSmartAlbums;
+        let cat = lcc_catalog::Catalog::default();
+        let rules = RuleSet { mode: Match::All, rules: vec![field("rating", "gte", json!(1.0)); 5_000] };
+        let mut new = NewSmartAlbums::default();
+        for i in 0..20 {
+            new.filter(&cat, AlbumId(i), rules.clone()).unwrap();
+        }
+        let why = new.filter(&cat, AlbumId(20), rules).unwrap_err();
+        assert!(why.contains("100000 conditions together"), "{why}");
+        // a small one after that is still refused: the total only grows
+        let one = RuleSet { mode: Match::All, rules: vec![field("rating", "gte", json!(1.0))] };
+        assert!(new.filter(&cat, AlbumId(21), one).is_err());
+    }
+
+    /// A smart collection over the cap is named in the import's warnings and comes across as a regular album.
+    #[test]
+    fn an_over_cap_smart_collection_is_reported_by_name() {
+        use crate::lightroom_fixture::{Field, Table, catalog_with, text};
+        let root = lcc_testkit::TempDir::new("lc-engine-lrsmart-cap");
+        // (the test catalog's writer keeps each table on one page: the product of many short criteria and collections)
+        let lr = catalog_with(&root, "c", 1, |t| {
+            let collections = t.iter_mut().find(|t| t.name == "AgLibraryCollection").unwrap();
+            let (plain, smart) = ("com.adobe.ag.library.collection", "com.adobe.ag.library.smart_collection");
+            for i in 0..64 {
+                collections.rows.push(vec![Field::Integer(100 + i), text(plain), text(&format!("t{i}")), Field::Null]);
+            }
+            collections.rows.push(vec![Field::Integer(10), text(smart), text("Every tag"), Field::Null]);
+            let each = r#"{criteria="collection",operation="all",value="t"},"#;
+            let content = format!(r#"s={{{}combine="intersect"}}"#, each.repeat(78));
+            t.push(Table {
+                name: "AgLibraryCollectionContent",
+                columns: "id_local INTEGER PRIMARY KEY, collection, content, owningModule",
+                rows: vec![vec![Field::Integer(1), Field::Integer(10), text(&content), text("ag.library.smart_collection")]],
+            });
+        });
+        let mut s = crate::Session::new().with_fs();
+        let report = crate::lightroom_catalog::import(&mut s, &lr, false).unwrap();
+        let album = s.catalog.albums().find(|a| a.name == "Every tag").unwrap();
+        assert!(!album.is_smart());
+        let warnings = report["warnings"].to_string();
+        assert!(warnings.contains("Every tag: its rules come to more than 5000 conditions"), "{warnings}");
     }
 
     /// What the importer makes of a rule set, as one line: its rules as JSON, or `static: <reason>`.

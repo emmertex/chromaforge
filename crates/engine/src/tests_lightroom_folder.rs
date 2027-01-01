@@ -132,6 +132,105 @@ fn an_app_library_with_a_catalog_inside_still_opens() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Every file and folder under `dir`, as paths from it.
+fn tree(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut folders = vec![dir.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder).unwrap() {
+            let path = entry.unwrap().path();
+            found.push(path.strip_prefix(dir).unwrap().to_path_buf());
+            if path.is_dir() {
+                folders.push(path);
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// A Capture One catalog (its package or folder, its database, a folder inside the package) is refused as a library as a
+/// Lightroom one is, and nothing is written into it.
+#[test]
+fn a_capture_one_catalog_is_refused_and_not_written_into() {
+    let root = temp_dir("c1");
+    let package = root.join("Shoots.cocatalog");
+    std::fs::create_dir_all(package.join("Originals").join("2024")).unwrap();
+    let database = package.join("Shoots.cocatalogdb");
+    std::fs::write(&database, b"not really SQLite").unwrap();
+    // a plain folder, as Windows shows a catalog, whose database has another name than the folder
+    let plain = root.join("Pictures");
+    std::fs::create_dir_all(&plain).unwrap();
+    let plain_database = plain.join("Wedding.COCATALOGDB");
+    std::fs::write(&plain_database, b"x").unwrap();
+    // a package whose database is not there
+    let empty = root.join("Gone.cocatalog");
+    std::fs::create_dir_all(&empty).unwrap();
+    let before = tree(&root);
+    for (path, catalog) in [
+        (package.clone(), Some(database.clone())),
+        (database.clone(), Some(database.clone())),
+        (package.join("Originals"), Some(database.clone())),
+        (package.join("Originals").join("2024"), Some(database.clone())),
+        (plain.clone(), Some(plain_database.clone())),
+        (plain_database.clone(), Some(plain_database.clone())),
+        (empty.clone(), None),
+    ] {
+        for demo in [false, true] {
+            let mut s = Session::new().with_fs();
+            assert!(s.check_library(&path).is_err(), "{}", path.display());
+            let Err(e) = s.open_library(&path, demo) else { panic!("{} opened", path.display()) };
+            let said = e.to_string();
+            assert!(said.contains("is a Capture One catalog, not a catalog of the app"), "{said}");
+            assert!(said.contains("Import Lightroom or Capture One Catalog"), "{said}");
+            assert!(matches!(&e, EngineError::LightroomCatalog { path: p, catalog: c } if *p == path && *c == catalog), "{e:?}");
+            assert!(s.library.is_none());
+        }
+        assert_eq!(tree(&root), before, "nothing written into {}", path.display());
+    }
+    // the folder a catalog's package is in is not one
+    assert_eq!(lightroom_catalog_at(&root), None);
+}
+
+/// A library of the app opens whatever else its folder holds, a Capture One database too.
+#[test]
+fn an_app_library_with_a_capture_one_database_inside_still_opens() {
+    let root = temp_dir("c1-both");
+    let lib = root.join("Library");
+    {
+        let mut s = Session::new();
+        s.open_library(&lib, true).unwrap();
+        s.close_library().unwrap();
+    }
+    std::fs::write(lib.join("Old.cocatalogdb"), b"x").unwrap();
+    assert_eq!(lightroom_catalog_at(&lib), None);
+    Session::new().open_library(&lib, false).unwrap();
+}
+
+/// Of several catalogs in a folder, the one last written is the one offered: not the AppleDouble file macOS leaves
+/// beside a catalog on some drives, nor an older upgrade that sorts first by name.
+#[test]
+fn the_catalog_last_written_is_offered_and_never_an_appledouble_file() {
+    let root = temp_dir("several");
+    let dir = root.join("Lightroom");
+    std::fs::create_dir_all(&dir).unwrap();
+    let at = |name: &str, seconds: u64| {
+        let path = dir.join(name);
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds)).unwrap();
+        path
+    };
+    at("._Cat-v13.lrcat", 3_000_000);
+    assert_eq!(lightroom_catalog_at(&dir), None, "an AppleDouble file alone is not a catalog");
+    at("Cat-v12.lrcat", 1_000_000);
+    let current = at("Cat-v13.lrcat", 2_000_000);
+    at("Backup of Cat.lrcat", 500_000);
+    assert_eq!(lightroom_catalog_at(&dir), Some(LightroomPlace { catalog: Some(current) }));
+    // written at the same time: the first by name, whatever order the folder lists them in
+    let first = at("A.lrcat", 2_000_000);
+    assert_eq!(lightroom_catalog_at(&dir), Some(LightroomPlace { catalog: Some(first) }));
+}
+
 /// Never crash, never scan without end: a huge folder, unreadable paths, odd names.
 #[test]
 fn odd_folders_never_fail_the_check() {
