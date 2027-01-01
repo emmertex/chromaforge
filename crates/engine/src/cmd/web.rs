@@ -272,6 +272,8 @@ enum Target {
 /// One image of the site to render: its path, whether it is a large image, the photo's capture time.
 struct ImageJob {
     path: String,
+    /// The photo's file name, for what is said about it.
+    name: String,
     large: bool,
     created: String,
     work: crate::export::PreparedExport,
@@ -349,15 +351,16 @@ fn prepare_site(s: &mut Session, g: &GallerySettings, ids: &[PhotoId], c: &str) 
     for (seq, r) in site.images.iter().enumerate() {
         let id = ids.get(r.photo).copied().ok_or_else(|| bad(c, "internal: image for an unknown photo"))?;
         let o = image_options(g, r.long_edge, r.large);
+        let name = s.catalog.photo(id).map_or_else(|| r.path.clone(), |p| p.file_name.clone());
         // a video clip shows as its poster frame (the page's image), not a movie under the image's name
-        let work = crate::export::prepare_still(s, id, &o, seq).map_err(|e| bad(c, format!("{}: {e}", r.path)))?;
+        let work = crate::export::prepare_still(s, id, &o, seq).map_err(|e| bad(c, crate::export::per_file(&name, &e)))?;
         let created = s.catalog.photo(id).map(|p| p.captured.clone().unwrap_or_else(|| p.imported.clone())).unwrap_or_default();
         // a year or a month alone (`1983-04`) is sent as the start of its period, a time the server reads
         let created = lcc_catalog::dates::capture_start(&created).into_owned();
         let (pw, ph) = s.catalog.photo(id).map_or((0, 0), |p| (p.width, p.height));
         let foot = Footprint::of(r.long_edge, pw, ph);
         let created = if created.len() == 19 { format!("{created}.000Z") } else { created };
-        images.push(ImageJob { path: r.path.clone(), large: r.large, created, work, foot });
+        images.push(ImageJob { path: r.path.clone(), name, large: r.large, created, work, foot });
     }
     Ok((pages, images))
 }
@@ -485,14 +488,14 @@ impl WebJob {
                 return Err("web gallery cancelled".into());
             }
             let photo = im.work.photo;
-            let e = im.work.run().map_err(|e| format!("{}: {e}", im.path))?;
+            let e = im.work.run().map_err(|e| crate::export::per_file(&im.name, &e))?;
             for w in &e.warnings {
                 let line = super::publish::named_warning(&e.file_name, w);
                 if seen.insert((photo, line.clone())) {
                     warnings.push(line);
                 }
             }
-            let file = e.into_contents().map_err(|e| format!("{}: {e}", im.path))?;
+            let file = e.into_contents().map_err(|e| crate::export::per_file(&im.name, &e))?;
             rendered.push((im.path, file, im.created));
         }
         progress(total.saturating_sub(1), total);
@@ -791,6 +794,31 @@ mod tests {
             }
             other => panic!("not a resource limit: {other:?}"),
         }
+        assert!(!out.exists(), "nothing is written");
+    }
+
+    /// A photo that can't be rendered is named by its file name, not by the gallery's own name for the image.
+    #[test]
+    fn a_gallery_names_the_photo_whose_spot_is_too_large() {
+        let (dir, mut s) = session("spot-names");
+        let id = s.visible()[0];
+        let mut d = (*s.develop_of(id).expect("develop")).clone();
+        d.spots = vec![lcc_develop::Spot {
+            points: vec![lcc_geom::Point::new(0.43, 0.57)],
+            size: 0.05,
+            source_offset: Some(lcc_geom::Point::new(0.2, 0.0)),
+            ..Default::default()
+        }];
+        s.set_develop(id, d, "Heal").expect("set");
+        let name = s.catalog.photo(id).expect("photo").file_name.clone();
+        let out = dir.join("site");
+        lcc_pipeline::spot_memory::hold_notices_for_test();
+        lcc_pipeline::spot_memory::limit_for_test(Some(1));
+        let refused = s.execute("web.export", &json!({"dir": out.to_string_lossy(), "ids": [id.0], "settings": {"output": {"largeSize": 400}}}));
+        lcc_pipeline::spot_memory::limit_for_test(None);
+        let e = refused.expect_err("the spot can't be healed").to_string();
+        assert!(e.contains(&format!("{name}: ")) && e.contains("healing or fill spot"), "{e}");
+        assert!(!e.contains("images/"), "{e}");
         assert!(!out.exists(), "nothing is written");
     }
 

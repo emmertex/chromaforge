@@ -120,7 +120,7 @@ fn size_changed(len: u64, got: u64, at_end: bool) -> Option<&'static str> {
 }
 
 /// An export's reason `why` about the photo, file or parameter `name`, kept so that a frontend can show the reason translated.
-fn per_file(name: &dyn std::fmt::Display, why: &dyn std::fmt::Display) -> String {
+pub(crate) fn per_file(name: &dyn std::fmt::Display, why: &dyn std::fmt::Display) -> String {
     crate::said::message("{name}: {why}", &[("name", name), ("why", why)])
 }
 
