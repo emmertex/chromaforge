@@ -1567,7 +1567,7 @@ mod tests {
             id: "user.punch".into(),
             name: "punch".into(),
             group: "User".into(),
-            settings: json!({"light": {"contrast": 40.0}}),
+            settings: json!({"light": {"shadows": 40.0}}),
             favorite: false,
             builtin: false,
         });
@@ -1575,8 +1575,8 @@ mod tests {
         let find = |s: &crate::Session, name: &str| s.catalog.photos().find(|p| p.file_name == name).unwrap().clone();
         crate::lightroom_catalog::import(&mut s, &db, false).unwrap();
         let (a, b) = (find(&s, "a.NEF"), find(&s, "b.NEF"));
-        assert_eq!((a.develop.light.contrast, a.develop.light.brightness), (0.0, 30.0), "Capture One's settings, not the preset's");
-        assert_eq!(b.develop.light.contrast, 40.0, "a variant with none gets the default preset");
+        assert_eq!((a.develop.light.shadows, a.develop.light.brightness), (0.0, 30.0), "Capture One's settings, not the preset's");
+        assert_eq!(b.develop.light.shadows, 40.0, "a variant with none gets the default preset");
         let first = (a.develop.clone(), b.develop.clone());
         crate::lightroom_catalog::import(&mut s, &db, true).unwrap();
         assert_eq!((find(&s, "a.NEF").develop.clone(), find(&s, "b.NEF").develop.clone()), first);
