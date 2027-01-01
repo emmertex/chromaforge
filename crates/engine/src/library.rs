@@ -219,6 +219,9 @@ pub struct Library {
     /// cached in `thumbs/`.
     pub on_disk: bool,
     pub(crate) journal: Journal,
+    /// The number of the catalog's last change as it was opened.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) opened_seq: u64,
     /// The activity-stack row of the background compaction in flight (issue #448): held exactly
     /// while [`Journal::snapshot_running`], by [`Session::sync_compaction_row`].
     compaction_row: Option<crate::activity::TaskGuard>,
@@ -1013,6 +1016,13 @@ impl Session {
         // in this process its own range: otherwise an empty library opened after one that was
         // never edited this session would look unchanged and show the old library's numbers.
         catalog.revision = next_load_revision();
+        // (read before anything else is applied to the catalog: what the device-sync replica may go with)
+        #[cfg(not(target_arch = "wasm32"))]
+        let opened_seq = journal.seq();
+        #[cfg(not(target_arch = "wasm32"))]
+        if on_disk {
+            crate::device_sync::store::library_opening(self, &dir, opened_seq);
+        }
         // (a sidecar waiting for a retry is a photo of the old library)
         self.unsaved_sidecars.clear();
         self.catalog = catalog;
@@ -1294,6 +1304,8 @@ impl Session {
             dir,
             on_disk,
             journal,
+            #[cfg(not(target_arch = "wasm32"))]
+            opened_seq,
             compaction_row: None,
             files,
             report,
@@ -1422,7 +1434,8 @@ impl Session {
             if appended.is_err() && lib.journal.lost() > 0 && self.interaction.is_none() {
                 // a log write failed after earlier changes were handed over (natively the log is
                 // written by a thread of its own): a snapshot now saves them and the queued ones
-                let queued = self.pending_log.len() as u64;
+                // (counted as [`Session::live_seq`] does: a big change is several records)
+                let queued: u64 = self.pending_log.iter().map(lcc_catalog::journal::record_count).sum();
                 let before = lib.journal.seq().saturating_add(lib.journal.lost());
                 let snapshot = lib.journal.snapshot_with_unlogged(&self.catalog, queued);
                 // Once the snapshot is durable it holds the queued ops, even when resetting the log after it then
@@ -1658,9 +1671,6 @@ impl Session {
         self.ml.save_store_now();
         // and what the background jobs learned they can't do (issue #2236)
         self.skips.save();
-        // the device-sync replica of this catalogue is written now, not on the next tick
-        #[cfg(not(target_arch = "wasm32"))]
-        crate::device_sync::flush(self);
         let persisted = self.persist();
         // a presets.json save on its way finishes first (it is this library's), and a failed one
         // is made here, in the close
@@ -1680,6 +1690,8 @@ impl Session {
             if let Err(EngineError::NotSaved(e) | EngineError::DiskFull(e)) = &persisted {
                 text = format!("{e}; {why}");
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            crate::device_sync::flush(self);
             if let Some(lib) = self.library.as_mut() {
                 lib.presets_error = Some(why.to_string());
                 if let Err(e) = lib.journal.flush() {
@@ -1693,7 +1705,7 @@ impl Session {
             saver.forget_hashes();
         }
         self.save_view();
-        let unlogged = if persisted.is_err() { self.pending_log.len() as u64 } else { 0 };
+        let unlogged: u64 = if persisted.is_err() { self.pending_log.iter().map(lcc_catalog::journal::record_count).sum() } else { 0 };
         let Some(lib) = self.library.as_mut() else { return Ok(()) };
         // (ops a failed log write lost count with the queued ones: the snapshot saves both)
         let before = lib.journal.seq().saturating_add(lib.journal.lost());
@@ -1720,6 +1732,9 @@ impl Session {
             (_, Err(s)) => Err(s.into()),
         };
         if result.is_ok() {
+            // the device-sync replica of this catalogue is written now, after the catalog, never saying more than it
+            #[cfg(not(target_arch = "wasm32"))]
+            crate::device_sync::flush(self);
             self.renew_library_identity();
         }
         result
@@ -1729,7 +1744,8 @@ impl Session {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn live_seq(&self) -> Option<u64> {
         let lib = self.library.as_ref()?;
-        Some(lib.journal.seq().saturating_add(lib.journal.lost()).saturating_add(self.pending_log.len() as u64))
+        let queued: u64 = self.pending_log.iter().map(lcc_catalog::journal::record_count).sum();
+        Some(lib.journal.seq().saturating_add(lib.journal.lost()).saturating_add(queued))
     }
 
     /// Wait until every change handed to the catalog log is durable (natively the log is written

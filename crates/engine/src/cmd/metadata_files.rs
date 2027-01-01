@@ -518,6 +518,7 @@ pub fn free_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
 /// a name in use is added as `name (2)`. Saves the library prefs once → the report rows. The names and fields in use
 /// are indexed once ([`FreeNames`]), so the time grows with the number of presets, not its square or cube.
 pub fn add_found(s: &mut Session, found: Vec<Found>, dry: bool) -> Result<Vec<Value>> {
+    let before = s.metadata_presets.clone();
     let mut names = FreeNames::new(s.metadata_presets.iter().map(|m| m.name.as_str()));
     // a preset as (lower-case name, fields as JSON text: object keys sorted, so equal fields give equal text)
     let key = |name: &str, fields: &Value| (name.to_ascii_lowercase(), fields.to_string());
@@ -539,18 +540,14 @@ pub fn add_found(s: &mut Session, found: Vec<Found>, dry: bool) -> Result<Vec<Va
         }
     }
     if changed {
-        s.save_prefs()?;
+        super::save_prefs_or_restore(s, |s| &mut s.metadata_presets, before)?;
     }
     Ok(rows)
 }
 
-pub(crate) fn strings(p: &Value, key: &str) -> Option<Vec<String>> {
-    p.get(key).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
-}
-
 fn import(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "metadata.importPresets";
-    let paths = strings(p, "paths").filter(|v| !v.is_empty()).ok_or_else(|| bad(C, "missing `paths`"))?;
+    let paths = super::lenient_strs(p, "paths").filter(|v| !v.is_empty()).ok_or_else(|| bad(C, "missing `paths`"))?;
     let dry = p.get("dryRun").and_then(Value::as_bool).unwrap_or(false);
     let mut gathered = Gathered::default();
     let mut failed = Vec::new();
@@ -576,12 +573,8 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn export(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "metadata.exportPresets";
-    let path = str_param(p, "path").filter(|x| !x.trim().is_empty()).ok_or_else(|| bad(C, "missing `path`"))?;
-    let mut path = std::path::PathBuf::from(path);
-    if path.extension().is_none() {
-        path.set_extension(META_EXT);
-    }
-    let names = strings(p, "names");
+    let path = super::export_path(p, META_EXT).ok_or_else(|| bad(C, "missing `path`"))?;
+    let names = super::lenient_strs(p, "names");
     let chosen: Vec<MetadataPreset> =
         s.metadata_presets.iter().filter(|m| names.as_ref().is_none_or(|n| n.iter().any(|x| x.eq_ignore_ascii_case(&m.name)))).cloned().collect();
     if chosen.is_empty() {
@@ -590,9 +583,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let count = chosen.len();
     let text = serde_json::to_string_pretty(&PresetFile { format: FILE_FORMAT.into(), version: FILE_VERSION, presets: chosen })
         .map_err(|e| bad(C, e.to_string()))?;
-    let target = path.to_string_lossy().to_string();
-    s.check_write_target(&target).map_err(|e| bad(C, e))?;
-    crate::export::write_file_durable(&target, text.as_bytes()).map_err(crate::EngineError::Other)?;
+    let target = super::write_export(s, &path, text.as_bytes(), C)?;
     Ok(json!({"path": target, "count": count}))
 }
 
@@ -603,13 +594,14 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
     if !new.eq_ignore_ascii_case(&name) && s.metadata_presets.iter().any(|m| m.name.eq_ignore_ascii_case(&new)) {
         return Err(bad(C, format!("a metadata preset `{new}` already exists")));
     }
+    let before = (s.metadata_presets.clone(), s.import_defaults.metadata_preset.clone());
     let m =
         s.metadata_presets.iter_mut().find(|m| m.name.eq_ignore_ascii_case(&name)).ok_or_else(|| bad(C, format!("no metadata preset `{name}`")))?;
     m.name.clone_from(&new);
     if s.import_defaults.metadata_preset.as_deref().is_some_and(|m| m.eq_ignore_ascii_case(&name)) {
         s.import_defaults.metadata_preset = Some(new);
     }
-    s.save_prefs()?;
+    super::save_prefs_or_undo(s, |s| (s.metadata_presets, s.import_defaults.metadata_preset) = before)?;
     Ok(json!(s.metadata_presets))
 }
 

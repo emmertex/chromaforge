@@ -795,7 +795,10 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context, req: &ControlRequest) -> Ou
             };
             // `inline` returns the PNG in the reply: a client on another machine can't read `path`
             let inline = p.get("inline").and_then(Value::as_bool).unwrap_or(false);
-            match app.session.render_now(id, size, size) {
+            // a picture to be written must hold every spot of the photo; one only looked at need not
+            let written = p.get("written").and_then(Value::as_bool).unwrap_or_else(|| s("path").is_some());
+            let render = if written { app.session.render_to_write(id, size, size) } else { app.session.render_now(id, size, size) };
+            match render {
                 Ok(r) => match (s("path"), app.services.png.as_ref()) {
                     (Some(path), Some(png)) => {
                         let bytes = png(&r.image);

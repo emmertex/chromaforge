@@ -33,7 +33,8 @@ pub fn matches(path: &str) -> bool {
 /// still the ones made by the rules, where another key would bring back one from before them.
 fn matches_or_last(path: &str) -> bool {
     static MATCHED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
-    let there = std::fs::File::open(path).is_ok();
+    // (a FIFO or a device there is not the photo's file, and is not waited on)
+    let there = lcc_readcap::open_read(std::path::Path::new(path), lcc_readcap::Follow::Links).is_ok();
     let now = there && matches(path);
     let mut matched = MATCHED.lock().unwrap_or_else(PoisonError::into_inner);
     if !there {
@@ -73,4 +74,21 @@ pub(crate) fn cache_term(p: &Photo) -> u64 {
     }
     let one = known().read().unwrap_or_else(PoisonError::into_inner).exists(path) == Some(true);
     if one { VERSION.wrapping_mul(0x94d0_49bb_1331_11eb) } else { 0 }
+}
+
+#[cfg(all(test, unix))]
+mod fifo_tests {
+    use super::*;
+
+    #[test]
+    fn a_fifo_there_is_not_waited_on() {
+        let dir = lcc_testkit::TempDir::new("lc-fifo-linear-dng");
+        let fifo = dir.join("pipe.dng");
+        if !lcc_testkit::make_fifo(&fifo) {
+            lcc_testkit::skip!(System, "mkfifo is not available");
+            return;
+        }
+        let path = fifo.to_string_lossy().into_owned();
+        assert!(!lcc_testkit::within(20, move || matches_or_last(&path)).expect("a FIFO must not be opened"));
+    }
 }

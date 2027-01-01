@@ -27,6 +27,7 @@ fn a_large_batch_is_written_as_several_records_that_load_back_whole() {
     let (mut j, mut c, _) = Journal::open(Box::new(m.clone())).unwrap();
     let seq0 = j.seq();
     let op = big_batch(&mut c, 200, 50_000); // ~10 MiB > 1 record
+    let said = crate::journal::record_count(&op);
     j.append(&c, &[op]).unwrap();
     j.flush().unwrap();
     let log = m.get(LOG).unwrap();
@@ -36,6 +37,7 @@ fn a_large_batch_is_written_as_several_records_that_load_back_whole() {
         assert!(r.len() < (5 << 20), "a record holds about 4 MiB of ops at most, not {} bytes", r.len());
     }
     assert_eq!(j.seq(), seq0 + records.len() as u64, "one sequence number a record");
+    assert_eq!(said, records.len() as u64);
 
     let (_, loaded, report) = Journal::open(Box::new(m.clone())).unwrap();
     assert_eq!(loaded.photos().count(), 200);

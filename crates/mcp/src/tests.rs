@@ -1306,3 +1306,35 @@ fn a_request_longer_than_the_apps_line_limit_is_not_sent() {
     assert_eq!(lengths.len(), 3);
     assert_eq!(lengths[..2], [APP_LINE_CAP - 1, APP_LINE_CAP]);
 }
+
+/// A render written to a file holds every healing spot or fails, leaving a file already there as it was; a render that
+/// is only looked at goes on without the spot.
+#[test]
+fn a_render_to_a_file_fails_rather_than_miss_a_spot() {
+    let dir = lcc_testkit::TempDir::new("mcp-spot-too-large");
+    let file = dir.path().join("out.png");
+    let path = file.to_string_lossy().to_string();
+    let mut b = Headless::demo();
+    let id = b.session.visible_cloned()[0];
+    let mut d = (*b.session.develop_of(id).expect("develop")).clone();
+    d.spots =
+        serde_json::from_value(json!([{"points": [{"x": 0.43, "y": 0.57}], "size": 0.05, "source_offset": {"x": 0.2, "y": 0.0}}])).expect("a spot");
+    b.session.set_develop(id, d, "Heal").expect("set");
+    std::fs::write(&file, b"the file already there").expect("write");
+
+    lcc_engine::pipeline::spot_memory::hold_notices_for_test();
+    lcc_engine::pipeline::spot_memory::limit_for_test(Some(1));
+    let tool = call_tool(&mut b, "render_photo", &json!({"id": id.0, "size": 200, "path": path}));
+    let called = b.call("ui.render", json!({"id": id.0, "size": 200, "path": path}));
+    let looked_at = call_tool(&mut b, "render_photo", &json!({"id": id.0, "size": 200}));
+    lcc_engine::pipeline::spot_memory::limit_for_test(None);
+
+    assert!(tool.is_error && format!("{tool:?}").contains("healing or fill spot"), "{tool:?}");
+    assert!(called.as_ref().is_err_and(|e| e.contains("healing or fill spot")), "{called:?}");
+    assert_eq!(std::fs::read(&file).expect("read"), b"the file already there");
+    assert!(!looked_at.is_error, "{looked_at:?}");
+
+    let tool = call_tool(&mut b, "render_photo", &json!({"id": id.0, "size": 200, "path": path}));
+    assert!(!tool.is_error, "with room for the spot the file is written: {tool:?}");
+    assert_ne!(std::fs::read(&file).expect("read"), b"the file already there");
+}

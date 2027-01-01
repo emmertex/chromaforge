@@ -5,9 +5,9 @@
 //! is a label stored in a preferences file, never a path: `/`, `\` and `..` are kept as typed and
 //! no file or directory is made for a folder.
 //!
-//! The model is generic over the template type through [`Foldered`], so the engine's
-//! `print.template.*` store, the Print module's own templates and the Slideshow module's templates
-//! share the same rules (names, limits, case-insensitive lookup, rename and delete).
+//! The model is generic over the template type through [`Foldered`], so the Print, Slideshow and
+//! Web modules' templates share the same rules (names, limits, case-insensitive lookup, rename and
+//! delete).
 //!
 //! Port of the engine part of an upstream change (upstream PR 3459, `print/template.rs` and
 //! `cmd/print.rs`), generalised from print templates to any template type.
@@ -47,11 +47,22 @@ pub fn sort_folders(folders: &mut [String]) {
     folders.sort_by_cached_key(|f| lcc_catalog::names::name_key(f));
 }
 
+/// What [`tidy_folders`] could not keep.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Tidied {
+    /// Listed folders left out: a bad, reserved or repeated name, or past [`MAX_FOLDERS`].
+    pub folders_dropped: usize,
+    /// Templates moved to [`DEFAULT_FOLDER`] because their folder could not be listed.
+    pub templates_moved: usize,
+}
+
 /// Makes folders and templates read from a preferences file consistent: folders with a bad,
 /// reserved or repeated name and those past [`MAX_FOLDERS`] are dropped; a template in a folder
 /// that isn't listed gets the folder listed when its name is good and there is room, and goes to
-/// [`DEFAULT_FOLDER`] otherwise; each template's folder takes the listed folder's spelling.
-pub fn tidy_folders<T: Foldered>(folders: &mut Vec<String>, templates: &mut [T]) {
+/// [`DEFAULT_FOLDER`] otherwise; each template's folder takes the listed folder's spelling. What
+/// was dropped or moved is counted, and logged.
+pub fn tidy_folders<T: Foldered>(folders: &mut Vec<String>, templates: &mut [T]) -> Tidied {
+    let mut tidied = Tidied::default();
     let mut kept: Vec<String> = Vec::new();
     for f in folders.iter() {
         if let Ok(f) = clean_folder(f)
@@ -59,6 +70,8 @@ pub fn tidy_folders<T: Foldered>(folders: &mut Vec<String>, templates: &mut [T])
             && !kept.iter().any(|k| k.eq_ignore_ascii_case(&f))
         {
             kept.push(f);
+        } else {
+            tidied.folders_dropped = tidied.folders_dropped.saturating_add(1);
         }
     }
     for t in templates.iter_mut() {
@@ -71,11 +84,23 @@ pub fn tidy_folders<T: Foldered>(folders: &mut Vec<String>, templates: &mut [T])
             kept.push(f.clone());
             t.set_folder(Some(f));
         } else {
+            // (the default folder written out is where the template goes: nothing is lost)
+            if !f.trim().eq_ignore_ascii_case(DEFAULT_FOLDER) {
+                tidied.templates_moved = tidied.templates_moved.saturating_add(1);
+            }
             t.set_folder(None);
         }
     }
     sort_folders(&mut kept);
     *folders = kept;
+    if tidied != Tidied::default() {
+        log::warn!(
+            "template folders: {} folders left out and {} templates moved to {DEFAULT_FOLDER}",
+            tidied.folders_dropped,
+            tidied.templates_moved
+        );
+    }
+    tidied
 }
 
 /// The folder `name` names: `Some(None)` for [`DEFAULT_FOLDER`], `Some(Some(spelling))` for a
@@ -145,11 +170,13 @@ pub fn delete_folder<T: Foldered>(folders: &mut Vec<String>, templates: &mut [T]
     moved
 }
 
-/// Moves the template called `name` (any case) to `folder` (`None`: [`DEFAULT_FOLDER`]); `false`
-/// when it was there already, an error when there is no such template.
+/// Moves the template called `name` to `folder` (`None`: [`DEFAULT_FOLDER`]): the one spelled
+/// exactly so, else the first in any case. `false` when it was there already, an error when there
+/// is no such template.
 pub fn move_template<T: Foldered>(templates: &mut [T], name: &str, folder: Option<String>) -> Result<bool, String> {
     let name = name.trim();
-    let t = templates.iter_mut().find(|t| t.name().eq_ignore_ascii_case(name)).ok_or_else(|| format!("no template named `{name}`"))?;
+    let at = templates.iter().position(|t| t.name() == name).or_else(|| templates.iter().position(|t| t.name().eq_ignore_ascii_case(name)));
+    let t = at.and_then(|i| templates.get_mut(i)).ok_or_else(|| format!("no template named `{name}`"))?;
     if t.folder() == folder.as_deref() {
         return Ok(false);
     }
@@ -192,6 +219,62 @@ mod tests {
         for bad in ["", "  ", "a\tb", &"x".repeat(MAX_FOLDER_NAME + 1), "user templates"] {
             assert!(clean_folder(bad).is_err(), "{bad:?}");
         }
+        // the longest name, in characters rather than bytes, and one under it
+        for long in ["é".repeat(MAX_FOLDER_NAME), "é".repeat(MAX_FOLDER_NAME - 1)] {
+            assert_eq!(clean_folder(&format!("  {long}  ")), Ok(long));
+        }
+    }
+
+    #[test]
+    fn moving_takes_the_template_spelled_so_before_one_in_another_case() {
+        let mut ts = vec![t("Trip", None), t("trip", None)];
+        assert_eq!(move_template(&mut ts, " trip ", Some("A".into())), Ok(true));
+        assert_eq!([ts[0].1.as_deref(), ts[1].1.as_deref()], [None, Some("A")]);
+        assert_eq!(move_template(&mut ts, "Trip", Some("B".into())), Ok(true));
+        assert_eq!([ts[0].1.as_deref(), ts[1].1.as_deref()], [Some("B"), Some("A")]);
+        // no exact spelling: the first in any case
+        assert_eq!(move_template(&mut ts, "TRIP", Some("C".into())), Ok(true));
+        assert_eq!([ts[0].1.as_deref(), ts[1].1.as_deref()], [Some("C"), Some("A")]);
+        assert!(move_template(&mut ts, "Tri", None).is_err());
+    }
+
+    #[test]
+    fn stored_folders_past_the_most_kept_are_dropped_and_counted() {
+        let named = |n: usize| (0..n).map(|i| format!("F{i:03}")).collect::<Vec<_>>();
+        for (stored, dropped) in [(MAX_FOLDERS - 1, 0), (MAX_FOLDERS, 0), (MAX_FOLDERS + 1, 1), (MAX_FOLDERS + 2, 2)] {
+            let mut folders = named(stored);
+            let tidied = tidy_folders(&mut folders, &mut Vec::<T>::new());
+            assert_eq!(folders, named(stored - dropped), "{stored}");
+            assert_eq!(tidied, Tidied { folders_dropped: dropped, templates_moved: 0 }, "{stored}");
+        }
+        // a template of a folder that no longer fits goes to the default folder, and is counted
+        let mut folders = named(MAX_FOLDERS);
+        let mut ts = vec![t("a", Some("F000")), t("b", Some("Late")), t("c", Some("user templates")), t("d", None)];
+        let tidied = tidy_folders(&mut folders, &mut ts);
+        assert_eq!(tidied, Tidied { folders_dropped: 0, templates_moved: 1 });
+        assert_eq!(ts.iter().map(|t| t.1.as_deref()).collect::<Vec<_>>(), [Some("F000"), None, None, None]);
+    }
+
+    /// Folder names are the same name only in ASCII case; the list order of those that differ otherwise is fixed.
+    #[test]
+    fn names_that_differ_in_the_case_of_an_accented_letter_are_two_folders_in_a_fixed_order() {
+        for names in [["évènements", "Zoo", "Évènements"], ["Évènements", "évènements", "Zoo"]] {
+            let mut folders = Vec::new();
+            for n in names {
+                create_folder(&mut folders, n).unwrap();
+            }
+            assert_eq!(folders, ["Évènements", "évènements", "Zoo"]);
+        }
+    }
+
+    /// A browser shows listed folders: tidying is what keeps every template in one.
+    #[test]
+    fn grouping_leaves_out_a_template_of_an_unlisted_folder_until_it_is_tidied() {
+        let mut folders = Vec::new();
+        let mut ts = vec![t("a", Some("Unlisted"))];
+        assert_eq!(grouped(&folders, &ts), [(None, vec![])]);
+        tidy_folders(&mut folders, &mut ts);
+        assert_eq!(grouped(&folders, &ts), [(None, vec![]), (Some("Unlisted".into()), vec![0])]);
     }
 
     #[test]
@@ -228,7 +311,9 @@ mod tests {
         let mut folders = vec!["Empty".to_string(), "".into(), "empty".into(), "User Templates".into(), "Family".into()];
         let mut ts =
             vec![t("a", Some("Family")), t("b", Some(" family ")), t("c", Some("a\nb")), t("d", Some("USER TEMPLATES")), t("e", Some("Unlisted"))];
-        tidy_folders(&mut folders, &mut ts);
+        let tidied = tidy_folders(&mut folders, &mut ts);
+        // the blank, the repeated and the reserved folder; the template whose folder has a bad name
+        assert_eq!(tidied, Tidied { folders_dropped: 3, templates_moved: 1 });
         assert_eq!(folders, ["Empty", "Family", "Unlisted"]);
         let in_: Vec<_> = ts.iter().map(|t| t.1.clone()).collect();
         assert_eq!(in_, [Some("Family".into()), Some("Family".into()), None, None, Some("Unlisted".into())]);

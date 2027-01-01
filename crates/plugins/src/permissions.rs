@@ -92,7 +92,7 @@ fn cert_host(host: &str) -> Option<String> {
     if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
         return Some(ip.to_string());
     }
-    (!host.starts_with("*.") && valid_host_pattern(&host)).then_some(host)
+    single_host(&host).then_some(host)
 }
 
 /// A saved upload server's name as grants keep it ([`Permissions::saved_servers`]): trimmed and
@@ -176,6 +176,12 @@ pub struct FsRoot {
 /// of this crate (`sftp.*`'s `host_name`) should consume it.
 pub fn host_name_ok(h: &str) -> bool {
     crate::manifest::host_setting(h).is_some_and(|n| n == h)
+}
+
+/// Whether `h` (lower-case) names one host a manifest can ask for: a host pattern
+/// ([`valid_host_pattern`]) without a wildcard.
+pub(crate) fn single_host(h: &str) -> bool {
+    !h.starts_with("*.") && valid_host_pattern(h)
 }
 
 /// A host pattern of a manifest: a host name ([`host_name_ok`]) or `*.` and a host name. A name that

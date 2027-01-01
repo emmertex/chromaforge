@@ -15,6 +15,14 @@ struct Page {
     detected: Option<Vec<crate::DetectedEditor>>,
 }
 
+impl Page {
+    fn toggle_row(&mut self, name: &str) {
+        self.open = (self.open.as_deref() != Some(name)).then(|| name.to_owned());
+        self.draft = None;
+        self.detected = None;
+    }
+}
+
 thread_local! {
     static PAGE: std::cell::RefCell<Page> = std::cell::RefCell::new(Page::default());
 }
@@ -148,36 +156,30 @@ pub(crate) fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         if p.name.is_empty() {
             continue;
         }
-        let name = p.name.clone();
-        let row_name = name.clone();
+        let name = p.name.as_str();
         let line = summary(p);
-        let open = page(|pg| pg.open.as_deref() == Some(name.as_str()));
-        let draft = open.then(|| page(|pg| pg.draft.take())).flatten();
+        let open = page(|pg| pg.open.as_deref() == Some(name));
         row(ui, t, "", |ui| {
             let mut text = format!("{} {name}", if open { "▾" } else { "▸" });
             if !line.is_empty() {
                 text.push_str(&format!("   ·   {line}"));
             }
             let r = ui.add(egui::Button::new(RichText::new(text).strong()).frame(false));
-            crate::widgets::register(ui.ctx(), format!("button:editorRow-{row_name}"), r.rect);
+            crate::widgets::register(ui.ctx(), format!("button:editorRow-{name}"), r.rect);
             if r.clicked() {
-                page(|pg| {
-                    if pg.open.as_deref() == Some(row_name.as_str()) {
-                        pg.open = None;
-                        pg.draft = None;
-                    } else {
-                        pg.open = Some(row_name.clone());
-                        pg.detected = None;
-                    }
-                });
+                page(|pg| pg.toggle_row(name));
             }
         });
-        if open {
-            let mut draft = draft.unwrap_or_else(|| {
-                Draft::from_preset(&serde_json::to_value(presets.iter().find(|x| x.name == name).unwrap_or(p)).unwrap_or_default())
+        // A row opened by this click draws its form next frame, so only one form owns the controls.
+        if open && page(|pg| pg.open.as_deref() == Some(name)) {
+            let mut draft = page(|pg| pg.draft.take()).unwrap_or_else(|| Draft::from_preset(&serde_json::to_value(p).unwrap_or_default()));
+            form(app, ui, t, name, &mut draft);
+            // Cancel and Delete close the form. A successful rename has already saved its new draft.
+            page(|pg| {
+                if pg.open.as_deref() == Some(name) {
+                    pg.draft = Some(draft);
+                }
             });
-            form(app, ui, t, &name, &mut draft);
-            page(|pg| pg.draft = Some(draft));
             ui.add_space(4.0);
         }
     }
@@ -236,15 +238,7 @@ fn editor_row(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, key: &str, label:
         let r = ui.add(egui::Button::new(text).frame(false));
         crate::widgets::register(ui.ctx(), format!("button:editorRow-{key}"), r.rect);
         if r.clicked() {
-            page(|pg| {
-                if pg.open.as_deref() == Some(key) {
-                    pg.open = None;
-                    pg.draft = None;
-                } else {
-                    pg.open = Some(key.to_string());
-                    pg.detected = None;
-                }
-            });
+            page(|pg| pg.toggle_row(key));
         }
     });
     if open {

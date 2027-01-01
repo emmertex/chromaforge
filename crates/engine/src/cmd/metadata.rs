@@ -162,26 +162,27 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     let preset = MetadataPreset { name: name.clone(), fields };
+    let before = s.metadata_presets.clone();
     match s.metadata_presets.iter_mut().find(|m| m.name.eq_ignore_ascii_case(&name)) {
         Some(m) => *m = preset,
         None => s.metadata_presets.push(preset),
     }
-    s.save_prefs()?;
+    super::save_prefs_or_restore(s, |s| &mut s.metadata_presets, before)?;
     Ok(list(s))
 }
 
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "metadata.deletePreset";
     let name = str_param(p, "name").ok_or_else(|| bad(C, "missing `name`"))?;
-    let n = s.metadata_presets.len();
+    let before = (s.metadata_presets.clone(), s.import_defaults.metadata_preset.clone());
     s.metadata_presets.retain(|m| !m.name.eq_ignore_ascii_case(name));
-    if s.metadata_presets.len() == n {
+    if s.metadata_presets.len() == before.0.len() {
         return Err(bad(C, format!("no metadata preset `{name}`")));
     }
     if s.import_defaults.metadata_preset.as_deref().is_some_and(|m| m.eq_ignore_ascii_case(name)) {
         s.import_defaults.metadata_preset = None;
     }
-    s.save_prefs()?;
+    super::save_prefs_or_undo(s, |s| (s.metadata_presets, s.import_defaults.metadata_preset) = before)?;
     Ok(list(s))
 }
 

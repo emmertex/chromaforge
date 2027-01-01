@@ -89,7 +89,10 @@ impl Headless {
     pub fn render(&mut self, p: &Value, default_size: u64) -> Result<Rgba8, String> {
         let id = self.photo_or_active(p)?;
         let size = p.get("size").or(p.get("longEdge")).and_then(Value::as_u64).unwrap_or(default_size).clamp(16, 16384) as usize;
-        Ok(self.session.render_now(id, size, size)?.image)
+        // a picture to be written (`written`, or a `path`) must hold every spot of the photo
+        let written = p.get("written").and_then(Value::as_bool).unwrap_or_else(|| p.get("path").and_then(Value::as_str).is_some());
+        let render = if written { self.session.render_to_write(id, size, size) } else { self.session.render_now(id, size, size) };
+        Ok(render?.image)
     }
 
     /// The UI command `app.export`, emulated with the same parameters as the desktop app

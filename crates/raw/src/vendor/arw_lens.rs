@@ -1,6 +1,6 @@
 //! Sony's in-file lens-correction records (shading, lateral chromatic aberration, distortion): bounded decoding of
 //! the raw image IFD's fields and their encrypted `SR2SubIFD` copies into [`SonyLensCorrections`], and validated
-//! ILCE-7RM4A and ILCE-7CR distortion tables into DNG warps for the shared optics pipeline.
+//! ILCE-7RM4A, ILCE-7M3 and ILCE-7CR distortion tables into DNG warps for the shared optics pipeline.
 //!
 //! Tag identity/layout: https://exiftool.org/TagNames/EXIF.html (`0x7031` to `0x7037`, signed shorts) and
 //! https://exiftool.org/TagNames/Sony.html#SR2SubIFD (`0x797d`, `0x7980`, `0x7982`). The `SR2SubIFD` setting tags
@@ -20,8 +20,8 @@
 //! the conversion receives exactly the table the decoder applied before this record existed.
 
 use super::arw_lens_rm6::{self as rm6, Distortion as Rm6Distortion, fill_zoom, interpolate};
-use super::solve4;
-use super::sr2::SubIfd;
+use super::sr2::{Directory, SubIfd};
+use super::{fit_radial_samples, radial_basis};
 use crate::lens_metadata::{
     SonyComponent, SonyCopy, SonyField, SonyFieldError, SonyLensCorrections, SonyLensGeometry, SonyLensStatus, SonySetting, SonySettingMeaning,
     SonySource,
@@ -42,8 +42,6 @@ const SSHORT: u16 = 8;
 /// geometry). The A7CR uses a separate conversion. ILCE-7RM4 and ILCE-7RM4A are distinct models, not
 /// interchangeable aliases.
 const DISTORTION_MODELS: &[&str] = &["ILCE-7RM4A", "ILCE-7M3"];
-/// Most directory entries scanned: a classic TIFF directory's largest count, also bounding a BigTIFF one.
-const MAX_ENTRIES: usize = 1 << 16;
 const SAMPLES: usize = 1024;
 const MAX_ERROR: f64 = 0.0005;
 /// Empirical A7CR unit, fixed on four FE 24-50mm files before checking the other files and lenses.
@@ -115,57 +113,7 @@ impl<T> Found<T> {
     }
 }
 
-/// A TIFF directory whose out-of-line values sit at `offset - base` in `data`: the raw IFD in the file (`base` 0), or
-/// the decrypted `SR2SubIFD`, whose offsets are file offsets into the block itself.
-struct Directory<'a> {
-    /// From the entry count on.
-    entries: &'a [u8],
-    data: &'a [u8],
-    base: usize,
-    order: ByteOrder,
-    /// BigTIFF layout: 8-byte entry count, 20-byte entries with an 8-byte count and value field.
-    big: bool,
-}
-
 impl<'a> Directory<'a> {
-    /// The first entry of `tag`, and whether another follows. Only the first counts, as in the TIFF reader and
-    /// `sr2.rs`. Reads at most the entries the data holds, and at most [`MAX_ENTRIES`].
-    fn entry(&self, tag: u16) -> (Option<&'a [u8]>, bool) {
-        let o = self.order;
-        let (n, head, size) = if self.big { (o.read_u64(self.entries, 0), 8, 20) } else { (o.read_u16(self.entries, 0).map(u64::from), 2, 12) };
-        let Some(n) = n else { return (None, false) };
-        let mut found = None;
-        for i in 0..usize::try_from(n).unwrap_or(usize::MAX).min(MAX_ENTRIES) {
-            let at = i.checked_mul(size).and_then(|at| at.checked_add(head));
-            let Some(e) = at.and_then(|at| self.entries.get(at..at.checked_add(size)?)) else { break };
-            if o.read_u16(e, 0) == Some(tag) {
-                if found.is_some() {
-                    return (found, true);
-                }
-                found = Some(e);
-            }
-        }
-        (found, false)
-    }
-
-    /// Field type and count of entry `e`.
-    fn field(&self, e: &[u8]) -> (u16, u64) {
-        let o = self.order;
-        let count = if self.big { o.read_u64(e, 4) } else { o.read_u32(e, 4).map(u64::from) };
-        (o.read_u16(e, 2).unwrap_or(0), count.unwrap_or(u64::MAX))
-    }
-
-    /// `len` value bytes of entry `e`: inline when they fit the value field, else at the entry's offset.
-    fn values(&self, e: &'a [u8], len: usize) -> Option<&'a [u8]> {
-        let (field, width) = if self.big { (12, 8) } else { (8, 4) };
-        if len <= width {
-            return e.get(field..field + len);
-        }
-        let offset = if self.big { self.order.read_u64(e, field)? } else { u64::from(self.order.read_u32(e, field)?) };
-        let at = usize::try_from(offset).ok()?.checked_sub(self.base)?;
-        self.data.get(at..at.checked_add(len)?)
-    }
-
     /// Why the TIFF reader left out entry `e`, which the directory holds: a field type it doesn't know, values outside
     /// the data, or else its own limits (the entries it reads per directory, its value budget).
     fn unread(&self, e: &'a [u8]) -> SonyFieldError {
@@ -310,10 +258,7 @@ pub(super) fn corrections(
     geometry: SonyLensGeometry,
 ) -> (Option<SonyLensCorrections>, Option<Opcode>) {
     let plain = usize::try_from(raw.offset).ok().and_then(|at| Some(Directory { entries: bytes.get(at..)?, data: bytes, base: 0, order, big }));
-    let encrypted = sr2.map(|s| {
-        let (block, start) = s.block();
-        Directory { entries: block, data: block, base: start, order: s.order(), big: false }
-    });
+    let encrypted = sr2.map(SubIfd::directory);
     let (p, s) = (plain.as_ref(), encrypted.as_ref());
     // CA: two contiguous 16-sample curves after the count
     let split = |v: [i16; 32]| -> [[i16; 16]; 2] { std::array::from_fn(|c| std::array::from_fn(|i| v[16 * c + i])) };
@@ -474,14 +419,14 @@ fn distortion(model: &str, table: &[i16; 16], active: Rect, crop: Rect) -> Optio
     Some(Opcode::WarpRectilinear { planes: vec![[k[0], k[1], k[2], k[3], 0.0, 0.0]], center: frame.relative_centre(), header: Default::default() })
 }
 
-/// `r·(k0 + k1·r² + k2·r⁴ + k3·r⁶)` fitted by least squares to `map` at `r = j / SAMPLES`. `None` when the map is not
-/// finite or does not rise at a sample (a fold), or the system is singular.
+/// `r·(k0 + k1·r² + k2·r⁴ + k3·r⁶)` fitted by least squares ([`fit_radial_samples`]) to `map` at `r = j / SAMPLES`.
+/// `None` when the map is not finite or does not rise at a sample (a fold), or the system is singular.
 ///
-/// [`super::fit_radial_warp`] fits the same polynomial at 65 samples; this path keeps its 1025, on which its callers'
-/// coefficients (and saved edits rendered with them) rest.
+/// [`super::fit_radial_warp`] samples the same polynomial 65 times and gates on the fit error; this path keeps its
+/// 1025 samples, on which its callers' coefficients (and saved edits rendered with them) rest, and the callers gate
+/// the error themselves.
 fn fit_polynomial(map: impl Fn(f64) -> f64) -> Option<[f64; 4]> {
-    let mut matrix = [[0.0; 4]; 4];
-    let mut rhs = [0.0; 4];
+    let mut samples = Vec::with_capacity(SAMPLES + 1);
     let mut previous = -1.0;
     for j in 0..=SAMPLES {
         let r = j as f64 / SAMPLES as f64;
@@ -490,25 +435,14 @@ fn fit_polynomial(map: impl Fn(f64) -> f64) -> Option<[f64; 4]> {
             return None;
         }
         previous = mapped;
-        let terms = basis(r);
-        for (i, &a) in terms.iter().enumerate() {
-            rhs[i] += a * mapped;
-            for (k, &b) in terms.iter().enumerate() {
-                matrix[i][k] += a * b;
-            }
-        }
+        samples.push((r, mapped));
     }
-    solve4(matrix, rhs)
-}
-
-fn basis(r: f64) -> [f64; 4] {
-    let r2 = r * r;
-    [r, r * r2, r * r2 * r2, r * r2 * r2 * r2]
+    fit_radial_samples(&samples)
 }
 
 /// The fitted polynomial and its derivative at `r`.
 fn polynomial(k: &[f64; 4], r: f64) -> (f64, f64) {
-    let value = basis(r).iter().zip(k).map(|(a, b)| a * b).sum::<f64>();
+    let value = radial_basis(r).iter().zip(k).map(|(a, b)| a * b).sum::<f64>();
     let r2 = r * r;
     (value, k[0] + r2 * (3.0 * k[1] + r2 * (5.0 * k[2] + r2 * 7.0 * k[3])))
 }
@@ -530,6 +464,26 @@ mod tests {
     const KEY: [u8; 4] = [0x11, 0x22, 0x33, 0x44];
     /// Public issue #1300, FE 16-25mm F2.8 G at 16 mm, raw-IFD samples.
     const A7CR_WIDE: [i16; 16] = [0, -14, -59, -130, -226, -341, -472, -615, -767, -924, -1084, -1242, -1397, -1549, -1696, -1839];
+
+    #[test]
+    fn a_folded_or_non_finite_map_is_not_fitted() {
+        let exact = |r: f64| r * (0.98 + 0.02 * r * r);
+        let k = fit_polynomial(exact).unwrap();
+        assert!((k[0] - 0.98).abs() < 1e-8 && (k[1] - 0.02).abs() < 1e-8 && k[2].abs() < 1e-8 && k[3].abs() < 1e-8, "{k:?}");
+        // the least squares alone would fit these two
+        assert_eq!(fit_polynomial(|r| r * (1.0 - r * r)), None, "falls past r = 0.58");
+        assert_eq!(fit_polynomial(|r| r.min(0.5)), None, "stops rising");
+        assert_eq!(fit_polynomial(|r| if r == 1.0 { f64::INFINITY } else { r }), None);
+    }
+
+    /// Native framing: within 0.005 of 1.5 in width over height.
+    #[test]
+    fn the_3_2_tolerance_is_pinned() {
+        for (width, native) in [(2989, false), (2990, true), (3000, true), (3010, true), (3011, false)] {
+            assert_eq!(is_3_2(Rect::new(0, 0, width, 2000)), native, "{width} x 2000");
+        }
+        assert!(!is_3_2(Rect::new(0, 0, 0, 0)));
+    }
 
     /// A CA table with negative and positive samples and two different curves.
     fn ca() -> [i16; 32] {

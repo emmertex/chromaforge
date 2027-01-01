@@ -47,6 +47,63 @@
 
 use lcc_tiff::{ByteOrder, EntrySpan, Ifd, ParseOptions, decode_value, directory_entries, entry_span, tags as t};
 
+/// Most directory entries [`Directory::entry`] scans: a classic TIFF directory's largest count, also bounding a
+/// BigTIFF one.
+const MAX_ENTRIES: usize = 1 << 16;
+
+/// A TIFF directory whose out-of-line values sit at `offset - base` in `data`: a raw IFD in the file (`base` 0), or the
+/// decrypted `SR2SubIFD`, whose offsets are file offsets into the block itself. The one entry walk and inline-or-offset
+/// rule for both.
+pub(super) struct Directory<'a> {
+    /// From the entry count on.
+    pub(super) entries: &'a [u8],
+    pub(super) data: &'a [u8],
+    pub(super) base: usize,
+    pub(super) order: ByteOrder,
+    /// BigTIFF layout: 8-byte entry count, 20-byte entries with an 8-byte count and value field.
+    pub(super) big: bool,
+}
+
+impl<'a> Directory<'a> {
+    /// The first entry of `tag`, and whether another follows. Only the first counts, as in the TIFF reader. Reads at
+    /// most the entries the data holds, and at most [`MAX_ENTRIES`].
+    pub(super) fn entry(&self, tag: u16) -> (Option<&'a [u8]>, bool) {
+        let o = self.order;
+        let (n, head, size) = if self.big { (o.read_u64(self.entries, 0), 8, 20) } else { (o.read_u16(self.entries, 0).map(u64::from), 2, 12) };
+        let Some(n) = n else { return (None, false) };
+        let mut found = None;
+        for i in 0..usize::try_from(n).unwrap_or(usize::MAX).min(MAX_ENTRIES) {
+            let at = i.checked_mul(size).and_then(|at| at.checked_add(head));
+            let Some(e) = at.and_then(|at| self.entries.get(at..at.checked_add(size)?)) else { break };
+            if o.read_u16(e, 0) == Some(tag) {
+                if found.is_some() {
+                    return (found, true);
+                }
+                found = Some(e);
+            }
+        }
+        (found, false)
+    }
+
+    /// Field type and count of entry `e`.
+    pub(super) fn field(&self, e: &[u8]) -> (u16, u64) {
+        let o = self.order;
+        let count = if self.big { o.read_u64(e, 4) } else { o.read_u32(e, 4).map(u64::from) };
+        (o.read_u16(e, 2).unwrap_or(0), count.unwrap_or(u64::MAX))
+    }
+
+    /// `len` value bytes of entry `e`: inline when they fit the value field, else at the entry's offset.
+    pub(super) fn values(&self, e: &'a [u8], len: usize) -> Option<&'a [u8]> {
+        let (field, width) = if self.big { (12, 8) } else { (8, 4) };
+        if len <= width {
+            return e.get(field..field + len);
+        }
+        let offset = if self.big { self.order.read_u64(e, field)? } else { u64::from(self.order.read_u32(e, field)?) };
+        let at = usize::try_from(offset).ok()?.checked_sub(self.base)?;
+        self.data.get(at..at.checked_add(len)?)
+    }
+}
+
 /// `SR2Private` tags.
 const SUBIFD_OFFSET: u16 = 0x7200;
 const SUBIFD_LENGTH: u16 = 0x7201;
@@ -161,30 +218,23 @@ impl SubIfd {
         self.order
     }
 
-    /// The decrypted block (directory from its entry count on) and the file offset its value
-    /// offsets count from: for readers that check each entry's type and count (`arw_lens`).
-    pub(crate) fn block(&self) -> (&[u8], usize) {
-        (&self.plain, self.start)
+    /// The decrypted directory, its value offsets counted from the block's file offset: for readers that check each
+    /// entry's type and count (`arw_lens`).
+    pub(super) fn directory(&self) -> Directory<'_> {
+        Directory { entries: &self.plain, data: &self.plain, base: self.start, order: self.order, big: false }
     }
 
     /// The field type and value bytes of a SHORT or SSHORT entry; `None` when the tag is absent, has another type
     /// or its values lie outside the block.
     pub(crate) fn short_bytes(&self, tag: u16) -> Option<(u16, &[u8])> {
-        let o = self.order;
-        let entries = usize::from(o.read_u16(&self.plain, 0)?);
-        let entry = (0..entries).map_while(|i| self.plain.get(2 + 12 * i..14 + 12 * i)).find(|e| o.read_u16(e, 0) == Some(tag))?;
-        let kind = o.read_u16(entry, 2)?;
+        let directory = self.directory();
+        let entry = directory.entry(tag).0?;
+        let (kind, count) = directory.field(entry);
         if kind != SHORT && kind != SSHORT {
             return None;
         }
-        let size = usize::try_from(o.read_u32(entry, 4)?).ok()?.checked_mul(2)?;
-        let values = if size <= 4 {
-            entry.get(8..8 + size)?
-        } else {
-            let at = usize::try_from(o.read_u32(entry, 8)?).ok()?.checked_sub(self.start)?;
-            self.plain.get(at..at.checked_add(size)?)?
-        };
-        Some((kind, values))
+        let size = usize::try_from(count).ok()?.checked_mul(2)?;
+        Some((kind, directory.values(entry, size)?))
     }
 
     /// The values of a SHORT or SSHORT entry (see [`SubIfd::short_bytes`]).
@@ -385,6 +435,21 @@ pub(crate) mod tests {
         let mut again = zeros.clone();
         apply_keystream(&mut again);
         assert!(again[..62112].iter().all(|&b| b == 0));
+    }
+
+    /// Of a repeated tag only the first entry counts, even when it cannot be read and a later one could.
+    #[test]
+    fn the_first_entry_of_a_repeated_tag_counts() {
+        for order in [Little, Big] {
+            let start = 4096;
+            let entries: [(u16, u16, &[u16]); 3] = [(0x7310, SHORT, &[1, 2, 3, 4]), (0x7310, SHORT, &[5, 6]), (0x7311, SHORT, &[9])];
+            let enc = block(start, &entries, order);
+            assert_eq!(SubIfd::decrypt(&enc, start, order).shorts(0x7310), Some(vec![1.0, 2.0, 3.0, 4.0]), "{order:?}");
+            // read as if found further into the file, the first entry's out-of-line values point before the block
+            let moved = SubIfd::decrypt(&enc, start + 4096, order);
+            assert_eq!(moved.shorts(0x7310), None);
+            assert_eq!(moved.shorts(0x7311), Some(vec![9.0]));
+        }
     }
 
     #[test]

@@ -164,8 +164,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("view.visualizeHdr", "Visualize HDR", None, "View>Loupe Info"),
     // {on?}: HDR edits shown in HDR on an HDR display (off: their SDR rendition everywhere)
     ("view.hdrPreview", "HDR Preview", None, "View>Loupe Info"),
-    // {hdr?: bool}: the Export screen's preview shows an HDR export's HDR rendition on an HDR display
-    // (SDR otherwise; no menu item: the screen's own SDR | HDR choice)
+    // {hdr?: bool, target?: "dialog" | "tab"}: the Export dialog's preview (the default), or the Export module's,
+    // shows an HDR export's HDR rendition on an HDR display (no menu item: each has its own SDR | HDR choice)
     ("export.previewMode", "Export preview: HDR mode", None, ""),
     ("view.colorReadout", "Color Readout", None, ""),
     ("view.colorReadoutRgb", "Show RGB Color Values", None, "View>Loupe Info"),
@@ -1214,10 +1214,27 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             Ok(json!({"on": app.ui.hdr_preview, "hdrDisplay": app.hdr_headroom.is_some()}))
         }
         "export.previewMode" => {
-            // {hdr?: bool}; no params toggles. The Export screen's preview shows an HDR export's HDR rendition
-            // on an HDR display (else its SDR rendition, with a line saying why).
-            app.ui.export_preview_hdr = p.get("hdr").and_then(Value::as_bool).unwrap_or(!app.ui.export_preview_hdr);
-            Ok(json!({"hdr": app.ui.export_preview_hdr, "hdrDisplay": app.hdr_headroom.is_some()}))
+            // {hdr?: bool, target?: "dialog" | "tab"}; no `hdr` toggles, no `target` means the dialog. The Export
+            // dialog's preview, or the Export module's, shows an HDR export in HDR on an HDR display (else its SDR
+            // picture, with a line saying why). Each keeps its own choice until the app closes: the dialog starts with
+            // SDR, the tab with HDR. Choosing HDR on the tab also tries a failed HDR upload again.
+            let asked = p.get("hdr").and_then(Value::as_bool);
+            let hdr = match p.get("target").map(Value::as_str) {
+                None | Some(Some("dialog")) => {
+                    app.ui.export_preview_hdr = asked.unwrap_or(!app.ui.export_preview_hdr);
+                    app.ui.export_preview_hdr
+                }
+                Some(Some("tab")) => {
+                    let hdr = asked.unwrap_or(app.export_tab_sdr);
+                    app.export_tab_sdr = !hdr;
+                    if hdr {
+                        app.export_picture.tries = Default::default();
+                    }
+                    hdr
+                }
+                Some(_) => return Some(Err("export.previewMode: `target` is dialog or tab".to_owned())),
+            };
+            Ok(json!({"hdr": hdr, "hdrDisplay": app.hdr_headroom.is_some()}))
         }
         "view.faceBoxes" => {
             app.ui.face_boxes = p.get("show").and_then(Value::as_bool).unwrap_or(!app.ui.face_boxes);

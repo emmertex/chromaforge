@@ -8922,6 +8922,7 @@ mod tests {
             latest_max_edge: None,
             discard_source: false,
             load_only: false,
+            every_spot: false,
             latest: None,
             kept: None,
             placement: None,

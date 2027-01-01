@@ -127,7 +127,7 @@ pub fn published_not_durable(e: &io::Error) -> bool {
 }
 
 /// `e`, a failed folder sync after a write that already published its result, as an error that says so.
-fn not_durable(e: io::Error) -> io::Error {
+pub(crate) fn not_durable(e: io::Error) -> io::Error {
     io::Error::new(e.kind(), PublishedNotDurable { source: e })
 }
 
@@ -220,37 +220,15 @@ pub(crate) fn create_staging(tmp: &std::path::Path) -> io::Result<std::fs::File>
 }
 
 /// Stage what `fill` writes at `tmp` (a fresh file, never through a link at that name), flush it to disk, then rename it
-/// over `dest`; returns the length written. The copy of that sequence the catalog's own files share: the store's
-/// two writers and the log thread's rewrite ([`crate::log_writer`]) all come here, so what happens, and in which order
-/// (temp file synced BEFORE the rename: a rename that landed before its data would leave a zero-length or partial
-/// file after a power cut), is decided once for them. Not the only one: `safe_file::write_atomic` (settings, the
-/// library's state files, XMP) stages and renames with its own temp name, mode keeping and fault injection, and the
-/// optimise rewrite, the v3 migration and the backup folder's publish call `std::fs::rename` themselves, outside the
-/// order trace the durability tests read; folding those in changes their on-disk effects and is not done. On any `Err` `tmp` is removed and `dest` is as it was (a failed rename
-/// included). The caller syncs the folder, and says whether a failure of that is reported ([`not_durable`]) or not.
+/// over `dest`; returns the length written. The store's two writers and the log thread's rewrite ([`crate::log_writer`])
+/// come here, and the writing and renaming are [`crate::safe_file`]'s ([`crate::safe_file::publish_staged`]), so the
+/// order (temp file synced BEFORE the rename: a rename that landed before its data would leave a zero-length or partial
+/// file after a power cut) is decided once. The replaced file keeps its permissions and attributes; a link at `dest` is
+/// replaced, never written through. The temp name is fixed (`<name>.tmp`), so one a crash left is replaced by the next
+/// write rather than staying. On any `Err` `tmp` is removed and `dest` is as it was (a failed rename included). The
+/// caller syncs the folder, and says whether a failure of that is reported ([`not_durable`]) or not.
 pub(crate) fn stage_and_publish(tmp: &Path, dest: &Path, fill: &mut dyn FnMut(&mut dyn io::Write) -> io::Result<()>) -> io::Result<u64> {
-    use std::io::Write;
-    let staged = (|| {
-        let mut w = Counter { inner: io::BufWriter::with_capacity(1 << 20, create_staging(tmp)?), n: 0 };
-        fill(&mut w)?;
-        w.flush()?;
-        let f = w.inner.into_inner().map_err(|e| e.into_error())?;
-        crate::safe_file::sync_staged(&f, tmp)?;
-        Ok(w.n)
-        // (the file is closed here, before the rename: Windows)
-    })();
-    let n = match staged {
-        Ok(n) => n,
-        Err(e) => {
-            let _ = std::fs::remove_file(tmp);
-            return Err(e);
-        }
-    };
-    if let Err(e) = crate::safe_file::rename_into_place(tmp, dest) {
-        let _ = std::fs::remove_file(tmp);
-        return Err(e);
-    }
-    Ok(n)
+    crate::safe_file::publish_staged((tmp.to_path_buf(), create_staging(tmp)?), dest, fill)
 }
 
 /// Max bytes read into memory for one catalog file.
@@ -276,8 +254,8 @@ impl Store for FsStore {
     fn write_atomic(&mut self, name: &str, data: &[u8]) -> io::Result<()> {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(w) = self.log_for(name) {
-            // (after the appends handed over before). The thread renames and syncs the folder with no word of a
-            // failure there, so the folder is synced again here, where it is reported.
+            // (after the appends handed over before). The thread renames, syncs the folder and says when it can't;
+            // the folder is flushed once more from this thread.
             w.replace(data)?;
             return self.sync_dir_published();
         }
@@ -433,22 +411,6 @@ pub(crate) fn short_log(name: &str, len: u64, now: u64) -> io::Error {
         io::ErrorKind::UnexpectedEof,
         format!("{name} is {now} bytes, shorter than the {len} the catalog counted: changes after that point are not in it"),
     )
-}
-
-struct Counter<W> {
-    inner: W,
-    n: u64,
-}
-
-impl<W: io::Write> io::Write for Counter<W> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let k = self.inner.write(buf)?;
-        self.n += k as u64;
-        Ok(k)
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
-    }
 }
 
 /// In-memory store; clones share underlying files.

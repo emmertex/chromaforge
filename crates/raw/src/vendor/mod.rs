@@ -41,8 +41,21 @@ pub mod srw;
 mod srwc;
 
 use crate::{BlackLevel, Cfa, Rect};
-use lcc_tiff::{Ifd, Tiff};
+use lcc_tiff::{ByteOrder, Ifd, Tiff, makernote, tags as t};
 use std::ops::Range;
+
+/// The Exif `MakerNote`, parsed, with IFD0's `Make`. `None` without one or when it can't be read.
+pub(crate) fn maker_note(bytes: &[u8], tiff: &Tiff) -> Option<makernote::MakerNote> {
+    let make = tiff.ifds.first().and_then(|i| i.string(t::MAKE)).unwrap_or_default();
+    let e = tiff.exif()?.get(t::MAKER_NOTE)?;
+    makernote::parse_makernote(bytes, e.offset, e.count() as u64, tiff.order, &make)
+}
+
+/// The 16-bit words stored in a byte blob, in `order`; an odd last byte is dropped. Which tag types are read this way
+/// is each format's own rule.
+pub(crate) fn byte_words(bytes: &[u8], order: ByteOrder) -> impl Iterator<Item = u16> + '_ {
+    bytes.as_chunks::<2>().0.iter().map(move |c| order.u16(*c))
+}
 
 /// Exif `CFAPattern`.
 pub(crate) const EXIF_CFA_PATTERN: u16 = 0xa302;
@@ -219,14 +232,30 @@ pub(crate) fn fit_radial_warp(source_of_u: &dyn Fn(f64) -> f64, max_fit_error: f
     if samples.iter().any(|&(_, v)| !v.is_finite()) {
         return None;
     }
-    let basis = |u: f64| {
-        let u2 = u * u;
-        [u, u * u2, u * u2 * u2, u * u2 * u2 * u2]
-    };
+    let k = fit_radial_samples(&samples)?;
+    let fit = |u: f64| radial_basis(u).iter().zip(&k).map(|(f, c)| f * c).sum::<f64>();
+    // rounded up to a sample, so the band between the last sample inside and `gate_until` itself is checked too;
+    // capped at 1 (`min` also turns a NaN into 1: every sample is gated)
+    let n = DISTORTION_SAMPLES as f64;
+    let gate_until = (gate_until * n).ceil().min(n) / n;
+    let worst = samples.iter().filter(|&&(u, _)| u <= gate_until).map(|&(u, v)| (fit(u) - v).abs()).fold(0.0, f64::max);
+    (worst <= max_fit_error).then_some(k)
+}
+
+/// The terms of the radial polynomial: `u, u³, u⁵, u⁷`.
+pub(crate) fn radial_basis(u: f64) -> [f64; 4] {
+    let u2 = u * u;
+    [u, u * u2, u * u2 * u2, u * u2 * u2 * u2]
+}
+
+/// The least-squares `[k0, k1, k2, k3]` of `source = u·(k0 + k1u² + k2u⁴ + k3u⁶)` through `(u, source)` samples, in
+/// the given order; `None` when the normal equations are singular or not finite. How many samples, and what makes a
+/// map or a fit acceptable, is the caller's rule ([`fit_radial_warp`]; Sony's tables in `arw_lens`).
+pub(crate) fn fit_radial_samples(samples: &[(f64, f64)]) -> Option<[f64; 4]> {
     let mut a = [[0.0; 4]; 4];
     let mut rhs = [0.0; 4];
-    for &(u, v) in &samples {
-        let f = basis(u);
+    for &(u, v) in samples {
+        let f = radial_basis(u);
         for (i, fi) in f.iter().enumerate() {
             for (j, fj) in f.iter().enumerate() {
                 a[i][j] += fi * fj;
@@ -234,14 +263,7 @@ pub(crate) fn fit_radial_warp(source_of_u: &dyn Fn(f64) -> f64, max_fit_error: f
             rhs[i] += fi * v;
         }
     }
-    let k = solve4(a, rhs)?;
-    let fit = |u: f64| basis(u).iter().zip(&k).map(|(f, c)| f * c).sum::<f64>();
-    // rounded up to a sample, so the band between the last sample inside and `gate_until` itself is checked too;
-    // capped at 1 (`min` also turns a NaN into 1: every sample is gated)
-    let n = DISTORTION_SAMPLES as f64;
-    let gate_until = (gate_until * n).ceil().min(n) / n;
-    let worst = samples.iter().filter(|&&(u, _)| u <= gate_until).map(|&(u, v)| (fit(u) - v).abs()).fold(0.0, f64::max);
-    (worst <= max_fit_error).then_some(k)
+    solve4(a, rhs)
 }
 
 /// Solve the 4 × 4 system `a·x = b` (Gaussian elimination with partial pivoting); `None` when singular or not finite.

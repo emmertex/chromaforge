@@ -6,6 +6,7 @@ use serde_json::json;
 use crate::LccApp;
 use crate::export_detail;
 use crate::export_fit::{self, Kind};
+use crate::export_hdr::{self, Offer, Screen};
 use crate::export_picture::{self, FileInfo, Wish};
 use crate::export_zoom::View;
 use crate::module::{Edge, Module, ModuleId, ModuleKey, PanelId};
@@ -349,6 +350,7 @@ fn preview(ui: &mut egui::Ui, app: &mut LccApp, ids: &[lcc_catalog::PhotoId], fo
 /// Under the picture: its label and, where needed, a note.
 const LABEL_H: f32 = 22.0;
 const NOTE_H: f32 = 40.0;
+const SWITCH_H: f32 = 30.0;
 
 /// What the picture of photo `id` is to be in `room`, or why the export has none.
 fn wish(app: &LccApp, id: lcc_catalog::PhotoId, form: &Form, room: Rect, ppp: f32) -> Option<Result<(Wish, Option<&'static str>), String>> {
@@ -375,7 +377,7 @@ fn wish(app: &LccApp, id: lcc_catalog::PhotoId, form: &Form, room: Rect, ppp: f3
     let placed = export_fit::place(picture, room, ppp);
     let edge = export_fit::render_edge(picture, placed.px);
     let file = FileInfo { kind, size, picture };
-    Some(Ok((Wish { photo: id, opts, edge, px: placed.px, file }, note)))
+    Some(Ok((Wish { photo: id, opts, edge, px: placed.px, file, screen: None }, note)))
 }
 
 /// Clicks, drags, the wheel and pinches on the picture in `room`: the loupe's gestures.
@@ -434,15 +436,23 @@ fn zoom_gestures(ui: &egui::Ui, app: &mut LccApp, room: Rect) {
 
 /// The photo as the export writes it, never enlarged until zoomed, with the file's size beside it. Until it is
 /// rendered, a new photo shows its thumbnail and the same photo keeps the picture it had.
-fn draw_photo(ui: &egui::Ui, p: &egui::Painter, app: &mut LccApp, id: lcc_catalog::PhotoId, form: &Form, r: Rect) {
+fn draw_photo(ui: &mut egui::Ui, p: &egui::Painter, app: &mut LccApp, id: lcc_catalog::PhotoId, form: &Form, r: Rect) {
     let t = Tokens::get(ui.ctx());
     let ctx = ui.ctx().clone();
     let ppp = ctx.pixels_per_point();
-    let under_it = if form.opts.format.is_rendered() && !app.session.catalog.photo(id).is_some_and(|p| lcc_engine::export::is_video_clip(p)) {
+    let offer = export_hdr::offer(app, id, &form.opts);
+    let approximate = offer != Offer::Nothing && export_hdr::hdr_only(app, id, &form.opts);
+    let mut under_it = if form.opts.format.is_rendered() && !app.session.catalog.photo(id).is_some_and(|p| lcc_engine::export::is_video_clip(p)) {
         LABEL_H
     } else {
         LABEL_H + NOTE_H
     };
+    // (the same room whichever is shown, so that switching moves nothing)
+    under_it += match offer {
+        Offer::Nothing => 0.0,
+        Offer::Switch => SWITCH_H,
+        Offer::Why(_) => NOTE_H,
+    } + if approximate { NOTE_H } else { 0.0 };
     let room = Rect::from_min_max(r.min, pos2(r.right(), (r.bottom() - under_it).max(r.top() + 1.0)));
     let say = |text: String, color: Color32, top: f32, widget: &str| {
         let galley = p.layout(text, t.font(12.5), color, r.width().max(60.0));
@@ -458,7 +468,7 @@ fn draw_photo(ui: &egui::Ui, p: &egui::Painter, app: &mut LccApp, id: lcc_catalo
             say(why, t.text_dim, room.center().y, NOTE);
             return;
         }
-        Some(Ok(w)) => w,
+        Some(Ok((w, note))) => (Wish { screen: Screen::of(app, offer), ..w }, note),
     };
     let file = wish.file;
     // only a picture that is the file has pixels to zoom into
@@ -470,19 +480,28 @@ fn draw_photo(ui: &egui::Ui, p: &egui::Painter, app: &mut LccApp, id: lcc_catalo
         app.export_zoom.forget();
     }
     let paused = matches!(app.ui.dialog, Some(Dialog::Export { .. })) || app.session.activity.list().iter().any(|a| a.batch && a.kind == "export");
-    let opts = wish.opts.clone();
+    let (opts, screen) = (wish.opts.clone(), wish.screen);
     let (of, ready) = export_picture::update(app, &ctx, wish, paused);
-    app.export_picture.detail.tend(&ctx, of);
+    if let Some(made) = app.export_picture.detail.tend(&ctx, of) {
+        let (shows, lit_for) = export_hdr::light(app, export_hdr::ZOOM_SLOT, made, ctx.input(|i| i.time));
+        if let Some(w) = &mut app.export_picture.detail.window {
+            w.light(shows, lit_for);
+        }
+    }
     let zoomed = app.export_zoom.placed().filter(|_| app.export_zoom.zoomed());
     // what a zoomed view is cut from, if it is there, and why it may not come
     let (mut source, mut wanting) = (None, false);
+    // the long edge of a smaller render HDR comes from, when the file's size is too much for it
+    let mut hdr_from = None;
     let mut failed_full = None;
     if let Some(at) = zoomed {
-        let want = export_detail::Wish { photo: id, opts, of, file: file.size, real: app.export_picture.real(file.size) };
+        let want = export_detail::Wish { photo: id, opts, of, file: file.size, real: app.export_picture.real(file.size), screen };
         export_detail::update(app, &ctx, &want, at, room, ready, paused);
         // (a picture rendered at the file.s size needs no full render, only its own newer one)
         wanting = want.real.is_none();
-        source = app.export_picture.detail.source(&want).map(|s| s.sdr.width.max(s.sdr.height));
+        let got = app.export_picture.detail.source(&want);
+        source = got.as_ref().map(|s| s.pic.sdr.width.max(s.pic.sdr.height));
+        hdr_from = got.and_then(|s| s.pic.hdr).map(|h| h.base.width.max(h.base.height));
         failed_full = app.export_picture.detail.error(of).map(crate::command_error::in_language);
     } else {
         app.export_picture.detail.rest();
@@ -490,7 +509,14 @@ fn draw_photo(ui: &egui::Ui, p: &egui::Painter, app: &mut LccApp, id: lcc_catalo
     }
 
     let failed = app.export_picture.error().map(str::to_string);
-    let shown = app.export_picture.shown.as_ref().filter(|s| s.photo == id && failed.is_none()).map(|s| (s.tex.id(), s.file, s.of));
+    // HDR first; the choice lasts until the app closes
+    let lit = offer == Offer::Switch && !app.export_tab_sdr;
+    let shown = app
+        .export_picture
+        .shown
+        .as_ref()
+        .filter(|s| s.photo == id && failed.is_none())
+        .map(|s| (s.hdr.filter(|_| lit).unwrap_or(s.tex.id()), s.file, s.of));
     // the label and the picture always describe the same file
     let (tex, file, shown_of) = match shown {
         Some((tex, file, of)) => (Some(tex), file, Some(of)),
@@ -500,6 +526,15 @@ fn draw_photo(ui: &egui::Ui, p: &egui::Painter, app: &mut LccApp, id: lcc_catalo
             (app.renderer.thumb(id).map(|t| t.id()).filter(|_| failed.is_none()), file, None)
         }
     };
+    // HDR is chosen, and what is on screen has none because its upload failed
+    let what = export_hdr::what(app, of, screen);
+    let [fit_tries, zoom_tries] = app.export_picture.tries;
+    // (zoomed, the sharp part lies over the fitted picture: it is what is on screen)
+    let lost = lit
+        && match app.export_picture.detail.window.as_ref().filter(|_| zoomed.is_some()) {
+            Some(w) => w.hdr.is_none() && zoom_tries.failed(what),
+            None => app.export_picture.shown.as_ref().is_some_and(|s| s.hdr.is_none()) && fit_tries.failed(what),
+        };
     let at = zoomed.unwrap_or_else(|| export_fit::place(file.picture, room, ppp));
     let full = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
     let inside = p.with_clip_rect(room.intersect(p.clip_rect()));
@@ -518,13 +553,15 @@ fn draw_photo(ui: &egui::Ui, p: &egui::Painter, app: &mut LccApp, id: lcc_catalo
         && let Some(w) = app.export_picture.detail.window.as_ref().filter(|w| source.is_some() || Some(w.of) == shown_of)
     {
         let part = Rect::from_min_size(at.rect.min + w.covers.min.to_vec2() * at.rect.size(), w.covers.size() * at.rect.size());
-        inside.image(w.tex.id(), part, full, Color32::WHITE);
+        inside.image(w.hdr.filter(|_| lit).unwrap_or(w.tex.id()), part, full, Color32::WHITE);
         register(&ctx, WINDOW, part);
     }
     let mut under = if failed.is_some() { room.bottom() } else { at.rect.bottom().min(room.bottom()) } + 4.0;
     if failed.is_none() {
         let mut line = export_fit::label(file.kind, file.size, at.scale);
-        let more = if shown_of.is_none() || app.export_picture.waiting() {
+        let more = if lost {
+            Some(crate::i18n::tr("HDR could not be shown").to_string())
+        } else if shown_of.is_none() || app.export_picture.waiting() {
             Some(crate::i18n::tr("Loading preview…").to_string())
         } else if let Some(e) = failed_full {
             Some(e)
@@ -540,11 +577,41 @@ fn draw_photo(ui: &egui::Ui, p: &egui::Painter, app: &mut LccApp, id: lcc_catalo
                 _ => None,
             }
         };
+        let more = more.or_else(|| {
+            let long = file.size[0].max(file.size[1]);
+            hdr_from
+                .filter(|edge| lit && zoomed.is_some() && edge.saturating_add(1) < long)
+                .map(|edge| crate::i18n::tr_format!("HDR shows a {n} px version", n = edge))
+        });
         if let Some(more) = more {
             line = format!("{line} · {more}");
         }
         say(line, t.text, under, LABEL);
         under += LABEL_H;
+    }
+    match offer {
+        Offer::Nothing => {}
+        Offer::Why(why) => {
+            say(crate::i18n::tr(why).to_string(), t.text_dim, under, "label:export:hdr");
+            under += NOTE_H;
+        }
+        Offer::Switch => {
+            let labels = ["SDR", "HDR"];
+            let width = crate::widgets::segments_width(ui, &labels);
+            let at = Rect::from_min_size(pos2(r.center().x - width / 2.0, under), vec2(width, SWITCH_H));
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(at).id_salt("export-tab-hdr"));
+            if let Some(i) = crate::widgets::segments(&mut child, "exportTabHdr", &labels, Some(usize::from(!app.export_tab_sdr))) {
+                if let Err(e) = app.run("export.previewMode", json!({"target": "tab", "hdr": i == 1})) {
+                    log::warn!("export preview: {e}");
+                }
+                ctx.request_repaint();
+            }
+            under += SWITCH_H;
+        }
+    }
+    if approximate && (!lit || lost) {
+        say(crate::i18n::tr(export_hdr::APPROXIMATE).to_string(), t.text_dim, under, "label:export:approximate");
+        under += NOTE_H;
     }
     if let Some(note) = note {
         say(crate::i18n::tr(note).to_string(), t.text_dim, under, NOTE);
@@ -983,5 +1050,232 @@ mod tests {
             h.step();
             assert_eq!(scale(&h), home, "Fit All shows the whole picture");
         }
+    }
+
+    /// The window's HDR output, standing in: the screen's headroom as the test sets it, the slots uploaded, the slots
+    /// whose upload fails, the slots freed, and whether it offers to take texels it then refuses.
+    #[derive(Clone, Default)]
+    struct Hdr(
+        std::rc::Rc<std::cell::Cell<Option<f32>>>,
+        std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
+        std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
+        std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
+        std::rc::Rc<std::cell::Cell<bool>>,
+    );
+
+    impl crate::HdrOutput for Hdr {
+        fn headroom(&mut self) -> Option<f32> {
+            self.0.get()
+        }
+        fn upload(&mut self, slot: u8, width: usize, height: usize, rgb: &[f32]) -> Result<egui::TextureId, String> {
+            assert_eq!(rgb.len(), width * height * 3);
+            self.1.borrow_mut().push(slot);
+            if self.2.borrow().contains(&slot) {
+                return Err("no texture".to_owned());
+            }
+            Ok(egui::TextureId::User(900 + u64::from(slot)))
+        }
+        fn release(&mut self, slot: u8) {
+            self.3.borrow_mut().push(slot);
+        }
+        fn texel_headroom(&self) -> Option<f32> {
+            self.4.get().then_some(4.0)
+        }
+    }
+
+    /// `seconds` of the app's time pass, and what that starts finishes.
+    fn pass(h: &mut Headless, seconds: f64) {
+        let until = h.time() + seconds;
+        while h.time() < until {
+            h.step();
+        }
+        rest(h);
+    }
+
+    #[test]
+    fn a_failed_hdr_upload_shows_sdr_with_a_line_and_is_tried_again_a_few_times() {
+        let lost = |h: &Headless| h.painted_text().iter().any(|t| t.contains("HDR could not be shown"));
+        for (slot, zoomed) in [(4u8, false), (5, true)] {
+            let tex = egui::TextureId::User(900 + u64::from(slot));
+            let (mut h, hdr) = hdr_module(hdr_file(2600));
+            if zoomed {
+                request(&mut h, "ui.key", json!({"key": "Z"}));
+                rest(&mut h);
+            }
+            assert!(draws(&h, tex) && !lost(&h), "slot {slot}");
+            let tries = |hdr: &Hdr| hdr.1.borrow().iter().filter(|s| **s == slot).count();
+            let renders = |h: &Headless| (h.app.export_picture.renders, h.app.export_picture.detail.renders);
+
+            // it fails (another headroom makes the texture again): the SDR picture, a line, the choice kept
+            hdr.2.borrow_mut().push(slot);
+            let before = tries(&hdr);
+            hdr.0.set(Some(3.0));
+            assert!(h.step_until(SETTLE, |_| tries(&hdr) > before), "slot {slot}: tried");
+            // (the next try is put in the future, so that slow renders here cannot make one due)
+            let n = usize::from(zoomed);
+            h.app.export_picture.tries[n].at = h.time() + 1e6;
+            rest(&mut h);
+            assert_eq!(tries(&hdr), before + 1, "slot {slot}");
+            assert!(!draws(&h, tex) && lost(&h) && !h.app.export_tab_sdr, "slot {slot}: {:?}", h.painted_text());
+            assert!(hdr.3.borrow().contains(&slot), "slot {slot}: the texture is freed");
+            for _ in 0..10 {
+                h.step();
+            }
+            assert_eq!(tries(&hdr), before + 1, "slot {slot}: not at every frame");
+            // a resized window makes the picture anew, and a drag another part: neither tries before its time
+            h.size = egui::vec2(1300.0, 850.0);
+            rest(&mut h);
+            if zoomed {
+                h.app.export_zoom.pan(egui::vec2(-700.0, 0.0));
+                h.step();
+                rest(&mut h);
+            }
+            assert_eq!(tries(&hdr), before + 1, "slot {slot}: not before its time");
+            h.app.export_picture.tries[n].at = h.time();
+            let rendered = renders(&h);
+
+            // a second later it is tried again and works: HDR, no line, nothing rendered again
+            hdr.2.borrow_mut().clear();
+            pass(&mut h, 1.2);
+            assert!(draws(&h, tex) && !lost(&h), "slot {slot}: {:?}", h.painted_text());
+            assert_eq!((tries(&hdr), renders(&h)), (before + 2, rendered), "slot {slot}");
+
+            // a lasting failure: the first try and three more, then no more
+            hdr.2.borrow_mut().push(slot);
+            let before = tries(&hdr);
+            hdr.0.set(Some(2.0));
+            rest(&mut h);
+            for _ in 0..6 {
+                pass(&mut h, 1.2);
+            }
+            assert_eq!(tries(&hdr), before + 4, "slot {slot}");
+            assert!(!draws(&h, tex) && lost(&h), "slot {slot}");
+
+            // HDR clicked again: tried again
+            hdr.2.borrow_mut().clear();
+            request(&mut h, "ui.clickWidget", json!({"id": "button:exportTabHdr-1"}));
+            rest(&mut h);
+            assert!(draws(&h, tex) && !lost(&h), "slot {slot}: {:?}", h.painted_text());
+            assert_eq!(renders(&h), rendered, "slot {slot}");
+        }
+    }
+
+    #[test]
+    fn texels_the_output_refuses_go_up_as_floats() {
+        let (mut h, hdr) = hdr_module(hdr_file(204));
+        hdr.4.set(true);
+        hdr.0.set(Some(3.0));
+        rest(&mut h);
+        assert!(draws(&h, egui::TextureId::User(904)), "HDR, not SDR without a word");
+    }
+
+    #[test]
+    fn the_preview_mode_command_changes_only_its_target() {
+        let (mut h, _) = hdr_module(hdr_file(204));
+        // (the dialog's HDR, the tab's HDR)
+        let state = |h: &Headless| (h.app.ui.export_preview_hdr, !h.app.export_tab_sdr);
+        let run = |h: &mut Headless, p: serde_json::Value| h.app.run("export.previewMode", p);
+        assert_eq!(state(&h), (false, true), "the dialog starts with SDR, the tab with HDR");
+        for (params, after) in [
+            (json!({"target": "tab", "hdr": false}), (false, false)),
+            (json!({"target": "tab"}), (false, true)),
+            (json!({}), (true, true)),
+            (json!({"target": "dialog", "hdr": false}), (false, true)),
+            (json!({"hdr": true}), (true, true)),
+        ] {
+            run(&mut h, params.clone()).unwrap();
+            assert_eq!(state(&h), after, "{params}");
+        }
+        assert!(run(&mut h, json!({"target": "web"})).is_err());
+        assert_eq!(state(&h), (true, true));
+    }
+
+    /// The Export module with an HDR screen, on a demo photo edited in HDR.
+    fn hdr_module(set: impl FnOnce(&mut Form)) -> (Headless, Hdr) {
+        let hdr = Hdr::default();
+        hdr.0.set(Some(4.0));
+        let services = crate::Services { hdr_output: Some(Box::new(hdr.clone())), ..Default::default() };
+        let mut app = LccApp::new(lcc_engine::Session::with_demo(), services);
+        app.ui.modern.enabled = false;
+        app.session.execute("develop.hdr", &json!({"enabled": true})).unwrap();
+        app.session.execute("develop.set", &json!({"control": "light.exposure", "value": 1.0})).unwrap();
+        let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
+        h.app.run("module.export", json!({})).unwrap();
+        h.settle(SETTLE);
+        h.step();
+        change(&mut h, set);
+        rest(&mut h);
+        (h, hdr)
+    }
+
+    fn rest(h: &mut Headless) {
+        for _ in 0..3 {
+            h.settle(SETTLE);
+            h.step();
+        }
+    }
+
+    fn hdr_file(px: u32) -> impl FnOnce(&mut Form) {
+        move |f| {
+            long_edge(px)(f);
+            f.opts.hdr = true;
+        }
+    }
+
+    fn draws(h: &Headless, tex: egui::TextureId) -> bool {
+        h.view.painted_shapes().iter().any(|s| matches!(s, egui::epaint::Shape::Mesh(m) if m.texture_id == tex))
+    }
+
+    #[test]
+    fn an_hdr_file_shows_hdr_first_and_switching_keeps_the_zoom_without_a_render() {
+        let (fit, zoomed) = (egui::TextureId::User(904), egui::TextureId::User(905));
+        let (mut h, hdr) = hdr_module(hdr_file(2600));
+        assert!(widget(&h, "button:exportTabHdr-1").is_some(), "the switch");
+        assert!(draws(&h, fit), "HDR first");
+        request(&mut h, "ui.key", json!({"key": "Z"}));
+        rest(&mut h);
+        assert!(draws(&h, zoomed), "the zoomed part in HDR");
+        let before = (scale(&h), widget(&h, WINDOW), h.app.export_picture.renders, h.app.export_picture.detail.renders, hdr.1.borrow().len());
+        request(&mut h, "ui.clickWidget", json!({"id": "button:exportTabHdr-0"}));
+        assert!(!draws(&h, zoomed) && !draws(&h, fit), "the SDR picture");
+        assert_eq!(before, (scale(&h), widget(&h, WINDOW), h.app.export_picture.renders, h.app.export_picture.detail.renders, hdr.1.borrow().len()));
+        request(&mut h, "ui.clickWidget", json!({"id": "button:exportTabHdr-1"}));
+        assert!(draws(&h, zoomed), "and back");
+    }
+
+    #[test]
+    fn where_hdr_cant_be_shown_a_line_says_why_and_only_sdr_is_rendered() {
+        let (mut h, hdr) = hdr_module(hdr_file(204));
+        request(&mut h, "ui.clickWidget", json!({"id": "button:exportTabHdr-0"}));
+        for (headroom, preview, why) in [(None, true, "isn't showing HDR"), (Some(4.0), false, "HDR Preview is off")] {
+            hdr.0.set(headroom);
+            h.app.ui.hdr_preview = preview;
+            // other settings, so that the picture is rendered anew
+            change(&mut h, hdr_file(if headroom.is_none() { 210 } else { 220 }));
+            rest(&mut h);
+            assert!(widget(&h, "button:exportTabHdr-0").is_none(), "no switch");
+            assert!(h.painted_text().iter().any(|t| t.contains(why)), "{why}: {:?}", h.painted_text());
+            let shown = h.app.export_picture.shown.as_ref().expect("the SDR picture");
+            assert!(shown.hdr.is_none(), "{why}");
+            let size = h.app.export_picture.shown.as_ref().map(|s| s.file.size).unwrap();
+            assert!(h.app.export_picture.real(size).expect("rendered").pic.hdr.is_none(), "{why}: no HDR render");
+        }
+        h.app.ui.hdr_preview = true;
+        rest(&mut h);
+        assert!(widget(&h, "button:exportTabHdr-1").is_some() && h.app.export_tab_sdr, "back, and the choice is kept");
+    }
+
+    #[test]
+    fn where_hdr_does_not_fit_at_full_size_sdr_stays_the_files_size() {
+        let (mut h, _) = hdr_module(hdr_file(4600));
+        let form = h.view.ctx.data(|d| d.get_temp::<Form>(form_id())).unwrap();
+        let p = h.app.session.catalog.photo(h.app.session.active().unwrap()).unwrap();
+        let opts = lcc_engine::export::ExportOptions { resize: Some(form.resize), ..form.opts.clone() };
+        // room for the SDR picture at full size, not for HDR beside it
+        h.app.export_picture.detail.limit = Some(lcc_engine::export::full_preview_bytes(p, &opts, false) + 1_000_000);
+        request(&mut h, "ui.key", json!({"key": "Z"}));
+        rest(&mut h);
+        assert_eq!(h.app.export_picture.detail.full_edge(), Some(4600), "SDR at the file's size");
+        assert!(h.painted_text().iter().any(|t| t.contains("HDR shows a 4096 px version")), "{:?}", h.painted_text());
     }
 }

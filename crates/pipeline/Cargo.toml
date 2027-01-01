@@ -19,6 +19,7 @@ lcc-inpaint = { workspace = true }
 lcc-cable = { workspace = true }
 lcc-genfill = { workspace = true }
 lcc-filters = { workspace = true }
+lcc-sysmem = { workspace = true }
 serde_json = { workspace = true }
 rayon = { workspace = true }
 serde = { workspace = true }
