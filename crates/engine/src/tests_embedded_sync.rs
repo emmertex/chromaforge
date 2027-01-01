@@ -548,6 +548,35 @@ fn hostile_parameters_are_refused_and_scopes_name_their_photos() {
     assert_eq!(r["photos"].as_array().map(Vec::len), Some(n.min(crate::embedded_sync::MAX_ROWS)));
 }
 
+/// A result lists 500 photos one by one and says when there were more. The counts, and the ids a confirm sends back,
+/// cover them all.
+#[test]
+fn a_result_lists_500_photos_and_says_when_there_are_more() {
+    let (src, _file, mut s, id) = imported("rows", Some(&packet(1, "One")), None);
+    let first = s.catalog.photo(id).unwrap().clone();
+    let mut have = 1u64;
+    for (total, truncated) in [(500u64, false), (501, true)] {
+        // (photos whose files are not there)
+        while have < total {
+            let mut p = (*first).clone();
+            p.id = PhotoId(id.0 + have);
+            p.source = Source::File { path: src.join(format!("{have}.jpg")).to_string_lossy().into_owned() };
+            s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+            have += 1;
+        }
+        let all = json!({"scope": "all"});
+        let checked = s.execute("photo.checkEmbeddedMetadata", &all).unwrap();
+        let status = s.execute("photo.embeddedMetadataStatus", &all).unwrap();
+        for r in [&checked, &status] {
+            assert_eq!((r["photos"].as_array().map(Vec::len), r["truncated"].as_bool()), (Some(500), Some(truncated)), "{total}");
+            let counted: u64 = r["counts"].as_object().unwrap().values().filter_map(Value::as_u64).sum();
+            assert_eq!(counted, total);
+        }
+        assert_eq!((checked["total"].as_u64(), checked["done"].as_u64()), (Some(total), Some(total)));
+        assert_eq!(checked["ids"].as_array().map(Vec::len), usize::try_from(total).ok());
+    }
+}
+
 #[test]
 fn the_baseline_survives_reopen() {
     let src = temp_dir("emb-reopen-src");
@@ -2487,6 +2516,30 @@ fn a_large_library_is_stamped_in_parts() {
     settle(&mut s);
     assert_eq!(stamped(&s), 1201);
     assert_eq!(s.execute("photo.embeddedMetadataPump", &json!({})).unwrap(), json!({"running": false}));
+}
+
+/// Each call goes on where the last one ended, whether that was for the photos it looked at or for those it stamped.
+#[test]
+fn a_walk_in_parts_stamps_every_photo() {
+    // (what one call looks at and stamps at most, and the photos that have a baseline after each call)
+    for (limits, after) in [((2, 9), &[2, 3][..]), ((9, 1), &[1, 2, 3][..])] {
+        let (src, _file, mut s, id) = imported("walk-parts", Some(&packet(1, "One")), None);
+        let first = s.catalog.photo(id).unwrap().clone();
+        for n in 1..=2u64 {
+            let mut p = (*first).clone();
+            p.id = PhotoId(id.0 + n);
+            p.source = Source::File { path: src.join(format!("{n}.jpg")).to_string_lossy().into_owned() };
+            s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        }
+        let stamped = |s: &Session| s.catalog.photos().filter(|p| p.embedded.is_some()).count();
+        s.execute("library.toggleWriteMetadataOnClose", &json!({})).unwrap();
+        crate::embedded_sync::STAMP_LIMITS.with(|c| c.set(Some(limits)));
+        for (call, want) in after.iter().enumerate() {
+            let r = s.execute("photo.embeddedMetadataPump", &json!({})).unwrap();
+            assert_eq!((stamped(&s), r["stamping"] == true), (*want, call + 1 < after.len()), "{limits:?}, call {call}: {r}");
+        }
+        crate::embedded_sync::STAMP_LIMITS.with(|c| c.set(None));
+    }
 }
 
 /// A photo whose check found a difference, or no file, has no baseline for it: its later edits wait all the same.

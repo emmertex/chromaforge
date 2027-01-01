@@ -2173,6 +2173,20 @@ pub fn run(s: &mut Session, command: &'static str, mode: Mode, p: &Value) -> Res
 const WALK: usize = 20_000;
 const STAMPS: usize = 500;
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`WALK`] and [`STAMPS`] for the calls of this thread.
+    pub(crate) static STAMP_LIMITS: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
+}
+
+fn stamp_limits() -> (usize, usize) {
+    #[cfg(test)]
+    if let Some(limits) = STAMP_LIMITS.with(std::cell::Cell::get) {
+        return limits;
+    }
+    (WALK, STAMPS)
+}
+
 /// Whether edits to photos that were never checked are kept track of, so that they wait to be written: while pending
 /// changes are to be written when quitting, and always where there are files but no quit that could write them, as the
 /// option is not offered there and Write Pending Metadata Now has to find them all the same.
@@ -2258,8 +2272,9 @@ fn stamp_some(s: &mut Session) -> bool {
     let mut next = None;
     let mut walked = 0usize;
     let mut ops = Vec::new();
+    let (most_walked, most_stamped) = stamp_limits();
     for p in s.catalog.photos_from(PhotoId(from)) {
-        if walked >= WALK || ops.len() >= STAMPS {
+        if walked >= most_walked || ops.len() >= most_stamped {
             next = Some(p.id.0);
             break;
         }
@@ -2455,6 +2470,36 @@ mod tests {
         let refused = write("a caption the write would take away").err().unwrap();
         assert_eq!((refused.problem, refused.standing), (Some(EmbeddedProblem::Held), true), "{}", refused.why);
         assert_eq!(refused.why, format!("{} caption", reasons::ALSO_CHANGES));
+    }
+
+    /// A property the packet's writer puts in for a category is one the category owns: any other would be merged into
+    /// the original and never be taken out again.
+    #[test]
+    fn what_a_category_puts_into_a_packet_is_what_it_owns() {
+        let mut p = photo();
+        p.rating = 3;
+        p.flag = Flag::Pick;
+        p.label = Some(lcc_catalog::ColorLabel::Red);
+        p.meta.title = "Title".into();
+        p.meta.caption = "Caption".into();
+        p.meta.creator = "Ada".into();
+        p.meta.copyright = "(c) Ada".into();
+        p.meta.copyright_status = lcc_catalog::CopyrightStatus::Copyrighted;
+        p.meta.keywords = vec!["Animals|Dog".into()];
+        p.meta.gps = Some((51.5, -0.125));
+        let rect = lcc_meta::Rect { x0: 0.1, y0: 0.1, x1: 0.4, y1: 0.5 };
+        p.meta.regions = vec![lcc_meta::Region { rect, kind: lcc_meta::RegionKind::Face, name: Some("Ada".into()), description: None }];
+        let stated = |wanted: u16, stars: bool| -> Vec<String> {
+            let packet = fresh_packet(&p, &LabelNames::default(), wanted, stars);
+            lcc_meta::parse_xmp(&packet).unwrap().values.into_keys().collect()
+        };
+        assert_eq!(stated(0, false), Vec::<String>::new(), "nothing comes with every packet");
+        assert_eq!(stated(0, true), ["xmp:Rating"]);
+        for (c, owned) in OWNED.iter().enumerate() {
+            let names = stated(bit(c), false);
+            assert!(!names.is_empty(), "{}: the fixture states nothing", EMBEDDED_CATEGORIES[c]);
+            assert!(names.iter().all(|name| owned.contains(&name.as_str())), "{}: {names:?}", EMBEDDED_CATEGORIES[c]);
+        }
     }
 
     /// Whoever took a permit back does not wait for a new file, so none may be begun.
