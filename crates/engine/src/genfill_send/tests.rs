@@ -495,6 +495,53 @@ fn a_fal_request_that_completed_with_an_error_is_not_kept() {
 
 /// One filtered picture of a batch takes none of the others with it (the first and last place too).
 #[test]
+fn a_fal_result_that_is_refused_for_good_is_not_kept() {
+    let (mut s, mock, dir) = session("fal-refused", 1);
+    set_up(&mut s, "fal", KEY);
+    mock.refuse_result_next(422);
+    let e = generate(&mut s, json!({"provider": "fal"})).unwrap_err();
+    assert!(!e.contains("without paying again"), "{e}");
+    generate(&mut s, json!({"provider": "fal"})).unwrap();
+    assert_eq!(posts(&mock), 2);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Corrected for the lens since, the stroke is on other pixels of the file: what was made for the old ones is not put there.
+#[test]
+fn a_kept_area_is_not_fetched_for_another_frame() {
+    let (mut s, mock, dir) = session("reframed", 1);
+    set_up(&mut s, "bfl", KEY);
+    let photo = s.active().unwrap();
+    mock.drop_next("/v1/get_result", 3);
+    generate(&mut s, json!({"provider": "bfl"})).unwrap_err();
+    let mut d = (*s.develop_of(photo).unwrap()).clone();
+    d.optics.distortion = 40.0;
+    s.set_develop(photo, d, "test").unwrap();
+    generate(&mut s, json!({"provider": "bfl"})).unwrap();
+    assert_eq!(posts(&mock), 2);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn what_is_owed_outlives_opening_another_catalog() {
+    let (mut s, mock, dir) = session("switched", 1);
+    set_up(&mut s, "bfl", KEY);
+    s.genfill.background = true;
+    mock.drop_next("/v1/get_result", 3);
+    generate(&mut s, json!({"provider": "bfl"})).unwrap();
+    poll_until(&mut s, "never sent", |s| {
+        assert!(s.genfill_poll().is_none());
+        posts(&mock) == 1
+    });
+    s.library_generation += 1;
+    finish(&mut s).unwrap_err();
+    s.genfill.background = false;
+    generate(&mut s, json!({"provider": "bfl"})).unwrap();
+    assert_eq!(posts(&mock), 1, "fetched, not bought again");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn a_filtered_picture_leaves_the_rest_of_its_batch() {
     for place in [0, 1, 3] {
         let (mut s, mock, dir) = session("flag", 1);
@@ -535,10 +582,12 @@ fn an_unreadable_picture_of_a_batch_is_fetched_again_and_the_rest_kept() {
     assert!(e.contains("without paying again"), "{e}");
     let filled = |s: &Session| s.develop_of(photo).unwrap().spots[0].generated.clone().unwrap();
     assert_eq!(filled(&s).variants, 3);
+    let first = filled(&s).id;
     let retry = s.genfill_retry().expect("the area is short of what was asked");
     testing::send(&mut s, retry).unwrap();
     finish(&mut s).unwrap();
     assert_eq!((posts(&mock), filled(&s).variants), (1, 4));
+    assert_ne!(filled(&s).id, first, "the pictures already on the photo keep their files");
     assert!(s.genfill.resumes.is_empty());
     let _ = std::fs::remove_dir_all(dir);
 }

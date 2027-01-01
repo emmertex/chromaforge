@@ -111,7 +111,6 @@ impl BuildInput {
             variations: self.n,
             id: id.to_string(),
             accepted: accepted.clone(),
-            at: web_time::Instant::now(),
         }
     }
 }
@@ -128,6 +127,8 @@ struct AreaItem {
     base: Rgb32f,
     /// The generation's id: the name of its files.
     id: String,
+    /// What a kept request of this area must have been made for.
+    of: ResumeOf,
     accepted: Arc<Accepted>,
 }
 
@@ -261,7 +262,8 @@ pub(crate) fn build(input: BuildInput, cancel: &AtomicBool) -> Result<SendPlan, 
                 }
             };
             // what a service accepted before a failure is fetched, not sent (and paid for) again
-            let again = kept.iter().rposition(|r| r.of == ResumeOf::Area(*stroke)).map(|i| kept.remove(i));
+            let of = ResumeOf::Area { stroke: *stroke, file: input.file, rect: plan.rect, crop: plan.tile.crop, sent: plan.tile.send };
+            let again = kept.iter().rposition(|r| r.of == of).map(|i| kept.remove(i));
             let (id, accepted) = match &again {
                 Some(r) => (r.id.clone(), r.accepted.clone()),
                 None => (genfill::new_id(input.wanted.photo.0), Arc::new(Accepted::default())),
@@ -294,7 +296,7 @@ pub(crate) fn build(input: BuildInput, cancel: &AtomicBool) -> Result<SendPlan, 
                 seed: u64::from_str_radix(&id, 16).unwrap_or(1),
             };
             let base = area_of(src, plan.rect)?;
-            items.push(AreaItem { index: *index, stroke: *stroke, spot: spot.clone(), plan, request, neutral, base, id, accepted });
+            items.push(AreaItem { index: *index, stroke: *stroke, spot: spot.clone(), plan, request, neutral, base, id, of, accepted });
         }
         if items.is_empty() {
             return Err("the spot has no area".into());
@@ -574,8 +576,11 @@ fn run_areas(job: &Arc<Job>, plan: &SendPlan, cache: &PatchCache, may_post: &dyn
         // (kept for a retry only where the service accepted something that has not arrived: all of an area's
         // results, or some of them)
         let short = error.is_some() && item.accepted.len() > out.images.len();
-        let resume = (!item.accepted.is_empty() && (outcome.is_err() || short || out.owed))
-            .then(|| input.owed(ResumeOf::Area(item.stroke), &item.id, &item.accepted));
+        let resume = (!item.accepted.is_empty() && (outcome.is_err() || short || out.owed)).then(|| {
+            // (files already written keep their pictures: where fetching again would move them, it is a new generation)
+            let id = if outcome.is_ok() && out.moved { genfill::new_id(input.wanted.photo.0) } else { item.id.clone() };
+            input.owed(item.of, &id, &item.accepted)
+        });
         lock(&job.run.done).push_back(AreaDone { index: item.index, stroke: item.stroke, spot: item.spot.clone(), outcome, resume });
         done += lcc_genfill::cloud::requests_for(input.provider, input.n, input.intent == Intent::Erase);
         progress(done.min(total), total);
@@ -1100,16 +1105,21 @@ impl Session {
         loop {
             let Some(done) = lock(&job.run.done).pop_front() else { return };
             let same_library = job.run.library == self.library_generation;
+            // (kept whichever catalog is open: a request is tied to its photo's file, and was paid for)
+            if let Ok(g) = &done.outcome {
+                self.genfill.drop_resume(&g.fill.id);
+            }
+            let owed = done.resume.is_some();
+            if let Some(r) = done.resume {
+                self.genfill.keep_resume(r);
+            }
             match done.outcome {
                 Ok(mut g) if same_library => match self.genfill_apply(job.photo, done.index, done.stroke, &done.spot, &g.fill) {
                     Ok(note) => {
                         g.warnings.extend(note);
-                        if let Some(r) = done.resume {
+                        if owed {
                             // part of it arrived: the rest is fetched by a retry
-                            self.genfill.keep_resume(r);
                             lock(&job.run.failed).push((done.index, done.stroke, format!("{}. {FETCHABLE}", g.warnings.join("; "))));
-                        } else {
-                            self.genfill.drop_resume(&g.fill.id);
                         }
                         lock(&job.run.applied).push(g);
                     }
@@ -1122,8 +1132,7 @@ impl Session {
                     "another catalog was opened: the fill is saved in the one it was made for".into(),
                 )),
                 Err(e) => {
-                    if same_library && let Some(r) = done.resume {
-                        self.genfill.keep_resume(r);
+                    if owed {
                         job.run.fetchable.store(true, Ordering::Relaxed);
                     }
                     lock(&job.run.failed).push((done.index, done.stroke, e));

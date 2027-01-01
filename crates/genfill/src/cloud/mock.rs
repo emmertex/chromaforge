@@ -72,9 +72,21 @@ struct State {
     spoiled: Mutex<Vec<usize>>,
     /// Statuses the next BFL jobs to be polled end with, and the jobs that did.
     ends: Mutex<(Vec<String>, HashMap<String, String>)>,
+    /// Result statuses still to give out, and the ones given, by job.
+    refusals: Mutex<(Vec<u16>, HashMap<String, u16>)>,
 }
 
 impl State {
+    /// The status job `id`'s result is refused with, when it is ([`MockServer::refuse_result_next`]).
+    fn refused(&self, id: &str) -> Option<u16> {
+        let mut r = self.refusals.lock().unwrap_or_else(PoisonError::into_inner);
+        if !r.1.contains_key(id) && !r.0.is_empty() {
+            let status = r.0.remove(0);
+            r.1.insert(id.to_string(), status);
+        }
+        r.1.get(id).copied()
+    }
+
     /// How job `id` ended, when it was ended ([`MockServer::end_next`]).
     fn ended(&self, id: &str) -> Option<String> {
         let mut ends = self.ends.lock().unwrap_or_else(PoisonError::into_inner);
@@ -147,6 +159,7 @@ impl MockServer {
             flagged: Mutex::new(Vec::new()),
             spoiled: Mutex::new(Vec::new()),
             ends: Default::default(),
+            refusals: Default::default(),
         });
         let st = state.clone();
         std::thread::Builder::new().name("genfill-mock".into()).spawn(move || {
@@ -197,6 +210,11 @@ impl MockServer {
     }
 
     /// Requests seen so far.
+    /// Answer reads of the next fal job's result with `status`, every time.
+    pub fn refuse_result_next(&self, status: u16) {
+        self.state.refusals.lock().unwrap_or_else(PoisonError::into_inner).0.push(status);
+    }
+
     pub fn seen(&self) -> Vec<Seen> {
         self.state.seen.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
@@ -424,6 +442,10 @@ fn handle(mut s: TcpStream, st: &State) {
                         body["error"] = json!(why);
                     }
                     reply_json(&mut s, 200, &body)
+                }
+                (Some(_), false) if st.refused(&id).is_some() => {
+                    let status = st.refused(&id).unwrap_or(422);
+                    reply_json(&mut s, status, &json!({"detail": [{"msg": "this result cannot be given out"}]}))
                 }
                 (Some(pngs), false) => {
                     let spoiled = std::mem::take(&mut *st.spoiled.lock().unwrap_or_else(PoisonError::into_inner));

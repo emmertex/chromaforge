@@ -168,8 +168,9 @@ pub enum JobState {
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ResumeOf {
-    /// The area painted by this stroke.
-    Area(u64),
+    /// The area painted by this stroke, with the file it was cut from and where in it: a lens, geometry or file
+    /// change would put the result on other pixels.
+    Area { stroke: u64, file: u64, rect: [usize; 4], crop: [usize; 4], sent: (usize, usize) },
     /// Fill Edges: the file the upload was cut from and the area filled, which another crop would change.
     Edges { file: u64, rect: [u64; 4] },
 }
@@ -187,7 +188,6 @@ pub struct Resume {
     pub variations: u32,
     pub id: String,
     pub accepted: Arc<lcc_genfill::cloud::Accepted>,
-    pub at: web_time::Instant,
 }
 
 /// How long a service keeps a result to fetch (Black Forest Labs: 10 minutes): a Retry later sends a new request.
@@ -258,9 +258,13 @@ fn read_consent(p: &Path, max: u64) -> Option<ConsentFile> {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl GenfillState {
-    /// Keep (or renew) what one generation can fetch. Only those too old to fetch make way.
+    /// Keep what one generation can fetch. Only one with nothing left to fetch, and no send under way that could
+    /// still give it something, makes way.
     pub(crate) fn keep_resume(&mut self, r: Resume) {
-        self.resumes.retain(|k| k.id != r.id && k.at.elapsed() < RESUME_FOR);
+        self.resumes.retain(|k| {
+            k.accepted.drop_older(RESUME_FOR);
+            k.id != r.id && (!k.accepted.is_empty() || Arc::strong_count(&k.accepted) > 1)
+        });
         self.resumes.push(r);
     }
 
@@ -281,7 +285,10 @@ impl GenfillState {
         self.resumes
             .iter()
             .filter(|r| r.photo == photo && r.provider == provider && r.prompt == prompt && r.intent == intent && r.variations == variations)
-            .filter(|r| r.at.elapsed() < RESUME_FOR && !r.accepted.is_empty())
+            .filter(|r| {
+                r.accepted.drop_older(RESUME_FOR);
+                !r.accepted.is_empty()
+            })
             .cloned()
             .collect()
     }

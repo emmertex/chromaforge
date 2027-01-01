@@ -551,22 +551,28 @@ pub struct Control<'a> {
 /// place in the generation (a variation); addresses are where to fetch the result (`{"polling"}`
 /// BFL, `{"status", "response"}` fal). OpenAI answers at once and has none.
 #[derive(Debug, Default)]
-pub struct Accepted(Mutex<Vec<(Provider, u32, Value)>>);
+pub struct Accepted(Mutex<Vec<(Provider, u32, Value, Instant)>>);
 
 impl Accepted {
     fn get(&self, p: Provider, slot: u32) -> Option<Value> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).iter().find(|(q, s, _)| *q == p && *s == slot).map(|(_, _, v)| v.clone())
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).iter().find(|(q, s, ..)| *q == p && *s == slot).map(|(_, _, v, _)| v.clone())
     }
 
     fn put(&self, p: Provider, slot: u32, v: Value) {
         let mut l = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        l.retain(|(q, s, _)| !(*q == p && *s == slot));
-        l.push((p, slot, v));
+        l.retain(|(q, s, ..)| !(*q == p && *s == slot));
+        l.push((p, slot, v, Instant::now()));
     }
 
     /// The service says that job is over (moderated, failed, filtered whole): there is nothing to fetch.
     fn forget(&self, p: Provider, slot: u32) {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).retain(|(q, s, _)| !(*q == p && *s == slot));
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).retain(|(q, s, ..)| !(*q == p && *s == slot));
+    }
+
+    /// Drop the jobs accepted `age` or longer ago: the service no longer has their results. A job's age counts from
+    /// when it was accepted, however often it was asked for since.
+    pub fn drop_older(&self, age: Duration) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).retain(|(.., at)| at.elapsed() < age);
     }
 
     /// Accepted generations awaiting results.
@@ -909,6 +915,8 @@ pub struct Outcome {
     pub error: Option<GenError>,
     /// A picture of a batch the service made did not arrive: asking for the same request again fetches it.
     pub owed: bool,
+    /// A picture arrived after one that did not: fetching the batch again puts the pictures in other places.
+    pub moved: bool,
 }
 
 impl Outcome {
@@ -952,10 +960,11 @@ pub fn post_generation(p: Provider, key: &str, at: &Endpoint, r: &Request, ctl: 
     let started = Instant::now();
     let mut out = Vec::new();
     let mut owed = false;
+    let mut moved = false;
     let done = match p {
         Provider::OpenAi => openai(key, at, r, n, ctl, post, &mut out),
         Provider::Bfl => (0..n).try_for_each(|i| bfl(key, at, r, i, ctl, started, post).map(|image| out.push(image))),
-        Provider::Fal => fal(key, at, r, n, ctl, started, post, &mut out, &mut owed),
+        Provider::Fal => fal(key, at, r, n, ctl, started, post, &mut out, &mut owed, &mut moved),
         Provider::Local => local(r, ctl).map(|images| out.extend(images)),
     };
     let error = done.err().map(|e| match e {
@@ -970,7 +979,7 @@ pub fn post_generation(p: Provider, key: &str, at: &Endpoint, r: &Request, ctl: 
         GenError::Provider(t) => GenError::Provider(redact(&t, key)),
         e => e,
     });
-    Outcome { images: out, error, owed }
+    Outcome { images: out, error, owed, moved }
 }
 
 /// [`post_generation`] with the default models and nothing held back, for the tests of the requests themselves.
@@ -1083,8 +1092,14 @@ fn openai_with(
 }
 
 /// Poll `url` (with `headers`) until `done` says the reply holds the result, at most until the deadline.
+/// Whether a read answered with `status` and `e` says the job is over: asking again would only be told the same.
+fn job_over(status: u16, e: &GenError) -> bool {
+    matches!(e, GenError::Refused(_)) || matches!(status, 410 | 422)
+}
+
 fn poll(
     p: Provider,
+    slot: u32,
     url: &Url,
     headers: &[(&str, String)],
     ctl: &Control,
@@ -1100,7 +1115,12 @@ fn poll(
             return Err(GenError::Network("the provider took too long".into()));
         }
         let (status, reply) = call("GET", url, headers, None, ctl)?;
-        check_status(p, status, &reply)?;
+        if let Err(e) = check_status(p, status, &reply) {
+            if job_over(status, &e) {
+                ctl.forget(p, slot);
+            }
+            return Err(e);
+        }
         let v = json_body(&reply)?;
         if done(&v)? {
             return Ok(v);
@@ -1166,7 +1186,7 @@ fn bfl(key: &str, at: &Endpoint, r: &Request, i: u32, ctl: &Control, started: In
         }
     };
     let polling = at.follow(Provider::Bfl, &polling)?;
-    let res = poll(Provider::Bfl, &polling, &headers[..1], ctl, started, |v| match v.get("status").and_then(Value::as_str).unwrap_or_default() {
+    let res = poll(Provider::Bfl, i, &polling, &headers[..1], ctl, started, |v| match v.get("status").and_then(Value::as_str).unwrap_or_default() {
         "Ready" => Ok(true),
         "Pending" | "Reasoning" | "Generating" | "Queued" | "Task not found" => Ok(false),
         s if s.contains("Moderated") => {
@@ -1194,6 +1214,7 @@ fn fal(
     post: &Posting,
     out: &mut Vec<Image>,
     owed: &mut bool,
+    moved: &mut bool,
 ) -> Result<(), GenError> {
     let (image, mask) = pngs(Provider::Fal, r)?;
     let erase = r.intent == Intent::Erase;
@@ -1204,7 +1225,7 @@ fn fal(
         ("Accept", "application/json".to_string()),
         ("X-Fal-Store-IO", "0".to_string()),
     ];
-    let one = |slot: u32, model: &str, body: Value, asked: u32, out: &mut Vec<Image>, owed: &mut bool| -> Result<(), GenError> {
+    let one = |slot: u32, model: &str, body: Value, asked: u32, out: &mut Vec<Image>, owed: &mut bool, moved: &mut bool| -> Result<(), GenError> {
         let addresses =
             |v: &Value| -> Option<(String, String)> { Some((v.get("status")?.as_str()?.to_string(), v.get("response")?.as_str()?.to_string())) };
         // reuse an accepted generation instead of paying twice
@@ -1244,7 +1265,7 @@ fn fal(
             }
         };
         let (su, ru) = (at.follow(Provider::Fal, &status_url)?, at.follow(Provider::Fal, &response_url)?);
-        poll(Provider::Fal, &su, &headers[..1], ctl, started, |v| match v.get("status").and_then(Value::as_str).unwrap_or_default() {
+        poll(Provider::Fal, slot, &su, &headers[..1], ctl, started, |v| match v.get("status").and_then(Value::as_str).unwrap_or_default() {
             // (a failed request is completed too, and says so)
             "COMPLETED" if v.get("error").is_some_and(|e| !e.is_null()) => {
                 ctl.forget(Provider::Fal, slot);
@@ -1255,7 +1276,12 @@ fn fal(
             s => Err(GenError::Provider(format!("status {s}"))),
         })?;
         let (status, reply) = call("GET", &ru, &headers[..1], None, ctl)?;
-        check_status(Provider::Fal, status, &reply)?;
+        if let Err(e) = check_status(Provider::Fal, status, &reply) {
+            if job_over(status, &e) {
+                ctl.forget(Provider::Fal, slot);
+            }
+            return Err(e);
+        }
         let v = json_body(&reply)?;
         // each picture stands for itself: one filtered or unreadable one takes none of the others with it
         let asked = asked as usize;
@@ -1280,7 +1306,10 @@ fn fal(
                 continue;
             };
             match fetch_image(Provider::Fal, at, url, ctl) {
-                Ok(image) => out.push(image),
+                Ok(image) => {
+                    *moved |= unfetched.is_some();
+                    out.push(image);
+                }
                 Err(e) => {
                     unfetched.get_or_insert(e);
                 }
@@ -1305,7 +1334,7 @@ fn fal(
     if erase {
         for slot in 0..n {
             let body = json!({"image_url": img_uri, "mask_url": mask_uri, "model": "best_quality", "mask_expansion": 4});
-            one(slot, FAL.remove_model, body, 1, out, owed)?;
+            one(slot, FAL.remove_model, body, 1, out, owed, moved)?;
         }
         Ok(())
     } else {
@@ -1316,6 +1345,7 @@ fn fal(
             n.min(FAL.per_request),
             out,
             owed,
+            moved,
         )
     }
 }

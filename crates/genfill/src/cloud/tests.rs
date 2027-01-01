@@ -304,3 +304,13 @@ fn a_retired_name_says_so_and_an_unknown_one_does_not() {
         assert_eq!(Provider::parse(p.info().id), Ok(p));
     }
 }
+
+#[test]
+fn an_accepted_job_goes_when_it_is_as_old_as_the_service_keeps_it() {
+    let a = Accepted::default();
+    a.put(Provider::Bfl, 0, serde_json::json!({"polling": "x"}));
+    a.drop_older(std::time::Duration::MAX);
+    assert_eq!(a.len(), 1);
+    a.drop_older(std::time::Duration::ZERO);
+    assert!(a.is_empty());
+}
