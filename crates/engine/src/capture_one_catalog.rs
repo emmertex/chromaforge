@@ -1526,7 +1526,11 @@ mod tests {
             &db,
             sqlite(&[
                 ("ZPATHLOCATION", vec![json!({"Z_PK": 1, "ZISRELATIVE": 1, "ZRELATIVEPATH": "./Originals"})]),
-                ("ZIMAGE", vec![json!({"Z_PK": 1, "ZIMAGEFILENAME": "a.NEF", "ZIMAGELOCATION": 1, "ZWIDTH": 6000, "ZHEIGHT": 4000})]),
+                (
+                    "ZIMAGE",
+                    vec![json!({"Z_PK": 1, "ZIMAGEFILENAME": "a.NEF", "ZIMAGELOCATION": 1, "ZWIDTH": 6000, "ZHEIGHT": 4000,
+                    "ZCAMERA_MAKE": "Canon", "ZCAMERA_MODEL": "Canon EOS R5"})],
+                ),
                 (
                     "ZVARIANT",
                     vec![json!({"Z_PK": 7, "ZIMAGE": 1, "ZVARIANTUUID": "a"}), json!({"Z_PK": 8, "ZIMAGE": 1, "ZINDEX": 1, "ZVARIANTUUID": "a2"})],
@@ -1555,7 +1559,7 @@ mod tests {
                     content_hash: Some("a".into()),
                     captured: Some("2001-02-03T04:05:06".into()),
                     as_shot_wb: Some((4200.0, 20.0)),
-                    meta: lcc_catalog::Meta { aperture: Some(2.8), focal_mm: Some(50.0), ..Default::default() },
+                    meta: lcc_catalog::Meta { camera: "Canon EOS R5".into(), aperture: Some(2.8), focal_mm: Some(50.0), ..Default::default() },
                     ..Default::default()
                 })
             }));
@@ -1571,6 +1575,7 @@ mod tests {
         let (command, desktop) = (run(false), run(true));
         assert_eq!(command.len(), 2);
         assert_eq!(desktop, command);
+        assert_ne!(desktop[0].4, desktop[1].4, "the first variant has a white balance of its own: {desktop:?}");
         assert!(
             desktop.iter().all(|p| p.1.as_deref() == Some("2001-02-03T04:05:06") && p.2 == Some(2.8) && p.3 == Some((4200.0, 20.0))),
             "{desktop:?}"
