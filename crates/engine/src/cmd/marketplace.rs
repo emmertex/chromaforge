@@ -17,7 +17,7 @@ use lcc_plugins::marketplace::{Entry, Kind, MAX_INDEX_BYTES, Store, Tier, Waitin
 use lcc_plugins::{Manager, SignerAnswer};
 use serde_json::{Value, json};
 
-use super::plugins::{Loaded, install_module, manager, signer_answer};
+use super::plugins::{Loaded, install_module, manager, signed_as_pinned, signer_answer};
 use super::{CommandSpec, always, bad, bool_or, cmd, str_param};
 use crate::{Result, Session};
 use lcc_plugins::updates::Offer;
@@ -374,25 +374,19 @@ pub struct InstallAs {
     pub any_signer: bool,
 }
 
-/// The author signature of plug-in module `bytes`, and whether it is what's pinned for `id`.
-fn signer_state(bytes: &[u8], id: &str) -> std::result::Result<(lcc_plugins::Signature, bool, Option<String>), String> {
+/// The author signature of plug-in module `bytes`, and the pin of `id` (`None`: not installed).
+fn signer_state(bytes: &[u8], id: &str) -> std::result::Result<(lcc_plugins::Signature, Option<lcc_plugins::Pin>), String> {
     let inspected = lcc_plugins::Plugin::inspect(bytes, lcc_plugins::Limits::default(), false).map_err(|e| e.to_string())?;
-    let g = manager();
-    let pin = g.as_ref().and_then(|m| m.pin(id));
-    let matches = match &pin {
-        None | Some(lcc_plugins::Pin::None) => true,
-        Some(lcc_plugins::Pin::Key(k)) => inspected.signature.signer() == Some(*k),
-        Some(lcc_plugins::Pin::Unreadable(_)) => false,
-    };
-    let pinned = pin.and_then(|p| p.signer()).map(|s| s.fingerprint());
-    Ok((inspected.signature, matches, pinned))
+    let pin = manager().as_ref().and_then(|m| m.pin(id));
+    Ok((inspected.signature, pin))
 }
 
 /// Installs a downloaded module (the second half of an install or update), as `plugin.install`
 /// does: nothing is granted, and only the user's own click (`how.by_user`) keeps what they allowed
 /// across a change of code. The file must be the plug-in,
 /// kind and version its entry names. → `{installed: true, plugin, from: the version replaced |
-/// null}`, or, when the file isn't signed by the key pinned for the installed plug-in and `how`
+/// null}`, or, when the file isn't signed as the installed plug-in is ([`signed_as_pinned`]; the
+/// user's own click also takes a signed file over an unsigned one) and `how`
 /// doesn't say yes, `{installed: false, needs: "signer", reason, signer, pinned}` with nothing
 /// installed. With `how.auto`, an update that asks for anything the installed version didn't, or
 /// isn't signed as it is, is an error (the automatic pass leaves it for the user).
@@ -415,22 +409,35 @@ pub fn install_downloaded(s: &mut Session, d: &Download, how: &InstallAs) -> Res
     let mut signer = how.signer.clone();
     let mut by_user = how.by_user;
     if !is_filter {
-        let (signature, matches, pinned) = signer_state(&d.bytes, &e.id).map_err(|e| bad(C, e))?;
+        let (signature, pin) = signer_state(&d.bytes, &e.id).map_err(|e| bad(C, e))?;
+        let matches = pin.as_ref().is_none_or(|p| signed_as_pinned(p, &signature));
+        let unsigned_before = matches!(pin, Some(lcc_plugins::Pin::None));
+        let pinned = pin.as_ref().and_then(lcc_plugins::Pin::signer).map(|s| s.fingerprint());
         if let lcc_plugins::Signature::Invalid(why) = &signature {
             return Err(bad(C, format!("the file's author signature doesn't hold up ({why}): nothing was installed")));
         }
-        if !matches && signer == SignerAnswer::None {
+        // the user's own click pins the signer of a file over an unsigned install without asking,
+        // as their own `plugin.install` does
+        let own_pick = how.by_user && !how.auto && unsigned_before;
+        if !matches && !own_pick && signer == SignerAnswer::None {
             if how.any_signer && !how.auto {
                 signer = signature.signer().map_or(SignerAnswer::Unsigned, |s| SignerAnswer::Signer(s.to_base64()));
             } else {
                 let file = signature.signer().map(|s| s.fingerprint());
-                let reason = format!(
-                    "{} {} is {}, but the installed version is signed by {}: install it only if you expect its author to have changed keys",
-                    e.name,
-                    e.version,
-                    file.as_ref().map_or("not signed".to_string(), |f| format!("signed by {f}")),
-                    pinned.as_deref().unwrap_or("a key that can't be read"),
-                );
+                let is = file.as_ref().map_or("not signed".to_string(), |f| format!("signed by {f}"));
+                let reason = if unsigned_before {
+                    format!(
+                        "{} {} is {is}, but the installed version was installed unsigned: install it only if you trust where it came from",
+                        e.name, e.version
+                    )
+                } else {
+                    format!(
+                        "{} {} is {is}, but the installed version is signed by {}: install it only if you expect its author to have changed keys",
+                        e.name,
+                        e.version,
+                        pinned.as_deref().unwrap_or("a key that can't be read"),
+                    )
+                };
                 if how.auto {
                     return Err(bad(C, reason));
                 }
@@ -439,7 +446,7 @@ pub fn install_downloaded(s: &mut Session, d: &Download, how: &InstallAs) -> Res
         }
         // the automatic pass keeps what the user allowed only for an author it can tell is the
         // same one: a file signed by the pinned key. A signed file over an unsigned install has
-        // no key to match (`matches` is true there), so it waits for the user like any other change
+        // no key to match, so it waits for the user like any other change
         if how.auto {
             by_user = matches && pinned.is_some() && signature.signer().is_some() && from.is_some();
         }

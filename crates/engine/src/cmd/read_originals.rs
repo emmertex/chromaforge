@@ -432,9 +432,13 @@ pub fn apply(s: &mut Session, results: Vec<(Unread, std::result::Result<ProbeInf
         let reach = crate::cmd::convert::Reach::Family;
         crate::cmd::convert::reload_ops(&s.catalog, item.id, &info, reach, &mut ops, &mut out.updated, &mut hashed);
     }
+    #[cfg(any(test, feature = "test-support"))]
+    let _ = lcc_catalog::fault::hit("originals.apply");
     if !ops.is_empty() {
         s.apply_system(Op::Batch { ops })?;
     }
+    #[cfg(any(test, feature = "test-support"))]
+    let _ = lcc_catalog::fault::hit("originals.applied");
     // (after the ops above: the comparison is with the photo as it is now, its file facts read)
     let mut compare = Vec::new();
     for c in sidecars {

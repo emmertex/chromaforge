@@ -110,9 +110,16 @@ async fn handle(scope: &web_sys::DedicatedWorkerGlobalScope, backend: Option<Bac
             },
             None => None,
         };
+        // (what an earlier job left out is that job's)
+        let _ = lcc_engine::pipeline::spot_memory::take_shapes_here();
         let rendered = CORE.with(|c| c.borrow_mut().render(&job, original.as_deref()))?;
+        // (a render with no memory for a spot is not the edit's picture: it is shown and not stored, and the page,
+        // which has its own memory, is told which spots)
+        let left_out = lcc_engine::pipeline::spot_memory::take_shapes_here();
+        let whole = left_out.is_empty();
+        set(&out, "spotsLeftOut", &js_sys::BigUint64Array::from(left_out.as_slice()));
         let mut stored = 0;
-        if let (Some(b), Some(key)) = (&backend, job.thumb_key())
+        if let (true, Some(b), Some(key)) = (whole, &backend, job.thumb_key())
             && let Some(jpeg) = lcc_preview::encode_jpeg(&rendered.image)
         {
             match b.write(&key, &jpeg).await {
@@ -349,12 +356,17 @@ impl Workers {
         } else {
             Err(get(&data, "err").as_string().unwrap_or_else(|| "render worker failed".into()))
         };
+        let left_out = get(&data, "spotsLeftOut").dyn_into::<js_sys::BigUint64Array>().map(|a| a.to_vec()).unwrap_or_default();
+        let spot_left_out = !left_out.is_empty();
+        lcc_engine::pipeline::spot_memory::left_out_elsewhere(b.photo.0, &left_out);
         if let Ok(r) = &rendered
             && let Some((cache, key)) = &b.cache
             && cache.generation() == b.cache_generation
             && b.namespace == g.index.namespace()
         {
-            cache.put_at(b.cache_generation, *key, Arc::new(r.image.clone()));
+            if !spot_left_out {
+                cache.put_at(b.cache_generation, *key, Arc::new(r.image.clone()));
+            }
             let hex = b.disk_key.clone().unwrap_or_else(|| key.to_string());
             let stored = get(&data, "stored").as_f64().unwrap_or(0.0) as u64;
             if get(&data, "cacheMiss").is_truthy() {

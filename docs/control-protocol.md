@@ -114,7 +114,7 @@ catalog metadata before confirming: stated fields can overwrite catalog values.
 | `ui.set` / `ui.resize` / `ui.zoomFactor` | partial state / `{width?, height?}` / `{factor}` | Defaults 1600×1000; UI scale 0.5–3. (The *command* `ui.setValue {id, value}`, run with `engine.execute`, is another thing: it moves one interface value such as `ui.brushSize`; see `command_list`) |
 | `ui.dialog.confirm` / `ui.dialog.cancel` | — | Confirm/cancel open dialog. The generative fill Send window cannot be confirmed this way: sending to a paid service needs the user's own press |
 | `ui.dropFiles` | `{paths: [...], hover?}` | Simulate OS drag hover (`dropOverlay`) or file drop |
-| `ui.screenshot` / `ui.render` | `{path?, headless?}` / `{id?, size?, path?, inline?}` | Screenshot (CPU fallback after 2 s); photo PNG to file or base64 `png` |
+| `ui.screenshot` / `ui.render` | `{path?, headless?}` / `{id?, size?, path?, inline?, written?}` | Screenshot (CPU fallback after 2 s); photo PNG to file or base64 `png`. A `written` render (the default with a `path`) fails rather than miss a healing or fill spot |
 | `activity.list` / `activity.cancel` | — / `{id}` or `{all: true}` | Inspect/cancel background tasks |
 | `app.export` | `{preset?, dir?, path?, ids?, destinationMode?, subfolder?, background?, ...}` | Sync or background (`{background: true, total}`) export |
 | `slideshow.get` / `set` / `renderSlide` | — / settings patch (`options`, `layout`, `overlays`, `backdrop`, `titles`, `playback`, `music`, `usePhotos`) / `{id? \| title?, size? \| width + height, template?, settings?, path?}` | Slideshow module settings; one slide as PNG (`docs/slideshow.md`) |

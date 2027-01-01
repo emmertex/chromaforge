@@ -353,6 +353,28 @@ fn a_job_reads_the_catalog_hands_its_two_held_writes_to_its_host_and_refuses_the
     assert_eq!(host.calls, 1);
 }
 
+/// `library.add`'s path is capped before the host gets it (32,768 bytes, as every path a call
+/// names), in a job and outside one, and the refusal doesn't echo it.
+#[test]
+fn a_library_add_path_past_the_cap_never_reaches_the_host() {
+    let add = |n: usize| format!(r#"{{"method":"library.add","params":{{"path":"/{}","from":"1"}}}}"#, "a".repeat(n - 1));
+    for job in [false, true] {
+        let run = |request: &str| {
+            let mut m = installed(&sequence(job, &[request], None), Limits::default());
+            let mut host = Host::default();
+            let reply = if job { run_job(&mut m, &mut host, &Rec::default()) } else { m.run_command("test.job", "go", &json!({}), &[], &mut host) };
+            (reply, host.calls)
+        };
+        let (reply, calls) = run(&add(32 * 1024));
+        assert!(reply.is_ok(), "{reply:?}");
+        assert_eq!(calls, 1, "exactly the cap reaches the host");
+        let (reply, calls) = run(&add(32 * 1024 + 1));
+        let e = reply.unwrap_err().to_string();
+        assert!(e.contains("more than the 32768") && e.len() < 1000, "{} bytes: {e:.200}", e.len());
+        assert_eq!(calls, 0);
+    }
+}
+
 #[test]
 fn a_continue_state_too_large_for_a_message_fails_the_job() {
     let state = "x".repeat(250);

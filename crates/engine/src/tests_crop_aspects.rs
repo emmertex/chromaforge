@@ -569,3 +569,116 @@ fn crop_ratios_and_curve_presets_share_one_name_rule() {
     // one cap for every named list
     assert_eq!(MAX_CUSTOM_ASPECTS, crate::cmd::curves::MAX_USER_PRESETS);
 }
+
+/// What the menus of the user's saved lists hold, to compare before and after a refused change.
+fn saved_lists(s: &Session) -> Value {
+    json!([
+        s.filter_presets,
+        s.mask_effects,
+        s.mask_tool_effects,
+        s.metadata_presets,
+        s.export_presets,
+        s.export_groups,
+        s.import_presets,
+        s.naming_presets,
+        s.label_sets,
+        s.keyword_sets,
+        s.keyword_set,
+        s.hold_view,
+        s.lut_profiles.iter().map(|p| &p.id).collect::<Vec<_>>(),
+    ])
+}
+
+/// Every saved list fails like the ratio list: a change prefs.json can't take is not kept in the session.
+#[test]
+fn a_change_to_any_saved_list_that_cant_be_saved_is_not_kept() {
+    use std::sync::atomic::Ordering;
+    let (mut s, files) = session_with_failing_prefs(true);
+    let dir = temp_dir("saved-lists");
+    let cube = |title: &str| {
+        let f = dir.join(format!("{title}.cube"));
+        std::fs::write(&f, format!("TITLE \"{title}\"\nLUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n")).unwrap();
+        f.to_string_lossy().into_owned()
+    };
+    for (command, params) in [
+        ("profile.import", json!({"paths": [cube("first")]})),
+        ("library.filter", json!({"rating": 4})),
+        ("filter.savePreset", json!({"name": "Best"})),
+        ("mask.add", json!({"kind": "radial"})),
+        ("mask.saveEffect", json!({"name": "Glow"})),
+        ("mask.toolEffect", json!({"tool": "radial", "name": "Glow"})),
+        ("metadata.savePreset", json!({"name": "Mine", "fields": {"creator": "Me"}})),
+        ("export.savePreset", json!({"name": "Web", "params": {"quality": 80}})),
+        ("export.addGroup", json!({"name": "Clients"})),
+        ("import.savePreset", json!({"name": "Card", "settings": {}})),
+        ("naming.savePreset", json!({"name": "Studio", "template": "{name}"})),
+        ("label.saveSet", json!({"name": "Proofing"})),
+        ("keyword.saveSet", json!({"name": "Trip", "keywords": ["sea"]})),
+    ] {
+        s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
+    }
+    let kept = saved_lists(&s);
+    files.fail.store(true, Ordering::Relaxed);
+    for (command, params) in [
+        ("filter.savePreset", json!({"name": "Second"})),
+        ("filter.deletePreset", json!({"name": "Best"})),
+        ("mask.saveEffect", json!({"name": "Second"})),
+        ("mask.updateEffect", json!({"name": "Glow", "amount": true})),
+        ("mask.renameEffect", json!({"name": "Glow", "to": "Shine"})),
+        ("mask.duplicateEffect", json!({"name": "Glow"})),
+        ("mask.deleteEffect", json!({"name": "Glow"})),
+        ("mask.favoriteEffect", json!({"name": "Glow"})),
+        ("mask.setEffectGroup", json!({"name": "Glow", "group": "Light"})),
+        ("mask.toolEffect", json!({"tool": "radial"})),
+        ("metadata.savePreset", json!({"name": "Second", "fields": {"creator": "You"}})),
+        ("metadata.renamePreset", json!({"name": "Mine", "newName": "Theirs"})),
+        ("metadata.deletePreset", json!({"name": "Mine"})),
+        ("export.savePreset", json!({"name": "Second", "params": {"quality": 60}})),
+        ("export.renamePreset", json!({"name": "Web", "newName": "Print"})),
+        ("export.deletePreset", json!({"name": "Web"})),
+        ("export.addGroup", json!({"name": "Family"})),
+        ("export.renameGroup", json!({"name": "Clients", "newName": "Friends"})),
+        ("export.movePreset", json!({"name": "Web", "group": "Clients"})),
+        ("export.deleteGroup", json!({"name": "Clients"})),
+        ("import.savePreset", json!({"name": "Second", "settings": {}})),
+        ("import.deletePreset", json!({"name": "Card"})),
+        ("naming.savePreset", json!({"name": "Second", "template": "{name}"})),
+        ("naming.deletePreset", json!({"name": "Studio"})),
+        ("label.saveSet", json!({"name": "Second"})),
+        ("label.deleteSet", json!({"name": "Proofing"})),
+        ("keyword.saveSet", json!({"name": "Second", "keywords": ["sky"]})),
+        ("keyword.deleteSet", json!({"name": "Trip"})),
+        ("library.holdView", json!({"on": true})),
+        ("profile.import", json!({"paths": [cube("second")]})),
+        ("profile.deleteImported", json!({"id": s.lut_profiles[0].id})),
+        ("mask.styleBrush", json!({"name": "Glow"})),
+    ] {
+        let e = s.execute(command, &params).expect_err(command).to_string();
+        assert!(e.contains("disk full"), "{command}: {e}");
+        assert_eq!(saved_lists(&s), kept, "{command} kept a change prefs.json doesn't hold");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An imported profile whose list entry can't be saved leaves neither its copy nor its registration behind.
+#[test]
+fn a_profile_import_that_cant_be_saved_leaves_nothing_behind() {
+    let dir = temp_dir("unsaved-profile");
+    let lib = dir.join("lib");
+    let mut s = Session::new();
+    s.open_library(&lib, false).unwrap();
+    drop(s);
+    // a prefs.json that can't be read (a folder here) is never overwritten, so every save of it fails
+    let _ = std::fs::remove_file(lib.join("prefs.json"));
+    std::fs::create_dir(lib.join("prefs.json")).unwrap();
+    let mut s = Session::new();
+    s.open_library(&lib, false).unwrap();
+    let cube = dir.join("Unsaved.cube");
+    std::fs::write(&cube, "TITLE \"lc unsaved profile\"\nLUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n").unwrap();
+    s.execute("profile.import", &json!({"paths": [cube.to_string_lossy()]})).expect_err("prefs.json can't be written");
+    assert!(s.lut_profiles.is_empty());
+    assert!(lcc_pipeline::lut::get("lut:imported-lc-unsaved-profile").is_none());
+    let left: Vec<_> = std::fs::read_dir(lib.join("Profiles")).unwrap().flatten().map(|e| e.file_name()).collect();
+    assert!(left.is_empty(), "{left:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

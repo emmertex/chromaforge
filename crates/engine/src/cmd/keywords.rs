@@ -389,6 +389,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     },
                 };
                 let set = KeywordSet { name: name.clone(), keywords };
+                let before = (s.keyword_sets.clone(), s.keyword_set.clone());
                 match renames {
                     // rename: in its place, onto a name no other set has
                     Some(at) => {
@@ -409,15 +410,15 @@ pub fn specs() -> Vec<CommandSpec> {
                     },
                 }
                 s.keyword_set = Some(name);
-                s.save_prefs()?;
+                super::save_prefs_or_undo(s, |s| (s.keyword_sets, s.keyword_set) = before)?;
                 Ok(keyword_sets_json(s))
             }
         ),
         cmd!("keyword.deleteSet", "Delete Keyword Set", [], None, "{name}", always, |s, p| {
             let name = str_param(p, "name").ok_or_else(|| bad("keyword.deleteSet", "missing `name`"))?;
-            let before = s.keyword_sets.len();
+            let before = (s.keyword_sets.clone(), s.keyword_set.clone());
             s.keyword_sets.retain(|x| !same_set(&x.name, name));
-            if s.keyword_sets.len() == before {
+            if s.keyword_sets.len() == before.0.len() {
                 if builtin(name).is_some() {
                     return Err(bad("keyword.deleteSet", format!("`{name}` comes with the app and can't be deleted")));
                 }
@@ -426,7 +427,7 @@ pub fn specs() -> Vec<CommandSpec> {
             if s.keyword_set.as_deref().is_some_and(|c| same_set(c, name)) {
                 s.keyword_set = None;
             }
-            s.save_prefs()?;
+            super::save_prefs_or_undo(s, |s| (s.keyword_sets, s.keyword_set) = before)?;
             Ok(keyword_sets_json(s))
         }),
         cmd!(

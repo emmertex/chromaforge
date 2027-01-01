@@ -153,14 +153,8 @@ fn spawn(app: &mut LccApp, kind: EnhanceKind) -> Result<PreviewTask, String> {
     Ok(PreviewTask { kind, cancel, rx })
 }
 
-fn texture(app: &LccApp, ctx: &egui::Context, name: &str, mut img: lcc_raster::Rgba8) -> egui::TextureHandle {
-    if let Some(d) = app.renderer.display()
-        && let Err(e) = d.profile.from_srgb(&mut img)
-    {
-        log::warn!("display profile: {e}");
-    }
-    let color = egui::ColorImage::from_rgba_unmultiplied([img.width, img.height], &img.as_bytes());
-    ctx.load_texture(name, color, egui::TextureOptions::NEAREST)
+fn texture(app: &LccApp, ctx: &egui::Context, name: &str, img: lcc_raster::Rgba8) -> egui::TextureHandle {
+    ctx.load_texture(name, app.renderer.display_pixels(img), egui::TextureOptions::NEAREST)
 }
 
 pub fn poll(app: &mut LccApp, ctx: &egui::Context) {

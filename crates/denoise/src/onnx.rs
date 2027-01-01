@@ -164,7 +164,10 @@ pub(crate) fn read_bytes(bytes: &[u8]) -> Result<Net, NetError> {
                 };
                 let out = node.output.first().ok_or_else(|| NetError::Invalid("Conv without an output".into()))?;
                 let (activation, out_name) = fuse_activation(out)?;
-                ids.insert(out_name, this);
+                // (a fused activation's output is a name the check above did not see)
+                if out_name.is_empty() || joins.contains_key(&out_name) || ids.insert(out_name, this).is_some() {
+                    return invalid("a layer has missing, repeated or multiple outputs");
+                }
                 ops.push(Op::Conv(Conv { src, src2, cin, cout, k: kh, weight: w.1, bias: b, activation }));
             }
             "ConvTranspose" => {
@@ -189,7 +192,9 @@ pub(crate) fn read_bytes(bytes: &[u8]) -> Result<Net, NetError> {
                 let src = lookup(node.input.first().map_or("", String::as_str))?;
                 let out = node.output.first().ok_or_else(|| NetError::Invalid("ConvTranspose without an output".into()))?;
                 let (activation, out_name) = fuse_activation(out)?;
-                ids.insert(out_name, this);
+                if out_name.is_empty() || joins.contains_key(&out_name) || ids.insert(out_name, this).is_some() {
+                    return invalid("a layer has missing, repeated or multiple outputs");
+                }
                 ops.push(Op::ConvT2(ConvT2 { src, cin, cout, weight: w.1, bias: b, activation }));
             }
             "MaxPool" => {
@@ -555,6 +560,46 @@ mod tests {
         let mut no_float = good.clone();
         no_float[at - 5..at].copy_from_slice(&[0x18, 0x80, 0x80, 0x80, 0x00]);
         assert!(matches!(read_bytes(&no_float), Err(NetError::Invalid(_))));
+    }
+
+    /// `[1, 1, 4, 4]` through a 1 × 1 convolution and a `LeakyRelu` that writes no `alpha` and whose output is `out`.
+    fn leaky_without_alpha(out: &str) -> Vec<u8> {
+        use crate::synthetic_proto::{len_field, value_info_bytes};
+        let node = |op: &str, inputs: &[&str], output: &str| {
+            let mut n = Vec::new();
+            for i in inputs {
+                len_field(1, i.as_bytes(), &mut n);
+            }
+            len_field(2, output.as_bytes(), &mut n);
+            len_field(4, op.as_bytes(), &mut n);
+            n
+        };
+        // four dimensions of 1 (field 1), float (field 2), then the name and the raw data
+        let mut weight = vec![0x08, 1, 0x08, 1, 0x08, 1, 0x08, 1, 0x10, 1];
+        len_field(8, b"w", &mut weight);
+        len_field(9, &1.0f32.to_le_bytes(), &mut weight);
+        let mut graph = Vec::new();
+        len_field(1, &node("Conv", &["data", "w"], "c"), &mut graph);
+        len_field(1, &node("LeakyRelu", &["c"], out), &mut graph);
+        len_field(5, &weight, &mut graph);
+        len_field(11, &value_info_bytes("data", 1, &[Ok(1), Ok(1), Ok(4), Ok(4)]), &mut graph);
+        len_field(12, &value_info_bytes(out, 1, &[Ok(1), Ok(1), Ok(4), Ok(4)]), &mut graph);
+        let mut model = Vec::new();
+        len_field(7, &graph, &mut model);
+        model
+    }
+
+    #[test]
+    fn a_leaky_relu_without_an_alpha_gets_the_onnx_default() {
+        let net = read_bytes(&leaky_without_alpha("y")).unwrap();
+        assert!(matches!(net.ops(), [Op::Conv(c)] if c.activation == Activation::Leaky(0.01)), "{:?}", net.ops());
+    }
+
+    #[test]
+    fn an_activation_that_rebinds_a_name_is_refused() {
+        // `data` is the network's input: the activation's output may not take its place
+        assert!(matches!(read_bytes(&leaky_without_alpha("data")), Err(NetError::Invalid(_))));
+        assert!(matches!(read_bytes(&leaky_without_alpha("")), Err(NetError::Invalid(_))));
     }
 
     #[test]

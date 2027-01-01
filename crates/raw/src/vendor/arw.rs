@@ -918,10 +918,7 @@ pub(crate) fn decode_levels(bytes: &[u8], mode: Mode, v8_levels: bool) -> Result
     };
     let black = BlackLevel { values: black.values.iter().map(|v| v * unit).collect(), ..black };
     let model = ifd0.string(t::MODEL).unwrap_or_default();
-    let mn = tiff
-        .exif()
-        .and_then(|e| e.get(t::MAKER_NOTE))
-        .and_then(|e| makernote::parse_makernote(bytes, e.offset, e.count() as u64, tiff.order, &ifd0.string(t::MAKE).unwrap_or_default()));
+    let mn = super::maker_note(bytes, &tiff);
     let body = sony_body(&ifd0.string(t::MAKE).unwrap_or_default(), &model, mn.as_ref());
     let wb = raw
         .f64s(WB_RGGB)

@@ -236,24 +236,7 @@ impl Reduced {
 fn reduce(src: &Image<[f32; 4]>, f: usize) -> Image<[f32; 4]> {
     let (w, h) = (src.width.div_ceil(f), src.height.div_ceil(f));
     let mut out = Image::<[f32; 4]>::new(w, h);
-    par_rows(&mut out.data, w, |y, row| {
-        for (x, o) in row.iter_mut().enumerate() {
-            let mut acc = [0f32; 4];
-            let mut n = 0f32;
-            for sy in y * f..((y + 1) * f).min(src.height) {
-                let line = src.data.get(sy * src.width..(sy + 1) * src.width).unwrap_or(&[]);
-                for v in line.get(x * f..((x + 1) * f).min(src.width)).unwrap_or(&[]) {
-                    for k in 0..4 {
-                        acc[k] += v[k];
-                    }
-                    n += 1.0;
-                }
-            }
-            if n > 0.0 {
-                *o = acc.map(|a| a / n);
-            }
-        }
-    });
+    crate::box_means(&mut out.data, w, (src.width, src.height), f, |i| src.data.get(i).copied());
     out
 }
 

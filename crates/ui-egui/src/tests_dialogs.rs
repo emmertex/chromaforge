@@ -286,7 +286,7 @@ pub(crate) fn window_rows() -> [(&'static str, Step, Step); 29] {
         ("Find Duplicates", |h| drop(h.app.run("library.findDuplicates", json!({})).unwrap()), |h| click(h, "button:duplicates.close")),
         ("Review Comments", |h| h.app.review_comments.open = true, |h| click(h, "review-comments:close")),
         (
-            "Import Warnings",
+            "Import Report",
             |h| h.app.import_report = Some(crate::import_report::Report { open: true, ..crate::import_report::Report::new(1, &[]) }),
             |h| click(h, "button:importWarnings.close"),
         ),
@@ -402,7 +402,7 @@ fn every_window_that_waits_over_the_app_keeps_the_keys_from_the_photos() {
         "Identity Plate Editor",
         "Find Duplicates",
         "Review Comments",
-        "Import Warnings",
+        "Import Report",
         "the camera-roll question",
         "Plug-in Manager",
         "Install Plug-in",

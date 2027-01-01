@@ -193,7 +193,7 @@ impl<W: Write> Write for Limited<W> {
     }
 }
 
-fn parent_of(path: &Path) -> &Path {
+pub(crate) fn parent_of(path: &Path) -> &Path {
     path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."))
 }
 
@@ -316,6 +316,26 @@ fn discard_temp(tmp: &Path, e: io::Error) -> io::Error {
             io::Error::new(kind, format!("{e}; a partial file is left at {} ({left})", tmp.display()))
         }
         _ => e,
+    }
+}
+
+/// Publish one of the catalog's own files: write what `fill` writes into the temp file the caller made, flush it, give
+/// it the replaced file's permissions and attributes, rename it over `dest`; the length written. Folder sync is the
+/// caller's, who says whether its failure is reported. On an `Err` the temp file is removed and `dest` is as it was.
+pub(crate) fn publish_staged(made: (PathBuf, File), dest: &Path, fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>) -> io::Result<u64> {
+    let (tmp, n) = write_temp_into(made, Some(&NoProgress), fill)?;
+    keep_mode_if_possible(&tmp, dest);
+    if let Err(e) = rename_into_place(&tmp, dest) {
+        return Err(discard_temp(&tmp, e));
+    }
+    Ok(n)
+}
+
+/// [`keep_mode`] for a file that must be saved even where the volume refuses its permissions (the catalog's own: a
+/// share that answers `chmod` with an error must not stop the library being saved).
+pub(crate) fn keep_mode_if_possible(tmp: &Path, path: &Path) {
+    if let Err(e) = keep_mode(tmp, path) {
+        log::warn!("{e}; it is saved with the default ones");
     }
 }
 
@@ -608,7 +628,7 @@ fn keep_xattrs(tmp: &Path, path: &Path) {
 fn keep_xattrs(_: &Path, _: &Path) {}
 
 /// Resolve symlink target for replacement (refuses dangling links, dirs, and non-regular files).
-fn replace_target(path: &Path) -> io::Result<PathBuf> {
+pub(crate) fn replace_target(path: &Path) -> io::Result<PathBuf> {
     match fs::symlink_metadata(path) {
         Ok(m) if m.file_type().is_symlink() => {
             let real = fs::canonicalize(path).map_err(|e| {

@@ -617,6 +617,26 @@ mod tests {
         }
     }
 
+    /// The background readers of a photo's file are refused a FIFO in its place, not left waiting for a writer.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_in_place_of_a_photo_stalls_no_background_reader() {
+        let dir = lcc_testkit::TempDir::new("lc-fifo-background");
+        let fifo = dir.join("pipe.nef");
+        if !lcc_testkit::make_fifo(&fifo) {
+            lcc_testkit::skip!(System, "mkfifo is not available");
+            return;
+        }
+        let path = fifo.to_string_lossy().into_owned();
+        let p = path.clone();
+        assert_eq!(lcc_testkit::within(20, move || file_hash(&p)).expect("file_hash"), None);
+        let p = path.clone();
+        assert!(lcc_testkit::within(20, move || crate::focus_scan::read_focus(&p).is_err()).expect("read_focus"));
+        let p = path.clone();
+        assert!(lcc_testkit::within(20, move || crate::source_colour_scan::read_file(&p).is_err()).expect("source colour"));
+        assert!(lcc_testkit::within(20, move || crate::vignetting_calibration_placement::header_info(&path).is_none()).expect("header_info"));
+    }
+
     /// A scratch folder that goes away with the test, however it ends.
     struct Scratch(std::path::PathBuf);
 

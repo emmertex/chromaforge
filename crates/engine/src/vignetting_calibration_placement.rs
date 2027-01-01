@@ -99,8 +99,8 @@ struct Planned {
 
 /// Load what the header planner ([`lcc_raw::sparse::header_plan`]) names of the raw at `path`.
 fn plan(path: &str) -> Option<Planned> {
-    let mut file = std::fs::File::open(path).ok()?;
-    let total = file.metadata().ok()?.len();
+    // (a FIFO or a device in place of a photo is refused, not waited on)
+    let (mut file, total) = lcc_readcap::open_read(std::path::Path::new(path), lcc_readcap::Follow::Links).ok()?;
     let len = usize::try_from(total).ok()?;
     if total > crate::bounded_read::MAX_MEDIA_BYTES {
         return None;

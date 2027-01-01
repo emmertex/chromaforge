@@ -215,6 +215,80 @@ fn preview_build_makes_the_thumbnail_from_the_views_source() {
     assert!(run_photo(jobs), "the thumbnail rendered from the view's decoded source");
 }
 
+// Given a spot there is no memory for, the render is shown and nothing of it is kept or counted as built: the next
+// render with room draws the spot
+#[test]
+fn a_render_that_left_a_spot_out_is_not_kept() {
+    use crate::cmd::previews::{jobs_for, run_photo};
+    use lcc_pipeline::spot_memory;
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    let mut d = (*s.develop_of(id).unwrap()).clone();
+    d.spots = vec![lcc_develop::Spot {
+        points: vec![lcc_geom::Point::new(0.43, 0.57)],
+        size: 0.05,
+        source_offset: Some(lcc_geom::Point::new(0.2, 0.0)),
+        ..Default::default()
+    }];
+    s.set_develop(id, d, "Heal").unwrap();
+    spot_memory::hold_notices_for_test();
+    let job = s.thumb_job(id, 256).unwrap();
+    let (cache, key) = job.cache.as_ref().unwrap().asking();
+
+    spot_memory::limit_for_test(Some(1));
+    let shown = job.clone().run();
+    let kept_thumb = cache.get(key);
+    let jobs = jobs_for(&mut s, id, Some(512));
+    let (view_cache, view_key) = jobs[0].view_cache.as_ref().unwrap().asking();
+    let built = run_photo(jobs);
+    let kept_view = view_cache.get(view_key);
+    spot_memory::limit_for_test(None);
+
+    assert!(shown.rendered.is_ok(), "the rest of the edit is shown");
+    assert!(kept_thumb.is_none(), "the thumbnail without the spot was kept");
+    assert!(kept_view.is_none(), "the view preview without the spot was kept");
+    assert!(!built, "previews without the spot were counted as built");
+    let name = s.catalog.photo(id).map(|p| p.file_name.clone());
+    assert!(s.take_notices().contains(&crate::notice::Notice::SpotTooLarge { photos: name }), "the notice names the photo");
+
+    assert!(job.run().rendered.is_ok());
+    assert!(cache.get(key).is_some());
+    assert!(run_photo(jobs_for(&mut s, id, Some(512))));
+    assert!(view_cache.get(view_key).is_some());
+}
+
+// Given one too large spot synced to several photos, they are rendered one after another with the notices taken in
+// between: the user is told once, not once a photo
+#[test]
+fn a_synced_spot_left_out_of_many_photos_is_announced_once() {
+    use crate::notice::Notice;
+    use lcc_pipeline::spot_memory;
+    let mut s = Session::with_demo();
+    let ids: Vec<_> = s.visible_cloned().into_iter().take(3).collect();
+    assert_eq!(ids.len(), 3);
+    let spot = lcc_develop::Spot {
+        points: vec![lcc_geom::Point::new(0.47, 0.53)],
+        size: 0.05,
+        source_offset: Some(lcc_geom::Point::new(0.2, 0.0)),
+        ..Default::default()
+    };
+    for id in &ids {
+        let mut d = (*s.develop_of(*id).unwrap()).clone();
+        d.spots = vec![spot.clone()];
+        s.set_develop(*id, d, "Heal").unwrap();
+    }
+    spot_memory::hold_notices_for_test();
+    spot_memory::limit_for_test(Some(1));
+    let mut told = Vec::new();
+    for id in &ids {
+        assert!(s.thumb_job(*id, 200).unwrap().run().rendered.is_ok());
+        told.extend(s.take_notices().into_iter().filter(|n| matches!(n, Notice::SpotTooLarge { .. })));
+    }
+    spot_memory::limit_for_test(None);
+    let first = s.catalog.photo(ids[0]).map(|p| p.file_name.clone());
+    assert_eq!(told, [Notice::SpotTooLarge { photos: first }]);
+}
+
 #[test]
 fn preview_build_of_many_photos_counts_each_once() {
     let (mut s, ids) = decoded_photos(6, 600, 400, crate::media::SourceLevel::Thumb);
