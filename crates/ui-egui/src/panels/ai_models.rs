@@ -52,8 +52,8 @@ pub fn sam3_folder_command(app: &mut LccApp, p: &serde_json::Value) -> Result<se
 
 fn sam3_folder(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     super::settings::heading_help(ui, t, "SAM 3 model folder", "sam3");
-    let current = if app.example_machine {
-        crate::example_machine::SAM3_DIR.to_string()
+    let current = if let Some(m) = &app.example_machine {
+        m.sam3_dir.clone()
     } else {
         app.session.segmenter.dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default()
     };
