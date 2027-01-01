@@ -924,6 +924,8 @@ mod tests {
     #[test]
     fn inspect_report_keeps_empty_catalog_shape() {
         let report = inspect_report(CatalogImport {
+            kind: Default::default(),
+            develop_read: false,
             source: "synthetic.lrcat".into(),
             photos: Vec::new(),
             collections: Vec::new(),

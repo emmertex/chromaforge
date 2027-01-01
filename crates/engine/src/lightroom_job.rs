@@ -46,7 +46,7 @@ fn stage_archive(archive_dir: Option<&Path>, data: &mut CatalogImport) -> crate:
     let limit_bytes = crate::lightroom_archive::archive_limit_for(dir);
     let limit = size_text(limit_bytes);
     // the warning names the program the catalog comes from
-    let program = if crate::capture_one_catalog::is_capture_one(Path::new(&data.source)) { "Capture One" } else { "Lightroom" };
+    let program = if data.kind == lightroom_catalog::CatalogKind::CaptureOne { "Capture One" } else { "Lightroom" };
     let kept = match crate::lightroom_archive::store_best_effort(dir, data, limit_bytes) {
         Ok(kept) => kept,
         Err(e) => {
@@ -435,7 +435,7 @@ fn commit_prepared_inner(s: &mut crate::Session, mut prepared: PreparedLightroom
         mode: ImportMode::Add,
         on_deleted: crate::import::OnDeleted::Skip,
         keep_sidecars: true,
-        ignore_xmp: crate::capture_one_catalog::is_capture_one(Path::new(&prepared.data.source)),
+        ignore_xmp: prepared.data.kind == lightroom_catalog::CatalogKind::CaptureOne,
         ..ImportOptions::default()
     };
     let now = prepared.now.clone();
@@ -534,6 +534,8 @@ mod tests {
 
     fn empty_data() -> CatalogImport {
         CatalogImport {
+            kind: Default::default(),
+            develop_read: false,
             source: "fixture.lrcat".into(),
             photos: Vec::new(),
             collections: Vec::new(),
@@ -571,6 +573,8 @@ mod tests {
         image.insert("fileHeight".into(), serde_json::json!(1));
         PreparedLightroom {
             data: CatalogImport {
+                kind: Default::default(),
+                develop_read: false,
                 source: "fixture.lrcat".into(),
                 photos: vec![lightroom_catalog::CatalogPhoto {
                     source_id: 1,

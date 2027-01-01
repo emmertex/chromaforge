@@ -600,6 +600,8 @@ pub fn read_with_progress(path: &Path, cancel: &AtomicBool, total: &AtomicUsize,
     }
     guard.verify().map_err(|e| e.replace("Lightroom", "Capture One"))?;
     let mut out = CatalogImport {
+        kind: crate::lightroom_catalog::CatalogKind::CaptureOne,
+        develop_read: false,
         source: db_path.to_string_lossy().into(),
         photos,
         collections: out_collections,

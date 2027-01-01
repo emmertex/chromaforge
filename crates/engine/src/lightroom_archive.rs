@@ -677,6 +677,8 @@ mod tests {
 
     fn data(source: String) -> CatalogImport {
         CatalogImport {
+            kind: Default::default(),
+            develop_read: false,
             source,
             photos: Vec::new(),
             collections: Vec::new(),
@@ -707,6 +709,8 @@ mod tests {
             capture_one: None,
         };
         CatalogImport {
+            kind: Default::default(),
+            develop_read: false,
             source: "source.lrcat".into(),
             photos: vec![photo],
             collections: vec![BTreeMap::from([("name".into(), serde_json::json!("Keepers"))])],
