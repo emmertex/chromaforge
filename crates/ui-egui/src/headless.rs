@@ -350,6 +350,10 @@ impl Headless {
         // every unit test is its own process under nextest: generate each demo photo once per build
         #[cfg(test)]
         lcc_engine::scene_disk::use_build_dir();
+        // "the photo on screen is being made" is one flag for the whole process: another test's picture would pause this
+        // app's background readers, and `settle` would wait for them for as long as such tests keep coming
+        #[cfg(test)]
+        lcc_engine::sched::dont_wait_for_other_screens();
         let (tx, rx) = std::sync::mpsc::channel();
         let mut app = app.with_control(rx);
         app.headless_host = true;
