@@ -2827,19 +2827,15 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             if app.compact() {
                 app.ui.dialog = Some(crate::export_popup::open_dialog(app));
             } else {
-                let prev = app.session.last_export.clone().unwrap_or_default();
+                let prev = crate::export_module::stored(app).cloned().unwrap_or_default();
                 let u = |k: &str, d: u64| prev.get(k).and_then(Value::as_u64).unwrap_or(d);
                 let dir = prev.get("dir").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| crate::computer::export_dir(app));
-                // stored settings: a depth the format lacks (saved before #1952) opens at the format's own
-                let mut opts = lcc_engine::export::ExportOptions::from_json(&lcc_engine::export::ExportOptions::known_keys_only(&prev));
+                let (mut opts, full_size, resize) = crate::export_module::opening(&prev);
                 // never exported: no folder picked for the person, it is asked for when the export
                 // starts (Lightroom Classic's "Choose folder later"); not on the web, which has no folders
                 if prev.get("destinationMode").is_none() && prev.get("dir").is_none() && !cfg!(target_arch = "wasm32") {
                     opts.destination_mode = lcc_engine::export::DestinationMode::ChooseLater;
                 }
-                // no previous export: 2048 px long edge; a previous full-size export: full size
-                let full_size = opts.resize.is_none() && lcc_engine::export::ExportOptions::has_size_param(&prev);
-                let resize = opts.resize.unwrap_or_default();
                 let ids = crate::export_module::targets(app).into_iter().map(|id| id.0).collect();
                 app.ui.dialog =
                     Some(Dialog::Export { opts, full_size, resize, preset_name: String::new(), limit_kb: u("limitKb", 0) as u32, dir, ids });

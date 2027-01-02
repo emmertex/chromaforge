@@ -235,6 +235,9 @@ pub fn value(p: &Photo, key: &str) -> String {
         "label" => p.label.map(|l| format!("{l:?}").to_lowercase()).unwrap_or_default(),
         "dimensions" => format!("{} × {}", p.width, p.height),
         "cropped" => {
+            if !crate::video_ui::is_video(p) {
+                return pixels(lcc_engine::export::output_size(p, &Default::default()));
+            }
             let c = p.develop.crop.geometry.rect;
             let (w, h) = ((p.width as f64 * c.width()).round() as u64, (p.height as f64 * c.height()).round() as u64);
             if p.develop.orientation.swaps_axes() { format!("{h} × {w}") } else { format!("{w} × {h}") }
@@ -291,6 +294,30 @@ fn video_value(p: &Photo, key: &str) -> String {
             .unwrap_or_else(|| if v.is_some() { crate::i18n::tr("None").to_string() } else { String::new() }),
         _ => String::new(),
     }
+}
+
+fn pixels((w, h): (usize, usize)) -> String {
+    format!("{w} × {h}")
+}
+
+/// The longest the Cropped row works in one frame.
+const CROPPED_BUDGET: std::time::Duration = std::time::Duration::from_millis(8);
+
+/// [`common`] for the Cropped row, worked out over several frames for a large selection: `None` until it is known.
+pub(crate) fn common_cropped(sizes: &mut crate::crop_size::FullSizes, photos: &[Arc<Photo>]) -> Option<Option<String>> {
+    let start = web_time::Instant::now();
+    sizes.common(photos, || start.elapsed() < CROPPED_BUDGET, |p| value(p, "cropped"))
+}
+
+/// The Cropped row: "…" until its value is known. Scrolled out of view it does no work.
+fn cropped_row(app: &mut LccApp, ui: &mut egui::Ui, label: &str, photos: &[Arc<Photo>]) {
+    let row = egui::Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 18.0));
+    let shown = ui.is_rect_visible(row);
+    let known = if shown { common_cropped(&mut app.full_sizes, photos) } else { None };
+    if shown && known.is_none() {
+        ui.ctx().request_repaint();
+    }
+    info_row(ui, label, known.unwrap_or(Some("…".into())).as_deref());
 }
 
 pub fn common(photos: &[Arc<Photo>], key: &str) -> Option<String> {
@@ -366,6 +393,7 @@ pub fn show_body(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         for row in rows(&preset) {
             match row {
                 Row::Text(key, label, lines) => text_field(app, ui, &photos, &ids, label, key, lines),
+                Row::Info("cropped", label) => cropped_row(app, ui, label, &photos),
                 Row::Info(key, label) => info_row(ui, label, common(&photos, key).as_deref()),
                 // a value most cameras don't record: no row unless a selected photo has it
                 Row::Recorded(key, label) => {

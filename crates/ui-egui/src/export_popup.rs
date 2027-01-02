@@ -187,8 +187,8 @@ fn load_last(app: &mut LccApp, f: &mut ExportForm<'_>) {
 /// The dialog as it opens: the settings as they were left (also after Cancel or a restart), else
 /// the last export's.
 pub(crate) fn open_dialog(app: &mut LccApp) -> crate::state::Dialog {
-    use lcc_engine::export::{DestinationMode, ExportOptions};
-    let prev = app.ui.settings.export_popup.draft.clone().or_else(|| app.session.last_export.clone()).unwrap_or_default();
+    use lcc_engine::export::DestinationMode;
+    let prev = crate::export_module::stored(app).cloned().unwrap_or_default();
     let u = |k: &str, d: u64| prev.get(k).and_then(Value::as_u64).unwrap_or(d);
     let dir = prev
         .get("dir")
@@ -196,16 +196,12 @@ pub(crate) fn open_dialog(app: &mut LccApp) -> crate::state::Dialog {
         .filter(|d| !d.trim().is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| crate::computer::export_dir(app));
-    // stored settings: a depth the format lacks (saved before #1952) opens at the format's own
-    let mut opts = ExportOptions::from_json(&ExportOptions::known_keys_only(&prev));
+    let (mut opts, full_size, resize) = crate::export_module::opening(&prev);
     // never exported: no folder picked for the person, it is asked for when the export starts
     // (Lightroom Classic's "Choose folder later"); not on the web, which has no folders
     if prev.get("destinationMode").is_none() && prev.get("dir").is_none() && !cfg!(target_arch = "wasm32") {
         opts.destination_mode = DestinationMode::ChooseLater;
     }
-    // no previous export: 2048 px long edge; a previous full-size export: full size
-    let full_size = opts.resize.is_none() && ExportOptions::has_size_param(&prev);
-    let resize = opts.resize.unwrap_or_default();
     // the naming box comes back as it was last used
     if let Some(m) = crate::naming_box::remembered(app, "export") {
         if !m.template.is_empty() {

@@ -1504,6 +1504,11 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     let browsing = crate::import_tab::showing(app);
     let right = if fullscreen || browsing { RightPanel::None } else { app.ui.right };
     let crop_tool = right == RightPanel::Crop;
+    app.crop_size.rect = None;
+    app.crop_size.info_line = None;
+    if !crop_tool {
+        app.crop_size.close();
+    }
     // Guided Upright armed from the Edit panel's Transform section (its Guided mode or its icon) draws over that
     // panel, as it does over the Crop panel (issue #1684). The tool lasts as long as the section is drawn: a
     // folded section, or a closed Modern card, puts it down rather than leaving a crosshair over the photo with
@@ -2446,7 +2451,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
         let modern = crate::modern::on(app);
         let clear = if modern { crate::modern_dock::bottom_clearance(app) } else { 0.0 };
         if !(modern && app.ui.modern.group.is_some()) {
-            shot_info_strip(ui, canvas, img_rect, &shot_info(&photo.meta, native), busy, clear);
+            app.crop_size.info_line = shot_info_strip(ui, canvas, img_rect, &shot_info(&photo.meta, native), busy, clear);
         }
     }
     if !fullscreen && super::faces::face_boxes_shown(app) {
@@ -2612,12 +2617,13 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
         // over the photo (the After in two views); in the crop tool's wide margin, under it
         let over = if crop_tool { canvas } else { img_rect.intersect(if split { main_area } else { canvas }) };
         let over = if over.is_positive() { over } else { canvas };
+        let size_label = app.crop_size.rect;
         match failed {
-            Some(e) => failed_pill(ui, app, &photo, canvas, over, nav, "loupe:renderFailed", e),
+            Some(e) => failed_pill(ui, app, &photo, canvas, over, nav, "loupe:renderFailed", e, size_label),
             // (View Options' Show message when loading or rendering photos sets how long the wait is)
             None if fullscreen => {}
             None => {
-                loupe_pill(ui, canvas, over, nav, "loupe:rendering", crate::i18n::tr("Rendering…"), false);
+                loupe_pill(ui, canvas, over, nav, "loupe:rendering", crate::i18n::tr("Rendering…"), false, size_label);
             }
         }
     }
@@ -3317,23 +3323,28 @@ fn pretty_date(iso: &str) -> String {
 /// Size of the Navigator mini map (points).
 const NAV_W: f32 = 180.0;
 
+/// Where the Navigator shows its map of the photo `img`, if it does.
+fn navigator_frame(app: &LccApp, canvas: Rect, img: Rect) -> Option<Rect> {
+    let zoomed = img.width() > canvas.width() + 1.0 || img.height() > canvas.height() + 1.0;
+    if !app.ui.navigator || !zoomed || app.ui.fullscreen {
+        return None;
+    }
+    let aspect = img.width() / img.height().max(1.0);
+    let (w, h) = if aspect >= 1.0 { (NAV_W, NAV_W / aspect) } else { (NAV_W * aspect, NAV_W) };
+    Some(Rect::from_min_size(pos2(canvas.right() - w - 16.0, canvas.bottom() - h - 16.0), vec2(w, h)))
+}
+
 /// The Navigator: while zoomed in, a mini map of the photo at the canvas' bottom right with the
 /// visible region outlined; click or drag on it to pan. Returns the area it covers.
 fn navigator(app: &mut LccApp, ui: &mut egui::Ui, canvas: Rect, img: Rect, id: PhotoId) -> Option<Rect> {
-    let zoomed = img.width() > canvas.width() + 1.0 || img.height() > canvas.height() + 1.0;
     // the Library's Navigator panel outlines the same part
     if img.width() > 0.0 && img.height() > 0.0 {
         let vis = canvas.intersect(img);
         let n = |q: Pos2| pos2((q.x - img.left()) / img.width(), (q.y - img.top()) / img.height());
         super::navigator::note_visible(ui.ctx(), Rect::from_min_max(n(vis.min), n(vis.max)));
     }
-    if !app.ui.navigator || !zoomed || app.ui.fullscreen {
-        return None;
-    }
+    let frame = navigator_frame(app, canvas, img)?;
     let tex = app.renderer.thumb(id).or_else(|| app.renderer.textures.get(&Slot::Main).filter(|t| t.photo == id));
-    let aspect = img.width() / img.height().max(1.0);
-    let (w, h) = if aspect >= 1.0 { (NAV_W, NAV_W / aspect) } else { (NAV_W * aspect, NAV_W) };
-    let frame = Rect::from_min_size(pos2(canvas.right() - w - 16.0, canvas.bottom() - h - 16.0), vec2(w, h));
     let p = ui.painter_at(canvas);
     p.rect_filled(frame.expand(5.0), 4.0, Color32::from_black_alpha(190));
     match tex {
@@ -3623,8 +3634,19 @@ fn rendering_wait(app: &LccApp) -> f64 {
 /// is in the way, registered as `id`; `caution` adds the preview-only pill's caution icon. The
 /// loupe's "Rendering…" says the pixels on screen aren't final, so it isn't an activity row (see
 /// docs/background-tasks.md); "This photo can't be opened" says the stand-in on screen is all
-/// there will be.
-pub(crate) fn loupe_pill(ui: &egui::Ui, canvas: Rect, over: Rect, navigator: Option<Rect>, id: &str, text: &str, caution: bool) -> Rect {
+/// there will be. Beside `size_label`, the exported size at the crop box, where that is in the way; above it in a view
+/// too narrow for both.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn loupe_pill(
+    ui: &egui::Ui,
+    canvas: Rect,
+    over: Rect,
+    navigator: Option<Rect>,
+    id: &str,
+    text: &str,
+    caution: bool,
+    size_label: Option<Rect>,
+) -> Rect {
     let t = Tokens::get(ui.ctx());
     let p = ui.painter_at(canvas);
     let g = p.layout_no_wrap(text.to_string(), t.font(12.0), Color32::from_gray(225));
@@ -3633,6 +3655,11 @@ pub(crate) fn loupe_pill(ui: &egui::Ui, canvas: Rect, over: Rect, navigator: Opt
     let mut r = Rect::from_center_size(pos2(over.center().x, over.bottom() - 12.0 - size.y / 2.0), size);
     if let Some(nav) = navigator.filter(|n| n.expand(8.0).intersects(r)) {
         r = Rect::from_min_size(pos2(nav.right() - size.x, nav.top() - 8.0 - size.y), size);
+    }
+    if let Some(l) = size_label.filter(|l| l.expand(4.0).intersects(r)) {
+        let left = l.left() - 8.0 - size.x;
+        let at = if left >= canvas.left() { pos2(left, r.top()) } else { pos2(r.left(), l.top() - 8.0 - size.y) };
+        r = Rect::from_min_size(at, size);
     }
     p.rect_filled(r, 10.0, Color32::from_black_alpha(185));
     if caution {
@@ -3656,10 +3683,11 @@ pub(crate) fn failed_pill(
     navigator: Option<Rect>,
     id: &str,
     error: &str,
+    size_label: Option<Rect>,
 ) {
     let offline = matches!(&photo.source, lcc_catalog::Source::File { path } if app.session.media.availability.is_offline(path));
     let text = crate::i18n::tr(if offline { "Original offline · no smart preview" } else { "This photo can't be opened" });
-    let r = loupe_pill(ui, canvas, over, navigator, id, text, true);
+    let r = loupe_pill(ui, canvas, over, navigator, id, text, true, size_label);
     let resp = ui.interact(r, egui::Id::new(("render-failed", id)), Sense::hover()).on_hover_text(error);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, format!("{text}: {error}")));
 }
@@ -4587,6 +4615,9 @@ fn crop_overlay(
         p.rect_filled(Rect::from_center_size(*h, vec2(s, 3.0)), 0.0, Color32::WHITE);
         p.rect_filled(Rect::from_center_size(*h, vec2(3.0, s)), 0.0, Color32::WHITE);
     }
+    if !adjusting(app) {
+        crop_size_label(app, ui, resp, p, id, &pts, d.crop.geometry.angle);
+    }
     if !input {
         return;
     }
@@ -4768,6 +4799,25 @@ fn crop_overlay(
         // the canvas (the loupe's own rect), not the photo: rotating happens in the margin around it
         angle_readout(ui, at, shown_angle, resp.rect);
     }
+}
+
+/// The size in pixels an export would write, at the crop box `pts` (its corners on screen).
+fn crop_size_label(app: &mut LccApp, ui: &egui::Ui, resp: &egui::Response, p: &egui::Painter, id: PhotoId, pts: &[Pos2; 4], angle: f64) {
+    let resize = crate::export_module::sizing(app, ui.ctx());
+    let Some(photo) = app.session.catalog.photo(id) else { return };
+    // (a clip is exported as a movie, which Image Sizing does not apply to)
+    if lcc_engine::export::is_video_clip(photo) {
+        return;
+    }
+    let (px, held_back) = app.crop_size.of(photo, resize);
+    // (the readout drawn later this frame, next to the same pointer)
+    let readout = matches!(app.gesture, Some(Gesture::CropRotate { .. }))
+        .then(|| resp.hover_pos().or_else(|| ui.input(|i| i.pointer.latest_pos())))
+        .flatten()
+        .map(|at| angle_readout_at(ui, at, angle, resp.rect).1);
+    let map = app.image_rect.and_then(|img| navigator_frame(app, resp.rect, img)).map(|r| r.expand(5.0));
+    let at = crate::crop_size::At { crop: Rect::from_points(pts), view: resp.rect, map, info_line: app.crop_size.info_line, readout };
+    app.crop_size.show(p, id, px, held_back, at);
 }
 
 /// An Alt + drag that started at `at`: the new crop follows the pointer once it is [`CROP_DRAW_MIN`] away, and the
@@ -5018,13 +5068,18 @@ fn rotate_cursor_turn(pts: &[Pos2], q: Pos2, inside: bool) -> f32 {
     away.y.atan2(away.x) + std::f32::consts::FRAC_PI_2
 }
 
+/// The angle readout's text and where it is drawn for a pointer `at`.
+fn angle_readout_at(ui: &egui::Ui, at: Pos2, angle: f64, bounds: Rect) -> (std::sync::Arc<egui::Galley>, Rect) {
+    let galley = ui.painter().layout_no_wrap(crop_angle_label(angle), Tokens::get(ui.ctx()).font(12.5), Color32::WHITE);
+    let rect = readout_rect(at, galley.size() + vec2(12.0, 6.0), bounds);
+    (galley, rect)
+}
+
 /// While rotating: the angle, next to the pointer, kept inside `bounds` (the canvas): on the
 /// pointer's other side when it would run past an edge.
 fn angle_readout(ui: &egui::Ui, at: Pos2, angle: f64, bounds: Rect) {
-    let t = Tokens::get(ui.ctx());
     let p = top_painter(ui, "crop-angle-readout");
-    let galley = p.layout_no_wrap(crop_angle_label(angle), t.font(12.5), Color32::WHITE);
-    let rect = readout_rect(at, galley.size() + vec2(12.0, 6.0), bounds);
+    let (galley, rect) = angle_readout_at(ui, at, angle, bounds);
     p.rect_filled(rect, 4.0, Color32::from_black_alpha(170));
     p.galley(rect.min + vec2(6.0, 3.0), galley, Color32::WHITE);
     register(ui.ctx(), "cropAngleReadout", rect);
@@ -7889,12 +7944,12 @@ fn lens_range_text(lens: &str, (a, b): (f32, f32)) -> Option<String> {
 /// of the photo on screen when there is no room below it (full screen, zoomed in), its parts
 /// dropped from the end when it doesn't fit (widget `loupe:shotInfo`). `hide_over`: an on-photo
 /// tool is in use, so the pill over the photo is left out (under the photo it stays: it covers
-/// nothing).
-fn shot_info_strip(ui: &egui::Ui, canvas: Rect, img: Rect, parts: &[String], hide_over: bool, clear_bottom: f32) {
+/// nothing). Returns where it is drawn.
+fn shot_info_strip(ui: &egui::Ui, canvas: Rect, img: Rect, parts: &[String], hide_over: bool, clear_bottom: f32) -> Option<Rect> {
     // the part of the photo on screen (zoomed in, the photo is far bigger than the canvas)
     let img = img.intersect(canvas);
     if parts.is_empty() || !img.is_positive() {
-        return;
+        return None;
     }
     let t = Tokens::get(ui.ctx());
     let p = ui.painter_at(canvas);
@@ -7902,7 +7957,7 @@ fn shot_info_strip(ui: &egui::Ui, canvas: Rect, img: Rect, parts: &[String], hid
     let h = 18.0;
     let below = img.bottom() + 3.0 + h <= canvas.bottom();
     if !below && hide_over {
-        return;
+        return None;
     }
     // `clear_bottom` is the height something floating over the canvas' bottom edge takes (the
     // Modern layout's dock): the strip sits above that rather than under it
@@ -7928,7 +7983,7 @@ fn shot_info_strip(ui: &egui::Ui, canvas: Rect, img: Rect, parts: &[String], hid
         }
     }
     if shown.is_empty() {
-        return;
+        return None;
     }
     let galleys: Vec<_> = shown.into_iter().map(|s| p.layout_no_wrap(s, font.clone(), colour)).collect();
     let total = strip_width(&galleys.iter().map(|g| g.size().x).collect::<Vec<_>>());
@@ -7949,6 +8004,7 @@ fn shot_info_strip(ui: &egui::Ui, canvas: Rect, img: Rect, parts: &[String], hid
         }
     }
     register(ui.ctx(), "loupe:shotInfo", r);
+    Some(r)
 }
 
 /// Space between two items of the shot info strip (a dot sits in its middle), and around them.

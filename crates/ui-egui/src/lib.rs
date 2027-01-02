@@ -61,6 +61,7 @@ mod computer;
 pub mod control;
 pub mod control_channel;
 pub mod creations_ui;
+mod crop_size;
 mod cull_scan;
 pub mod date_picker;
 pub mod dialog_frame;
@@ -305,6 +306,8 @@ mod tests_crop_open_picture;
 mod tests_crop_overlay_navigate;
 #[cfg(test)]
 mod tests_crop_rotate;
+#[cfg(test)]
+mod tests_crop_size;
 #[cfg(test)]
 mod tests_crop_tool;
 #[cfg(test)]
@@ -1542,6 +1545,10 @@ pub struct LccApp {
     pub crop_layout: Option<panels::detail::CropLayout>,
     /// Where the crop tool holds the photo with the crop box mode.
     pub crop_hold: Option<panels::detail::CropHold>,
+    /// The exported size shown at the crop box.
+    pub(crate) crop_size: crop_size::CropSize,
+    /// The selected photos' full sizes as cropped, for the Metadata panel.
+    pub(crate) full_sizes: crop_size::FullSizes,
     /// Space is held over a tool on the photo: the view's hand has the pointer ([`space_hand`]).
     pub space_hand: Option<space_hand::SpaceHand>,
     /// A speed-edit key is held in Develop: a drag or scroll on the photo moves its slider ([`speed_edit`]).
@@ -2111,6 +2118,8 @@ impl LccApp {
             gesture: None,
             crop_layout: None,
             crop_hold: None,
+            crop_size: Default::default(),
+            full_sizes: Default::default(),
             space_hand: None,
             speed_edit: None,
             brush_live: None,

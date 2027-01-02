@@ -1,6 +1,6 @@
 use crate::widgets::FollowFocus as _;
 use egui::{Align2, Color32, Rect, Sense, Stroke, pos2, vec2};
-use lcc_engine::export::{DngCompression, ExportFormat};
+use lcc_engine::export::{DngCompression, ExportFormat, ExportOptions, Resize};
 use serde_json::json;
 
 use crate::LccApp;
@@ -51,6 +51,46 @@ fn width_id() -> egui::Id {
     egui::Id::new("export-module-column-w")
 }
 
+/// The stored settings the Export dialog and the Export tab open with: in the Compact layout as they were left in its
+/// popup, else the last export's. `None`: nothing was exported yet.
+pub(crate) fn stored(app: &LccApp) -> Option<&serde_json::Value> {
+    let draft = app.ui.settings.export_popup.draft.as_ref().filter(|_| app.compact());
+    draft.or(app.session.last_export.as_ref())
+}
+
+/// The options, whether at full size, and the size `stored` settings open with.
+pub(crate) fn opening(stored: &serde_json::Value) -> (ExportOptions, bool, Resize) {
+    // stored settings: a depth the format lacks (saved before #1952) opens at the format's own
+    let opts = ExportOptions::from_json(&ExportOptions::known_keys_only(stored));
+    // no previous export: 2048 px long edge; a previous full-size export: full size
+    let full_size = opts.resize.is_none() && ExportOptions::has_size_param(stored);
+    let resize = opts.resize.unwrap_or_default();
+    (opts, full_size, resize)
+}
+
+/// The Image Sizing an export would use now (`None`: full size, or a format it does not apply to): the Export tab's
+/// settings once it has been open, until then those it would open with. Only reads them. The Compact and Modern layouts
+/// have no Export tab: their dialog always opens with the stored ones.
+pub(crate) fn sizing(app: &mut LccApp, ctx: &egui::Context) -> Option<Resize> {
+    let size = |opts: &ExportOptions, full_size: bool, resize: Resize| (!full_size && opts.format.is_rendered()).then_some(resize);
+    if !crate::modern::on(app)
+        && !app.compact()
+        && let Some(f) = ctx.data(|d| d.get_temp::<Form>(form_id()))
+    {
+        return size(&f.opts, f.full_size, f.resize);
+    }
+    if let Some((of, size)) = &app.crop_size.opening
+        && of.as_ref() == stored(app)
+    {
+        return *size;
+    }
+    let of = stored(app).cloned();
+    let (opts, full_size, resize) = opening(&of.clone().unwrap_or_default());
+    let size = size(&opts, full_size, resize);
+    app.crop_size.opening = Some((of, size));
+    size
+}
+
 fn fresh_form(app: &mut LccApp) -> Option<Form> {
     let before = app.ui.dialog.take();
     let opened = app.run("dialog.export", json!({})).ok().and(app.ui.dialog.take());
@@ -61,6 +101,22 @@ fn fresh_form(app: &mut LccApp) -> Option<Form> {
         }
         _ => None,
     }
+}
+
+/// As in an app whose Export tab has not been open.
+#[cfg(test)]
+pub(crate) fn forget_form(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove::<Form>(form_id()));
+}
+
+/// The open Export tab's Image Sizing as if set there.
+#[cfg(test)]
+pub(crate) fn set_form_size(ctx: &egui::Context, resize: Option<Resize>) {
+    let mut form = ctx.data(|d| d.get_temp::<Form>(form_id())).expect("the Export tab was open");
+    form.opts.format = ExportFormat::Jpeg;
+    form.full_size = resize.is_none();
+    form.resize = resize.unwrap_or_default();
+    ctx.data_mut(|d| d.insert_temp(form_id(), form));
 }
 
 pub(crate) fn targets(app: &mut LccApp) -> Vec<lcc_catalog::PhotoId> {

@@ -598,6 +598,13 @@ impl Resize {
         k.max(1.0 / short).min(65_535.0 / long)
     }
 
+    /// Whether only Don't Enlarge keeps a `w × h` (cropped, full-resolution, whole-pixel) photo at its own size:
+    /// without it the file would be larger. A photo exactly the size asked for is not held back.
+    pub fn held_back(&self, w: f64, h: f64) -> bool {
+        let free = Resize { dont_enlarge: false, ..*self }.apply(w, h);
+        self.dont_enlarge && (free.0 as f64 > w || free.1 as f64 > h)
+    }
+
     /// Output size for a `w × h` (cropped, full-resolution) photo.
     pub fn apply(&self, w: f64, h: f64) -> (usize, usize) {
         let k = self.scale(w, h);
