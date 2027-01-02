@@ -238,6 +238,10 @@ pub(super) fn labels_plan(cat: &Catalog, rec: &ImportRecord) -> Vec<Op> {
                 let as_set = *before != Some(*set) && cat.folder_color_label(folder) == Some(*set);
                 as_set.then(|| cat.folder_label_op(folder, *before))
             }
+            LabelMark::Album { album, before, set } => {
+                let as_set = *before != Some(*set) && cat.album(*album).is_some_and(|a| a.label == Some(*set));
+                as_set.then_some(Op::SetAlbumLabel { id: *album, label: *before })
+            }
         })
         .collect()
 }

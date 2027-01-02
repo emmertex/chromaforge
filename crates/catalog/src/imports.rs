@@ -389,6 +389,8 @@ pub struct BeforeChunk {
 pub enum LabelMark {
     /// Of the folder at this path.
     Folder { folder: String, before: Option<ColorLabel>, set: ColorLabel },
+    /// Of an album that was there. (One the import made has its label from the start and goes with it.)
+    Album { album: AlbumId, before: Option<ColorLabel>, set: ColorLabel },
 }
 
 impl BeforeChunk {

@@ -677,7 +677,7 @@ fn skip_unit(u: &Unit, reason: &str) -> Unit {
             row: row.as_ref().map(|r| lcc_catalog::imports::StackRow { source_id: r.source_id, stack: None, added: false, skipped: true }),
             ops: Vec::new(),
         },
-        Record::Append { .. } | Record::FolderLabel { .. } => Record::Album { row: None, ops: Vec::new() },
+        Record::Append { .. } | Record::FolderLabel { .. } | Record::AlbumLabel { .. } => Record::Album { row: None, ops: Vec::new() },
     };
     Unit {
         source_id: u.source_id,

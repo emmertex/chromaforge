@@ -127,6 +127,13 @@ pub(super) fn unit_ops(cat: &Catalog, units: &[Unit]) -> Result<Ops, Unfit> {
                     Vec::new()
                 }
             }
+            Record::AlbumLabel { album, label, replace } => match cat.album(*album) {
+                Some(a) if wanted_label(a.label, *label, *replace) => {
+                    out.labels.push(LabelMark::Album { album: *album, before: a.label, set: *label });
+                    vec![Op::SetAlbumLabel { id: *album, label: Some(*label) }]
+                }
+                _ => Vec::new(),
+            },
         };
         out.per_unit.push(ops);
     }
@@ -235,7 +242,7 @@ pub(super) fn rows_of(units: &[Unit], changed: &HashMap<PhotoId, u64>) -> Result
             }
             Record::Album { row, .. } => rows.albums.extend(row.iter().cloned()),
             Record::Stack { row, .. } => rows.stacks.extend(row.iter().cloned()),
-            Record::Append { .. } | Record::FolderLabel { .. } => {}
+            Record::Append { .. } | Record::FolderLabel { .. } | Record::AlbumLabel { .. } => {}
         }
     }
     Ok(rows)

@@ -176,6 +176,7 @@ fn albums_and_folders() {
             order: None,
             creation: None,
             photo_order: Vec::new(),
+            label: None,
         },
     })
     .unwrap();
@@ -193,6 +194,7 @@ fn albums_and_folders() {
             order: None,
             creation: None,
             photo_order: Vec::new(),
+            label: None,
         },
     })
     .unwrap();

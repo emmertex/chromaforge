@@ -62,6 +62,7 @@ fn op_for(c: &mut Catalog, kind: u8, a: u8, b: u8) -> Op {
                     order: None,
                     creation: None,
                     photo_order: Vec::new(),
+                    label: None,
                 },
             }
         }

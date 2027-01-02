@@ -462,6 +462,7 @@ impl Op {
             | Op::RenameAlbum { .. }
             | Op::MoveAlbum { .. }
             | Op::SetAlbumOrder { .. }
+            | Op::SetAlbumLabel { .. }
             | Op::SetAlbumCreation { .. }
             | Op::SetAlbumRules { .. }
             | Op::RemoveStack { .. }

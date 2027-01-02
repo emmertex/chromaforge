@@ -1741,6 +1741,9 @@ pub struct Album {
     /// were added. Empty: no custom order yet.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub photo_order: Vec<PhotoId>,
+    /// Its colour label (also a smart collection's or a set's). Format v37.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<ColorLabel>,
 }
 
 /// The layout attached to a saved-creation album.
@@ -1772,6 +1775,7 @@ impl Album {
             order: None,
             creation: None,
             photo_order: Vec::new(),
+            label: None,
         }
     }
     pub fn is_creation(&self) -> bool {

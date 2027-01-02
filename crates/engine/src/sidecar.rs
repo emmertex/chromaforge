@@ -2893,6 +2893,7 @@ pub(crate) fn op_photos(op: &Op, out: &mut Vec<PhotoId>) {
         | Op::RenameAlbum { .. }
         | Op::MoveAlbum { .. }
         | Op::SetAlbumOrder { .. }
+        | Op::SetAlbumLabel { .. }
         | Op::SetAlbumPhotos { .. }
         | Op::SetAlbumPhotoOrder { .. }
         | Op::SetAlbumCover { .. }

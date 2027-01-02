@@ -122,7 +122,7 @@ pub(crate) const EXIF_CAMERA_SERIAL: &str = "exifCameraSerial";
 
 /// The columns the import reads of each table it reads, as Lightroom 6 to Lightroom Classic 16 define them: one
 /// that is missing reads as blank or 0, so [`Reader::report_schema`] names it (issue #1590, entry 4).
-const READ_COLUMNS: [(&str, &[&str]); 13] = [
+const READ_COLUMNS: [(&str, &[&str]); 14] = [
     (
         "Adobe_images",
         &["id_local", "rootFile", "masterImage", "copyName", "rating", "pick", "colorLabels", "captureTime", "orientation", "fileFormat"],
@@ -139,6 +139,7 @@ const READ_COLUMNS: [(&str, &[&str]); 13] = [
     ("AgHarvestedExifMetadata", &["image", "cameraModelRef", "cameraSNRef"]),
     ("AgInternedExifCameraSN", &["id_local", "value"]),
     (crate::lightroom_labels::FOLDER_LABELS, &["folder", "label", "labelType"]),
+    (crate::lightroom_labels::COLLECTION_LABELS, &["collection", "label", "labelType"]),
 ];
 
 /// What the catalog's Exif tables say of the camera an image was taken with, as far as the import uses it.
@@ -1000,6 +1001,9 @@ pub struct CatalogImport {
     /// The colour labels of its folders.
     #[serde(default)]
     pub folder_labels: Vec<crate::lightroom_labels::FolderLabel>,
+    /// The colour labels of its collections.
+    #[serde(default)]
+    pub collection_labels: Vec<crate::lightroom_labels::CollectionLabel>,
     /// The images that were left out by [`refuse_non_media`], which says so in `warnings` too.
     #[serde(skip)]
     pub not_media: Vec<NotMedia>,
@@ -1571,8 +1575,8 @@ pub(crate) fn read_stamped(
     total: &AtomicUsize,
     done: &AtomicUsize,
 ) -> Result<(CatalogImport, SourceStamp), String> {
-    // 15 catalog tables plus one validation stage; ImportJob adds one unit per original path.
-    total.store(16, Ordering::Relaxed);
+    // 16 catalog tables plus one validation stage; ImportJob adds one unit per original path.
+    total.store(17, Ordering::Relaxed);
     done.store(0, Ordering::Relaxed);
     // the whole read, its tables as steps inside it (issue #1363)
     lcc_diag::traced(
@@ -1808,6 +1812,8 @@ pub(crate) fn read_lightroom(
     warn_unkeyed("AgLibraryCollectionImage", unkeyed, "added to no album", &mut warnings);
     let label_rows = optional_table(crate::lightroom_labels::FOLDER_LABELS, &mut warnings)?;
     let folder_labels = crate::lightroom_labels::folder_labels(&label_rows, &folders, &root_paths, path, &mut warnings);
+    let label_rows = optional_table(crate::lightroom_labels::COLLECTION_LABELS, &mut warnings)?;
+    let collection_labels = crate::lightroom_labels::collection_labels(&label_rows, &collections, &mut warnings);
     let mut out = CatalogImport {
         kind: Default::default(),
         develop_read: false,
@@ -1820,6 +1826,7 @@ pub(crate) fn read_lightroom(
         warnings,
         skipped: Vec::new(),
         folder_labels,
+        collection_labels,
         not_media: Vec::new(),
     };
     // An image row whose file, folder or root record is gone (Lightroom leaves such rows behind, and its integrity
@@ -2767,6 +2774,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         let Some(id) = albums.get(&collection.id).copied() else { continue };
         let mut album = Album::new(id, collection.name.clone());
         album.folder = collection.kind == CollectionKind::Set;
+        album.label = collection.label;
         let rules = collection.rules(&named_collections);
         // (each photo once, also where two images of the catalog are one photo here)
         let mut once = HashSet::new();
@@ -2774,6 +2782,11 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         // Reimport branches on the existing album's kind: its name/hierarchy and (for a smart album)
         // its possibly user-edited rules are kept; a regular album only gains new members.
         let existing = s.catalog.album(id).map(|a| (a.folder, a.is_smart(), a.photos.clone()));
+        if let Some(label) = collection.label
+            && crate::lightroom_labels::album_to_set(&s.catalog, id, label, update_existing, &HashSet::new())
+        {
+            ops.push(Op::SetAlbumLabel { id, label: Some(label) });
+        }
         if let Some(there) = s.catalog.album(id) {
             let new: Vec<PhotoId> = members.iter().copied().filter(|p| !there.photos.contains(p)).collect();
             warnings.extend(crate::lightroom_albums::takes_no_photos(collection, there, &new).map(|n| note(collection, &n)));
@@ -3057,6 +3070,7 @@ pub(crate) mod tests {
             warnings: Vec::new(),
             skipped: Vec::new(),
             folder_labels: Vec::new(),
+            collection_labels: Vec::new(),
             not_media: Vec::new(),
         }
     }
@@ -7205,6 +7219,7 @@ pub(crate) mod tests {
             warnings: Vec::new(),
             skipped: Vec::new(),
             folder_labels: Vec::new(),
+            collection_labels: Vec::new(),
             not_media: Vec::new(),
         };
         let mut s = crate::Session::new().with_fs();
@@ -7294,6 +7309,7 @@ pub(crate) mod tests {
             warnings: Vec::new(),
             skipped: Vec::new(),
             folder_labels: Vec::new(),
+            collection_labels: Vec::new(),
             not_media: Vec::new(),
         };
         let mut s = crate::Session::new().with_fs();
@@ -7356,6 +7372,7 @@ pub(crate) mod tests {
             warnings: Vec::new(),
             skipped: Vec::new(),
             folder_labels: Vec::new(),
+            collection_labels: Vec::new(),
             not_media: Vec::new(),
         };
         let mut s = crate::Session::new().with_fs();

@@ -17,6 +17,7 @@ use crate::lightroom_catalog::{
     ApplyPrepared, CatalogImport, CatalogPhoto, CatalogRights, ImportIndex, Original, Row, SkipReason, SkippedImage, apply_prepared, never_touched,
     touch_time,
 };
+use crate::lightroom_labels::CollectionLabel;
 use crate::lightroom_map::settable_capture_time;
 use crate::lightroom_stream::LightroomStream;
 
@@ -179,6 +180,7 @@ fn catalog_of(photos: Vec<CatalogPhoto>) -> CatalogImport {
         warnings: vec![],
         skipped: vec![],
         folder_labels: vec![],
+        collection_labels: vec![],
         not_media: vec![],
     }
 }
@@ -241,6 +243,8 @@ fn random_collections(r: &mut Rng, data: &mut CatalogImport) {
         7 | 10 => "com.adobe.ag.print",
         _ => "com.adobe.ag.book",
     };
+    // (the labels have draws of their own, so that the rest of a seed's catalog is what it was without them)
+    let mut l = Rng::seeded(r.0);
     let names = ["Trip", "Best", "best of", "Other", "Ünïcode", ""];
     for id in 1..=10i64 {
         if r.yes(30) {
@@ -259,6 +263,9 @@ fn random_collections(r: &mut Rng, data: &mut CatalogImport) {
                 c["name"] = json!("Bis");
             }
             data.collections.push(row(c));
+        }
+        if l.yes(40) {
+            data.collection_labels.push(CollectionLabel { collection: id, label: *l.one(&lcc_catalog::ColorLabel::ALL) });
         }
         let content = match kind_of(id) {
             "com.adobe.ag.library.smart_collection" => Some(("ag.library.smart_collection", *r.one(RULES))),
@@ -292,10 +299,15 @@ fn random_collections(r: &mut Rng, data: &mut CatalogImport) {
 fn random_album_edits(r: &mut Rng, s: &mut Session) {
     let albums: Vec<lcc_catalog::Album> = s.catalog.albums().cloned().collect();
     let photos: Vec<PhotoId> = s.catalog.photos().map(|p| p.id).collect();
+    let mut l = Rng::seeded(r.0);
     for a in albums {
         let parent = s.catalog.albums().any(|b| b.parent == Some(a.id));
         let id = a.id;
         let mut ops = Vec::new();
+        if l.yes(25) {
+            let label = if l.yes(60) { Some(*l.one(&lcc_catalog::ColorLabel::ALL)) } else { None };
+            ops.push(Op::SetAlbumLabel { id, label });
+        }
         match r.below(14) {
             0 => ops.push(Op::RenameAlbum { id, name: "Mine".into() }),
             1 if !parent => ops.push(Op::RemoveAlbum { id }),
@@ -544,6 +556,8 @@ fn parity(seeds: std::ops::RangeInclusive<u64>) {
         "smart albums that test albums",
         "albums in a set",
         "saved prints",
+        "albums with a label",
+        "albums that took a label",
         "layouts not added",
         "stacks",
         "lines",
@@ -650,6 +664,7 @@ fn parity_of(seed: u64) -> Seen {
                     }
                     count("albums there before", 1);
                     count("albums that gained photos", usize::from(a.photos.len() > was.photos.len()));
+                    count("albums that took a label", usize::from(a.label != was.label));
                 }
                 None => {
                     count("albums", 1);
@@ -657,6 +672,7 @@ fn parity_of(seed: u64) -> Seen {
                     count("smart albums that test albums", usize::from(a.smart.as_ref().is_some_and(|f| !f.albums_tested().is_empty())));
                     count("albums in a set", usize::from(a.parent.is_some()));
                     count("saved prints", usize::from(a.creation.is_some()));
+                    count("albums with a label", usize::from(a.label.is_some()));
                 }
             }
             assert_same(&format!("{what}, album {:?} {}", a.id, a.name), a, &b);
@@ -1215,10 +1231,14 @@ fn kinds(tag: &str) -> (lcc_testkit::TempDir, Session, CatalogImport) {
     for (stack, image, position) in [(1, 1, 1), (1, 10, 2), (2, 5, 1), (2, 6, 2), (3, 7, 2), (3, 8, 1)] {
         data.stacks.push(row(json!({"stack": stack, "image": image, "position": position, "collapsed": 1})));
     }
+    for (collection, label) in [(1, lcc_catalog::ColorLabel::Red), (2, lcc_catalog::ColorLabel::Green), (3, lcc_catalog::ColorLabel::Blue)] {
+        data.collection_labels.push(CollectionLabel { collection, label });
+    }
     // (the photos 7, 8 and 9 and the copy 13 as the catalog has them, and the album Trip, from an import before)
     let mut some = data.clone();
     some.collections.retain(|c| c["id_local"] == json!(2));
     some.stacks.clear();
+    some.collection_labels.clear();
     some.photos.retain(|p| [7, 8, 9, 13].contains(&p.source_id));
     in_one_step(&mut s, &some, true, &mut ImportIndex::default());
     // (and two that are the user's, one of them edited)

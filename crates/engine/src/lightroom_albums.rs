@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use lcc_catalog::{Album, AlbumId, Catalog, Filter, PhotoId, RuleSet};
+use lcc_catalog::{Album, AlbumId, Catalog, ColorLabel, Filter, PhotoId, RuleSet};
 use serde_json::Value;
 
 use crate::lightroom_catalog::{CatalogImport, Row, id_of, image_of, number, text};
@@ -59,6 +59,7 @@ pub(crate) struct Collection {
     pub system_only: bool,
     /// Its images, in Lightroom's custom order.
     pub images: Vec<i64>,
+    pub label: Option<ColorLabel>,
     /// A smart collection's rules, as Lightroom writes them.
     rules: Option<String>,
     /// A saved print's layout, as Lightroom writes it.
@@ -99,6 +100,7 @@ impl Collections {
                 .collect()
         };
         let (rules, layouts) = (content("ag.library.smart_collection"), content("com.adobe.ag.print"));
+        let labels: HashMap<i64, ColorLabel> = data.collection_labels.iter().map(|l| (l.collection, l.label)).collect();
         let mut first: HashMap<i64, &Row> = HashMap::new();
         for r in &data.collections {
             let (id, name, kind) = (number(r, "id_local"), text(r, "name"), CollectionKind::of(r));
@@ -121,6 +123,7 @@ impl Collections {
                 kind,
                 system_only: number(r, "systemOnly") != 0,
                 images: Vec::new(),
+                label: labels.get(&id).copied(),
                 rules: rules.get(&id).map(|c| (*c).into()),
                 layout: layouts.get(&id).map(|c| (*c).into()),
             });
