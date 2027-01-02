@@ -1466,6 +1466,8 @@ impl Session {
         false
     }
     #[cfg(target_arch = "wasm32")]
+    pub(crate) fn sync_read_for_import(&mut self) {}
+    #[cfg(target_arch = "wasm32")]
     pub(crate) fn waiting_for_original(&self) -> import::Waiting {
         Default::default()
     }

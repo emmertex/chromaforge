@@ -127,10 +127,12 @@ count as holding that content
 - The replica's `have` becomes `full`, so the original isn't asked for and can be served; undoing the import takes that
   back.
 - A file held elsewhere that is out of reach (an unplugged drive) is not under `Synced/`: its copy is a duplicate.
-  So is the copy of an original that came and was lost since, of a photo whose group this device has left, and of one
+  So, where it isn't in Recently Deleted (that is matched and restored as any other), is the copy of an original that came and was lost since, of a photo whose group this device has left, and of one
   whose file can't be looked at (no permission).
 - Where suspected duplicates are imported (`importDuplicates`), the file becomes a photo of its own, and the waiting one
-  goes on waiting.
+  goes on waiting (one in Recently Deleted is restored all the same).
+- An import waits for the replica to be read, as a sync command does. The review doesn't: until then it takes no photo
+  under `<library>/Synced/` whose file isn't there for a duplicate.
 
 ## Photo identity
 

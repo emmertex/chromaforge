@@ -690,11 +690,21 @@ impl Session {
         self.listed_without_original(id).is_some() && self.catalog.photo(id).is_some_and(|p| crate::import::may_take_original(p))
     }
 
-    /// The photos sync lists here without their original, for an import's threads: these look for the files themselves
-    /// ([`crate::import::may_take_original`]). Goes through the photos sync knows only.
+    /// The photos that are [`Session::original_elsewhere`], for an import's threads: these look for the files themselves
+    /// ([`crate::import::may_take_original`]). Goes through the photos sync knows only, once it has been read.
     pub(crate) fn waiting_for_original(&self) -> crate::import::Waiting {
-        let ids = self.device_sync.lib.iter().flat_map(|l| l.ids.keys().copied());
-        ids.filter(|id| self.listed_without_original(*id).is_some()).collect::<HashSet<_>>().into()
+        let waits = |id: &PhotoId| self.original_elsewhere(*id);
+        let ids: HashSet<PhotoId> = if self.device_sync.opening.is_some() {
+            self.catalog.photos().map(|p| p.id).filter(waits).collect()
+        } else {
+            self.device_sync.lib.iter().flat_map(|l| l.ids.keys().copied()).filter(waits).collect()
+        };
+        ids.into()
+    }
+
+    /// Before files are imported: what sync knows of the catalogue's photos is read, as for a command of sync's own.
+    pub(crate) fn sync_read_for_import(&mut self) {
+        ensure_lib(self);
     }
 
     /// Whether this catalogue syncs with a group: only then can a photo's original be elsewhere.

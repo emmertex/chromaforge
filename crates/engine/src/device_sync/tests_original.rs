@@ -177,6 +177,27 @@ fn a_photo_of_a_group_this_device_left_takes_no_file() {
     takes_no_file(&mut h, "left");
 }
 
+/// Just after a start, while sync's record of the photos is still being read, or hasn't been begun with.
+#[test]
+fn an_import_just_after_a_start_finds_the_waiting_photo() {
+    for begun in [true, false] {
+        let mut h = held(&format!("start-{begun}"));
+        super::flush(&mut h.b);
+        h.b.device_sync.lib = None;
+        if begun {
+            h.b.device_sync.open_apart = Some(1);
+            super::opening(&mut h.b);
+            assert!(h.b.device_sync.opening.is_some());
+            let found = crate::import::scan(&mut h.b, &[h.card.to_string_lossy().to_string()]);
+            assert_eq!(found[0].existing, None, "the review");
+            assert!(h.b.device_sync.opening.is_some(), "the review doesn't wait for it");
+        }
+        let r = import(&mut h.b, json!({"paths": [h.card.to_string_lossy()]}));
+        assert_eq!((count(&r, "originals"), count(&r, "imported"), count(&r, "duplicates")), (1, 0, 0), "begun: {begun}: {r}");
+        has_original(&mut h, "start");
+    }
+}
+
 /// Asked for as a duplicate, the original is a photo of its own, and the one that waits goes on waiting.
 #[test]
 fn a_duplicate_asked_for_is_a_photo_of_its_own() {
@@ -199,9 +220,10 @@ fn a_photo_whose_file_cannot_be_looked_at_takes_no_file() {
     std::fs::create_dir_all(&folder).unwrap();
     let allow = |mode| std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode)).unwrap();
     allow(0o000);
-    // (root may look everywhere)
     if at.try_exists().is_err() {
         takes_no_file(&mut h, "no permission");
+    } else {
+        lcc_testkit::skip!(System, "run by root, who may look everywhere");
     }
     allow(0o755);
 }

@@ -1459,7 +1459,7 @@ fn library_hashes<'a>(
 }
 
 /// The photos that wait for their original, for the threads that work on a snapshot of the library: those device sync
-/// lists here without having sent it ([`Session::awaits_original`]). Asked of the session once per scan or import.
+/// lists here without having sent it ([`Session::waiting_for_original`]). Asked of the session once per scan or import.
 pub(crate) type Waiting = std::sync::Arc<std::collections::HashSet<PhotoId>>;
 
 /// Whether `p` doesn't hold its content because it waits for its original (`waiting`, a snapshot), so importing the
@@ -2288,6 +2288,9 @@ impl ImportJob {
             return Err(crate::EngineError::Other(lcc_brand::msgid("copying or moving needs a destination folder or an open catalog").into()));
         }
         let fresh = opts.on_deleted == OnDeleted::Fresh;
+        if !opts.local {
+            s.sync_read_for_import();
+        }
         // browsing a folder shows its files (Local records for every one of them): no companions
         // there, the pairing is for what joins the library
         let companions = !opts.local && opts.companions.unwrap_or_else(|| s.raw_jpeg_companions());
