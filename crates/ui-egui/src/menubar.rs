@@ -346,6 +346,8 @@ fn host_supports(app: &LccApp, id: &str) -> bool {
         "publish.markToRepublish" => in_published_collection(app) && !selection_deleted(app),
         // only where the trash is on screen
         "library.emptyRecentlyDeleted" => app.session.source == lcc_engine::LibrarySource::RecentlyDeleted,
+        // the screen modes one by one, where the window changes in place (elsewhere: Next and Normal)
+        "view.screenModePrevious" | "view.screenModeMenubar" | "view.screenModeFull" => crate::screen_modes::in_place(app),
         // what only one view or kind of photo can use shows only there, so the menus stay short
         "compare.swap" | "compare.makeSelect" => app.ui.view == ViewMode::Compare,
         _ if id.starts_with("video.") => lcc_engine::cmd::video::active_video(&app.session).is_ok(),
@@ -458,6 +460,9 @@ pub fn checked(app: &LccApp, id: &str) -> Option<bool> {
         "view.fullScreenPreview" => Some(u.fullscreen),
         "view.lightsOut" => Some(u.lights_out != crate::module::LightsOut::Off),
         "view.enterFullScreen" => Some(app.window_is_fullscreen),
+        "view.screenModeNormal" if crate::screen_modes::in_place(app) => Some(u.screen_mode == crate::module::ScreenMode::Normal),
+        "view.screenModeMenubar" => Some(u.screen_mode == crate::module::ScreenMode::FullScreenMenu),
+        "view.screenModeFull" => Some(u.screen_mode == crate::module::ScreenMode::FullScreen),
         "panel.edit" => panel(RightPanel::Edit),
         "panel.profiles" => panel(RightPanel::Profiles),
         "panel.crop" => panel(RightPanel::Crop),

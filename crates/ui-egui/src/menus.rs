@@ -1438,9 +1438,13 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
         }
         "view.enterFullScreen" => {
             // applied by the host's frame logic (it knows the window's current state)
-            let on = p.get("on").and_then(Value::as_bool);
-            app.ui.window_fullscreen = Some(on.unwrap_or(!app.window_is_fullscreen));
-            Ok(json!({"windowFullscreen": app.ui.window_fullscreen}))
+            let on = p.get("on").and_then(Value::as_bool).unwrap_or(!app.window_is_fullscreen);
+            if crate::screen_modes::in_place(app) {
+                crate::screen_modes::request_native(app, on);
+            } else {
+                app.ui.window_fullscreen = Some(on);
+            }
+            Ok(json!({"windowFullscreen": on}))
         }
         "view.infoOverlay" => {
             app.ui.info_overlay = match p.get("mode").and_then(Value::as_str) {

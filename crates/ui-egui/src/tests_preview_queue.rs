@@ -1,14 +1,8 @@
-use std::time::Duration;
-
-use lcc_engine::activity::Cancel;
 use lcc_engine::cmd::previews::{PreviewBuild, QueuedPreview};
 use serde_json::{Value, json};
 
-use crate::headless::Headless;
 use crate::menubar::{MenuNode, menu_bar};
 use crate::{LccApp, Services};
-
-const T: Duration = Duration::from_secs(60);
 
 fn app() -> LccApp {
     let mut session = lcc_engine::Session::with_demo();
@@ -93,42 +87,4 @@ fn asking_for_a_build_while_one_runs_says_it_waits() {
     let r = a.run("library.buildPreviews", json!({"size": "full"})).unwrap();
     assert_eq!(r["position"], 1, "{r}");
     assert_eq!(a.session.preview_queue.len(), 1);
-}
-
-#[test]
-fn full_screen_shows_the_running_tasks_top_right() {
-    let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
-    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
-    h.settle(T);
-    let r = h.request("ui.set", json!({"fullscreen": true}), T);
-    assert_eq!(r["ok"], true, "{r}");
-    h.step();
-    assert!(h.app.ui.fullscreen, "the full-screen preview");
-    let has = |h: &Headless, id: &str| h.app.widgets.iter().any(|(w, _)| w == id);
-    assert!(!has(&h, "activity:fullscreen"), "nothing runs, nothing shows");
-
-    let g = h.app.session.activity.start("export", "Exporting", Cancel::Yes);
-    g.progress(1, 4);
-    std::thread::sleep(Duration::from_millis(600));
-    h.step();
-    h.step();
-    assert!(has(&h, "activity:fullscreen"), "the running task shows");
-    assert!(has(&h, &format!("activity:fullscreen:bar:{}", g.id())), "with its bar");
-    let card = h.app.widgets.iter().find(|(w, _)| w == "activity:fullscreen").map(|(_, r)| *r).unwrap();
-    let screen = h.view.ctx.content_rect();
-    assert!(card.right() <= screen.right() + 0.5 && card.left() > screen.width() * 0.6, "top right: {card:?} of {screen:?}");
-    assert!(card.top() <= screen.top() + 60.0, "at the top: {card:?}");
-    assert!(h.painted_text().iter().any(|t| t == "Exporting"), "{:?}", h.painted_text());
-
-    let other = h.app.session.activity.start("previews", "Building previews", Cancel::Yes);
-    std::thread::sleep(Duration::from_millis(600));
-    h.step();
-    h.step();
-    assert!(h.painted_text().iter().any(|t| t.contains("2 operations in progress")), "{:?}", h.painted_text());
-
-    drop(g);
-    drop(other);
-    h.step();
-    h.step();
-    assert!(!has(&h, "activity:fullscreen"), "gone with the last task");
 }

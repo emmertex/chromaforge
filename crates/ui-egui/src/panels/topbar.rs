@@ -31,7 +31,8 @@ fn window_handle(app: &LccApp, ui: &mut egui::Ui, bar: Rect, search_rect: Rect) 
         None
     };
     if let Some(g) = gesture {
-        let window = WindowState { maximized: ui.input(|i| i.viewport().maximized).unwrap_or(false), fullscreen: app.window_is_fullscreen };
+        let window =
+            WindowState { maximized: ui.input(|i| i.viewport().maximized).unwrap_or(false), fullscreen: crate::screen_modes::no_title_bar(app) };
         if let Some(cmd) = command_for(g, window) {
             ui.ctx().send_viewport_cmd(cmd);
         }
@@ -45,17 +46,17 @@ fn height(ctx: &egui::Context) -> f32 {
 
 /// How much of the window's top is its title bar: this bar, where the system draws the window buttons over it.
 pub(crate) fn title_bar_height(app: &LccApp, ctx: &egui::Context) -> f32 {
-    if app.integrated_titlebar && !app.window_is_fullscreen { height(ctx) } else { 0.0 }
+    if app.integrated_titlebar && !crate::screen_modes::no_title_bar(app) { height(ctx) } else { 0.0 }
 }
 
 /// How much of the title bar's left the system's window buttons take, for a screen that covers the whole window.
 pub(crate) fn window_buttons_width(app: &LccApp) -> f32 {
-    if app.integrated_titlebar && !app.window_is_fullscreen { 68.0 } else { 0.0 }
+    if app.integrated_titlebar && !crate::screen_modes::no_title_bar(app) { 68.0 } else { 0.0 }
 }
 
 pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
-    let left = match (app.integrated_titlebar, app.window_is_fullscreen) {
+    let left = match (app.integrated_titlebar, crate::screen_modes::no_title_bar(app)) {
         (true, false) => 78,
         (true, true) => 16,
         (false, _) => 10,

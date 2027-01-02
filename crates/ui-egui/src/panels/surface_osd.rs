@@ -289,7 +289,7 @@ pub fn on_photo_tool(app: &LccApp, ctx: &egui::Context) -> bool {
 }
 
 pub fn show(app: &mut LccApp, ctx: &egui::Context) {
-    app.surface.osd_held = on_photo_tool(app, ctx);
+    app.surface.osd_held = crate::screen_modes::photo_alone(app) || on_photo_tool(app, ctx);
     if app.surface.osd_held {
         // nothing over the photo; what changed meanwhile is not saved up for later either
         take_report(app);

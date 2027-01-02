@@ -924,9 +924,8 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context) {
             // P and U flag with Crop open too; X there swaps the crop aspect (#1866)
             cull(app, &f, json!({}), false);
         } else {
-            // in the full-screen preview (no panels) I cycles the info overlay instead
+            // the full-screen preview has no panels: I would open one behind it
             if f == "panel.info" && app.ui.fullscreen {
-                let _ = app.run("view.infoOverlay", json!({}));
                 continue;
             }
             // Delete acts on what's being edited: the active mask in the Masking panel, the selected

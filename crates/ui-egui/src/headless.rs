@@ -6850,10 +6850,8 @@ mod tests {
         h.settle(SETTLE);
     }
 
-    /// F: full-screen preview (arrows step, I cycles the info overlay, Esc exits); ⌘I cycles the
-    /// overlay in Detail; ⇧⌘F asks the host for window full screen. I to Off clears the photo of
-    /// all text (the shot-info strip and its pixel size go with the overlay, from photo to photo),
-    /// and G leaves the preview for the grid.
+    /// F: full-screen preview (arrows step, Esc exits, G leaves it for the grid) with no text over the photo, whatever
+    /// the info overlay is set to; ⌘I cycles the overlay in Detail; F11 asks the host for window full screen.
     #[test]
     fn full_screen_preview_covers_the_screen_and_f11_toggles_full_screen() {
         // issue #2: F must take the window full screen (over the taskbar) and give it back after
@@ -6881,7 +6879,7 @@ mod tests {
         h.request("ui.key", json!({"key": "F11"}), t);
         h.settle(SETTLE);
         assert!(!h.app.window_is_fullscreen, "F11 leaves full screen");
-        // in the preview: arrows step, I cycles the info overlay, Esc exits; ⌘I cycles the overlay in Detail
+        // in the preview: arrows step, I does nothing (its panel would open unseen), Esc exits; ⌘I cycles the overlay in Detail
         use crate::state::InfoOverlay;
         h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [vis[0]]}}), t);
         h.request("ui.key", json!({"key": "f"}), t);
@@ -6890,39 +6888,20 @@ mod tests {
         assert_eq!(h.app.session.active().map(|p| p.0), Some(vis[1]));
         let right = h.app.ui.right;
         h.request("ui.key", json!({"key": "i"}), t);
-        assert_eq!(h.app.ui.info_overlay, InfoOverlay::Basic);
+        assert_eq!(h.app.ui.info_overlay, InfoOverlay::Off);
         assert_eq!(h.app.ui.right, right, "I doesn't open the Info panel in full screen");
+        // the overlay on: still no text, from photo to photo
+        h.app.ui.info_overlay = InfoOverlay::Basic;
         let img = h.snapshot(SETTLE);
-        // no chrome: the frame's corners are black
         for (x, y) in [(2usize, 2usize), (997, 2), (2, 697), (997, 697)] {
             let c = img.pixels[y * 1000 + x];
             assert!(c.r() < 8 && c.g() < 8 && c.b() < 8, "({x},{y}) = {c:?}");
         }
-        assert!(h.app.widgets.iter().any(|(w, _)| w == "canvas:infoOverlay"));
-        // the shot-info strip follows the overlay: with it on, the strip and its pixel size show
-        let strip = |h: &Headless| h.app.widgets.iter().any(|(w, _)| w == "loupe:shotInfo");
-        let pixel_size = |h: &Headless| h.painted_text().iter().any(|s| s.contains('×'));
-        h.settle(SETTLE);
-        assert!(strip(&h), "the shot-info strip is up with the overlay on");
-        assert!(pixel_size(&h), "the strip ends in the pixel size: {:?}", h.painted_text());
-        // I to Off clears the photo of all text — the strip and the pixel size with it
-        h.request("ui.key", json!({"key": "i"}), t);
-        h.request("ui.key", json!({"key": "i"}), t);
-        assert_eq!(h.app.ui.info_overlay, InfoOverlay::Off);
-        h.settle(SETTLE);
-        assert!(!strip(&h), "I to Off hides the shot-info strip too");
-        assert!(!pixel_size(&h), "the pixel size is gone with the rest");
-        // and it stays hidden from photo to photo
+        assert_eq!(h.painted_text(), Vec::<String>::new());
         h.request("ui.key", json!({"key": "right"}), t);
         assert_eq!(h.app.session.active().map(|p| p.0), Some(vis[2]));
         h.settle(SETTLE);
-        assert!(!strip(&h), "the next photo is clear of text without pressing I again");
-        assert!(!pixel_size(&h));
-        // cycling the overlay back brings the strip back
-        h.request("ui.key", json!({"key": "i"}), t);
-        assert_eq!(h.app.ui.info_overlay, InfoOverlay::Basic);
-        h.settle(SETTLE);
-        assert!(strip(&h), "the strip returns with the overlay");
+        assert_eq!(h.painted_text(), Vec::<String>::new(), "the next photo is clear too");
         h.request("ui.key", json!({"key": "escape"}), t);
         assert!(!h.app.ui.fullscreen);
         assert_eq!(h.app.ui.view, crate::state::ViewMode::PhotoGrid, "Esc leaves full screen only, back to where it was entered");
@@ -6932,11 +6911,8 @@ mod tests {
         h.request("ui.key", json!({"key": "i", "cmd": true}), t);
         assert_eq!(h.app.ui.info_overlay, InfoOverlay::Off);
         h.settle(SETTLE);
-        // the overlay state carries into the next preview: entered with it Off, no strip shows
         h.request("ui.key", json!({"key": "f"}), t);
         assert!(h.app.ui.fullscreen);
-        h.settle(SETTLE);
-        assert!(!strip(&h), "the preview opened with the overlay Off has no strip");
         // G leaves the preview for the grid
         h.request("ui.key", json!({"key": "g"}), t);
         assert!(!h.app.ui.fullscreen, "G leaves the full-screen preview");
