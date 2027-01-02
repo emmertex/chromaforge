@@ -1920,3 +1920,153 @@ fn a_job_at_the_background_priority_is_not_background() {
     assert!(p.is_queued(2), "one below it waits");
     let _ = end.send(());
 }
+
+/// A queued write of a photo's latest picture does not come after a later one written at once (a
+/// preview build) and put the earlier picture back (#2295).
+#[test]
+fn a_queued_latest_write_never_undoes_a_later_one() {
+    let dir = temp_dir("latest-late");
+    let cache = Arc::new(PreviewCache::with_disk(1 << 27, &dir, 1 << 30));
+    let g = cache.generation();
+    let (alias, early, late) = (hash_bytes(b"alias"), hash_bytes(b"early"), hash_bytes(b"late"));
+    // (the writer is busy with these while the two writes of the alias are made)
+    for i in 0..8u8 {
+        cache.put_deferred_at(g, hash_bytes(&[b'f', i]), Arc::new(gradient(1500, 1000, i)));
+    }
+    cache.put_latest_with(g, alias, early, Arc::new(gradient(40, 30, 1)), false, Some(b"early"));
+    cache.put_latest_with(g, alias, late, Arc::new(gradient(60, 30, 1)), true, Some(b"late"));
+    assert!(eventually(30, || cache.queued_bytes() == 0), "the queue drains");
+    let (got, record) = PreviewCache::with_disk(1 << 24, &dir, 1 << 30).get_latest_with(alias).unwrap();
+    assert_eq!((got.width, record.as_deref()), (60, Some(&b"late"[..])));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A photo's view through a slider drag at full quality (#2295): each render is one of a series, and is also the photo's
+/// latest picture. Only the last picture of the series reaches the disk, and its alias with it: the alias does not make a
+/// write of its own for every step.
+#[test]
+fn an_alias_of_a_series_is_written_once_with_its_last_picture() {
+    let dir = temp_dir("alias-series");
+    let cache = Arc::new(PreviewCache::with_disk(1 << 24, &dir, 1 << 30));
+    let g = cache.generation();
+    let alias = hash_bytes(b"latest view");
+    let real = |i: u8| hash_bytes(&[b'v', i]);
+    for i in 0..12u8 {
+        let img = Arc::new(gradient(64 + usize::from(i), 48, i));
+        cache.put_deferred_series(g, 1, real(i), img.clone());
+        cache.put_latest_with(g, alias, real(i), img, false, Some(&[i]));
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(eventually(30, || cache.queued_bytes() == 0), "the queue drains");
+    let writes = cache.disk().unwrap().writes.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(writes <= 3, "the last picture, the alias and its record at most, not one set for each of 12 renders: {writes}");
+    let next = PreviewCache::with_disk(1 << 24, &dir, 1 << 30);
+    assert!((0..11).all(|i| !next.has(real(i))), "none of the ones it replaced");
+    let (img, record) = next.get_latest_with(alias).unwrap();
+    assert_eq!((img.width, record.as_deref()), (75, Some(&[11u8][..])));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Two aliases in one series (the photo with its crop, then at once without): the first one's picture never comes from
+/// the series, and its alias is still written, with its own record.
+#[test]
+fn an_alias_whose_picture_was_replaced_in_its_series_is_still_written() {
+    let dir = temp_dir("alias-replaced");
+    let cache = Arc::new(PreviewCache::with_disk(1 << 24, &dir, 1 << 30));
+    let g = cache.generation();
+    for (name, w) in [(b"cropped", 40), (b"whole  ", 60)] {
+        let img = Arc::new(gradient(w, 30, 1));
+        let (alias, real) = (hash_bytes(name), hash_bytes(&[name.as_slice(), b"real"].concat()));
+        cache.put_deferred_series(g, 1, real, img.clone());
+        cache.put_latest_with(g, alias, real, img, false, Some(name));
+    }
+    assert!(eventually(30, || cache.queued_bytes() == 0), "the queue drains");
+    let next = PreviewCache::with_disk(1 << 24, &dir, 1 << 30);
+    let (img, record) = next.get_latest_with(hash_bytes(b"cropped")).unwrap();
+    assert_eq!((img.width, record.as_deref()), (40, Some(&b"cropped"[..])));
+    let (img, record) = next.get_latest_with(hash_bytes(b"whole  ")).unwrap();
+    assert_eq!((img.width, record.as_deref()), (60, Some(&b"whole  "[..])));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A latest picture waiting with its series shares its pixels, so it takes nothing from the room for queued writes:
+/// a drag of pictures bigger than half of that room still reaches the disk.
+#[test]
+fn a_waiting_latest_picture_is_not_counted_against_the_series_that_holds_it() {
+    let dir = temp_dir("alias-budget");
+    let mut cache = PreviewCache::with_disk(1 << 24, &dir, 1 << 30);
+    cache.max_queued = cost(&gradient(100, 100, 0)) * 3 / 2;
+    let cache = Arc::new(cache);
+    let g = cache.generation();
+    let alias = hash_bytes(b"latest view");
+    for i in 0..4u8 {
+        let img = Arc::new(gradient(100, 100, i));
+        let real = hash_bytes(&[b'v', i]);
+        cache.put_deferred_series(g, 1, real, img.clone());
+        assert!(cache.put_latest(g, alias, real, img, false), "render {i} is taken");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(eventually(30, || cache.queued_bytes() == 0), "the queue drains");
+    let next = PreviewCache::with_disk(1 << 24, &dir, 1 << 30);
+    assert!(next.has(hash_bytes(&[b'v', 3])) && next.get_latest(alias).is_some());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A latest picture still waiting with its series is written when the cache is dropped, like the picture.
+#[test]
+fn a_waiting_latest_picture_is_written_when_the_cache_is_dropped() {
+    let dir = temp_dir("alias-dropped");
+    let cache = Arc::new(PreviewCache::with_disk(1 << 24, &dir, 1 << 30));
+    let g = cache.generation();
+    let (alias, real) = (hash_bytes(b"latest view"), hash_bytes(b"real"));
+    let img = Arc::new(gradient(64, 48, 1));
+    cache.put_deferred_series(g, 1, real, img.clone());
+    cache.put_latest(g, alias, real, img, false);
+    drop(cache);
+    assert!(eventually(30, || PreviewCache::with_disk(1 << 24, &dir, 1 << 30).get_latest(alias).is_some()));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A picture written at once (a preview build) is not undone by an earlier one still waiting with its series.
+#[test]
+fn a_waiting_latest_picture_never_undoes_a_later_one() {
+    let dir = temp_dir("alias-waiting-late");
+    let cache = Arc::new(PreviewCache::with_disk(1 << 24, &dir, 1 << 30));
+    let g = cache.generation();
+    let (alias, early, late) = (hash_bytes(b"alias"), hash_bytes(b"early"), hash_bytes(b"late"));
+    let img = |w| Arc::new(gradient(w, 30, 1));
+    let first = img(40);
+    cache.put_deferred_series(g, 1, early, first.clone());
+    cache.put_latest_with(g, alias, early, first, false, Some(b"early"));
+    cache.put_latest_with(g, alias, late, img(60), true, Some(b"late"));
+    assert!(eventually(30, || cache.queued_bytes() == 0), "the queue drains");
+    let (got, record) = PreviewCache::with_disk(1 << 24, &dir, 1 << 30).get_latest_with(alias).unwrap();
+    assert_eq!((got.width, record.as_deref()), (60, Some(&b"late"[..])));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A write made at once that has to wait its turn does not drop a picture queued while it waited, and does not put
+/// its own, earlier one over it (#2295).
+#[test]
+fn a_waiting_immediate_latest_write_never_undoes_a_later_queued_one() {
+    let dir = temp_dir("latest-waiting");
+    let cache = Arc::new(PreviewCache::with_disk(1 << 24, &dir, 1 << 30));
+    let g = cache.generation();
+    let (alias, a, b) = (hash_bytes(b"alias"), hash_bytes(b"a"), hash_bytes(b"b"));
+    // (holds the alias's turn, so the immediate write of A stops there)
+    let writes = cache.latest_writes.clone();
+    let turn = writes.order(alias);
+    let waiting = {
+        let cache = cache.clone();
+        std::thread::spawn(move || cache.put_latest_with(g, alias, a, Arc::new(gradient(40, 30, 1)), true, Some(b"a")))
+    };
+    // (B is queued only once A has noted its write, and A can't make it before the turn is let go)
+    assert!(eventually(30, || writes.queued.lock().is_ok_and(|q| q.of.contains_key(&alias))), "A waits");
+    cache.put_latest_with(g, alias, b, Arc::new(gradient(60, 30, 1)), false, Some(b"b"));
+    drop(turn);
+    assert!(waiting.join().is_ok_and(|saved| saved));
+    assert!(eventually(30, || cache.queued_bytes() == 0), "the queue drains");
+    let (got, record) = PreviewCache::with_disk(1 << 24, &dir, 1 << 30).get_latest_with(alias).unwrap();
+    assert_eq!((got.width, record.as_deref()), (60, Some(&b"b"[..])));
+    let _ = std::fs::remove_dir_all(dir);
+}

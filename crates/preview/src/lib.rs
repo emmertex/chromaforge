@@ -32,8 +32,53 @@ struct Write {
     cost: usize,
     /// Coalesces writes in a series until quiet for [`SERIES_QUIET`].
     series: Option<u64>,
+    /// `img` is the one a series is waiting to write: it takes no memory of its own.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    shared: bool,
     /// `Some` when `key` is a photo's latest picture, written together with its record (if any).
-    latest: Option<Option<Arc<[u8]>>>,
+    latest: Option<LatestWrite>,
+}
+
+/// What a queued write of a photo's latest picture carries.
+struct LatestWrite {
+    /// The key the same picture is kept under: while that waits in a series, so does this write.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    real: Hash128,
+    record: Option<Arc<[u8]>>,
+    /// Which queued write of this alias it is (`Queued`).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    serial: u64,
+}
+
+/// The writes of latest pictures still to be made that count. A write asked for later, made at once or queued,
+/// takes the place of the one before it, which is then dropped instead of undoing it.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct Queued {
+    /// The serial of the last one noted.
+    serial: u64,
+    /// By alias, the serial of the write to make.
+    of: std::collections::HashMap<Hash128, u64>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Queued {
+    /// The next serial, now the one of the write of `alias` to make.
+    fn note(&mut self, alias: Hash128) -> u64 {
+        self.serial = self.serial.wrapping_add(1);
+        self.of.insert(alias, self.serial);
+        self.serial
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct LatestWrites {
+    /// Never held across a disk access: queueing does not wait for a write.
+    queued: Mutex<Queued>,
+    /// One of them, by alias ([`LatestWrites::order`]), is held from telling whether a write still counts until it
+    /// is made, so that none comes between. Several, so that preview builds still write side by side.
+    disk: [Mutex<()>; 16],
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -48,6 +93,27 @@ const MAX_ALIASES: usize = 1 << 16;
 struct Latest {
     real: Hash128,
     record: Option<Arc<[u8]>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl LatestWrites {
+    /// Held across a write of `alias`'s picture.
+    fn order(&self, alias: Hash128) -> Option<std::sync::MutexGuard<'_, ()>> {
+        self.disk.get((alias.0 % 16) as usize).map(|m| m.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+
+    /// Make the write `serial` of `alias`, unless another one has taken its place.
+    fn make(&self, alias: Hash128, serial: u64, write: impl FnOnce()) {
+        let _order = self.order(alias);
+        {
+            let mut queued = self.queued.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if queued.of.get(&alias) != Some(&serial) {
+                return;
+            }
+            queued.of.remove(&alias);
+        }
+        write();
+    }
 }
 
 type Generation = Arc<RwLock<Option<u64>>>;
@@ -71,10 +137,15 @@ pub struct PreviewCache {
     /// The writer thread's queue (started with the first deferred write), and the bytes waiting in it.
     #[cfg(not(target_arch = "wasm32"))]
     writer: Mutex<Option<std::sync::mpsc::Sender<Write>>>,
-    queued: Arc<AtomicUsize>,
-    /// The bytes of each series' newest queued image: the next one of the series replaces it.
     #[cfg(not(target_arch = "wasm32"))]
-    series_queued: Arc<Mutex<std::collections::HashMap<u64, usize>>>,
+    latest_writes: Arc<LatestWrites>,
+    queued: Arc<AtomicUsize>,
+    /// Of those, the bytes that are a series' own picture ([`Write::shared`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    shared: Arc<AtomicUsize>,
+    /// The bytes and key of each series' newest queued image: the next one of the series replaces it.
+    #[cfg(not(target_arch = "wasm32"))]
+    series_queued: Arc<Mutex<std::collections::HashMap<u64, (usize, Hash128)>>>,
     /// [`MAX_QUEUED_BYTES`] (tests lower it).
     #[cfg(not(target_arch = "wasm32"))]
     max_queued: usize,
@@ -94,7 +165,11 @@ impl PreviewCache {
             latest: Mutex::new(Default::default()),
             #[cfg(not(target_arch = "wasm32"))]
             writer: Mutex::new(None),
+            #[cfg(not(target_arch = "wasm32"))]
+            latest_writes: Default::default(),
             queued: Arc::new(AtomicUsize::new(0)),
+            #[cfg(not(target_arch = "wasm32"))]
+            shared: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             series_queued: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -298,7 +373,7 @@ impl PreviewCache {
         let c = cost(&img);
         self.mem.lock().unwrap_or_else(|e| e.into_inner()).insert(key, img.clone(), c);
         drop(current);
-        self.write_deferred(Write { generation, key, img, cost: c, series, latest: None });
+        self.write_deferred(Write { generation, key, img, cost: c, series, shared: false, latest: None });
     }
 
     /// `img`, just kept under `real` (by [`Self::put_at`] or [`Self::put_deferred_at`]), is also
@@ -338,10 +413,28 @@ impl PreviewCache {
         // (the photo's only picture of its edit, until its next render: pruned last)
         d.keep_last_one(alias);
         if now || cfg!(target_arch = "wasm32") {
+            // (a write of an earlier picture still queued, or being made, does not come after this one; nor does this
+            // one come after a later one queued or asked for while it waits its turn)
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let serial = self.latest_writes.queued.lock().unwrap_or_else(std::sync::PoisonError::into_inner).note(alias);
+                let mut saved = true;
+                self.latest_writes.make(alias, serial, || saved = d.put_latest(alias, &img, meta));
+                saved
+            }
+            #[cfg(target_arch = "wasm32")]
             d.put_latest(alias, &img, meta)
         } else {
             let c = cost(&img);
-            self.write_deferred(Write { generation, key: alias, img, cost: c, series: None, latest: Some(meta.map(Arc::from)) })
+            self.write_deferred(Write {
+                generation,
+                key: alias,
+                img,
+                cost: c,
+                series: None,
+                shared: false,
+                latest: Some(LatestWrite { real, record: meta.map(Arc::from), serial: 0 }),
+            })
         }
     }
 
@@ -427,7 +520,7 @@ impl PreviewCache {
         {
             let _ = (write.generation, write.series, write.cost);
             match &write.latest {
-                Some(record) => d.put_latest(write.key, &write.img, record.as_deref()),
+                Some(latest) => d.put_latest(write.key, &write.img, latest.record.as_deref()),
                 None => d.put_shared(write.key, &write.img),
             }
         }
@@ -436,10 +529,12 @@ impl PreviewCache {
             let (key, c, series, latest) = (write.key, write.cost, write.series, write.latest.is_some());
             let mut series_queued = self.series_queued.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             // (the queued image of the same series makes way for this one)
-            let replaced = series.and_then(|s| series_queued.get(&s).copied()).unwrap_or(0);
-            let others = self.queued.load(Ordering::Relaxed).saturating_sub(replaced);
+            let replaced = series.and_then(|s| series_queued.get(&s)).map_or(0, |q| q.0);
+            let others = self.queued.load(Ordering::Relaxed).saturating_sub(replaced).saturating_sub(self.shared.load(Ordering::Relaxed));
+            // (a latest picture that a series is waiting to write is the same pixels: it adds nothing)
+            let shared = write.latest.as_ref().is_some_and(|l| series_queued.values().any(|q| q.1 == l.real));
             // (one image alone is always taken: a big one would otherwise never be written)
-            if others > 0 && others.saturating_add(c) > self.max_queued {
+            if !shared && others > 0 && others.saturating_add(c) > self.max_queued {
                 log::debug!("preview cache: disk writes are behind; this one is skipped (the image stays in memory)");
                 d.note_skipped_write(key, latest);
                 return false;
@@ -452,22 +547,41 @@ impl PreviewCache {
                 d.note_no_writer(key, latest);
                 return false;
             };
+            // (held across the send: the writer can't look for the serial before it is noted)
+            let mut latest_queued = self.latest_writes.queued.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut write = write;
+            write.shared = shared;
+            let serial = latest_queued.serial.wrapping_add(1);
+            if let Some(l) = write.latest.as_mut() {
+                l.serial = serial;
+            }
             self.queued.fetch_add(c, Ordering::Relaxed);
+            if shared {
+                self.shared.fetch_add(c, Ordering::Relaxed);
+            }
             if tx.send(write).is_err() {
                 self.queued.fetch_sub(c, Ordering::Relaxed);
+                if shared {
+                    self.shared.fetch_sub(c, Ordering::Relaxed);
+                }
                 *writer = None;
                 d.note_no_writer(key, latest);
                 return false;
             }
+            if latest {
+                latest_queued.serial = serial;
+                latest_queued.of.insert(key, serial);
+            }
             if let Some(s) = series {
-                series_queued.insert(s, c);
+                series_queued.insert(s, (c, key));
             }
             true
         }
     }
 
     /// The thread that makes the deferred disk writes, one after another; a series' writes wait until it is quiet
-    /// and only its last is made. It holds the disk cache and the generation, not this cache, so it ends once the
+    /// and only its last is made. A latest picture whose series is waiting waits with it, so that a drag writes its
+    /// latest picture once, and after the picture, so that the two can be names of one file. It holds the disk cache and the generation, not this cache, so it ends once the
     /// cache is dropped (its queue's sender with it), writing what it still holds first. A retired cache's writes
     /// are not made.
     #[cfg(not(target_arch = "wasm32"))]
@@ -476,27 +590,46 @@ impl PreviewCache {
         let (tx, rx) = std::sync::mpsc::channel::<Write>();
         let generation = self.generation.clone();
         let queued = self.queued.clone();
+        let shared = self.shared.clone();
+        let latest_writes = self.latest_writes.clone();
         let series_queued = self.series_queued.clone();
         let spawned = std::thread::Builder::new().name("lc-preview-write".into()).spawn(move || {
+            // (a job that is done with: written, or replaced before it was)
+            let release = |job: &Write| {
+                if job.shared {
+                    shared.fetch_sub(job.cost, Ordering::Relaxed);
+                }
+                queued.fetch_sub(job.cost, Ordering::Relaxed);
+            };
             let write = |job: Write| {
                 {
                     let current = generation.read().unwrap_or_else(std::sync::PoisonError::into_inner);
                     if *current == Some(job.generation) {
                         // (a failure is counted and remembered by the disk cache)
-                        let _ = match &job.latest {
-                            Some(record) => disk.put_latest(job.key, &job.img, record.as_deref()),
-                            None => disk.put_shared(job.key, &job.img),
-                        };
+                        match &job.latest {
+                            Some(latest) => latest_writes.make(job.key, latest.serial, || {
+                                let _ = disk.put_latest(job.key, &job.img, latest.record.as_deref());
+                            }),
+                            None => {
+                                let _ = disk.put_shared(job.key, &job.img);
+                            }
+                        }
                     }
                 }
                 if let Some(s) = job.series {
                     series_queued.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&s);
                 }
-                queued.fetch_sub(job.cost, Ordering::Relaxed);
+                release(&job);
             };
             let mut held: std::collections::HashMap<u64, (Write, std::time::Instant)> = std::collections::HashMap::new();
+            // latest pictures that wait with their series: alias -> (its write, since when)
+            let mut waiting: std::collections::HashMap<Hash128, (Write, std::time::Instant)> = std::collections::HashMap::new();
             loop {
-                let next = if held.is_empty() { rx.recv().map_err(|_| RecvTimeoutError::Disconnected) } else { rx.recv_timeout(SERIES_QUIET / 4) };
+                let next = if held.is_empty() && waiting.is_empty() {
+                    rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+                } else {
+                    rx.recv_timeout(SERIES_QUIET / 4)
+                };
                 match next {
                     Ok(job) => match job.series {
                         Some(series) => {
@@ -505,11 +638,23 @@ impl PreviewCache {
                                 queued.fetch_sub(old.cost, Ordering::Relaxed);
                             }
                         }
-                        None => write(job),
+                        None => {
+                            // (what this alias was waiting to write is not written any more)
+                            if job.latest.is_some()
+                                && let Some((old, _)) = waiting.remove(&job.key)
+                            {
+                                release(&old);
+                            }
+                            if job.latest.as_ref().is_some_and(|l| held.values().any(|(w, _)| w.key == l.real)) {
+                                waiting.insert(job.key, (job, std::time::Instant::now()));
+                            } else {
+                                write(job);
+                            }
+                        }
                     },
                     Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => {
-                        for (job, _) in held.into_values() {
+                        for (job, _) in held.into_values().chain(waiting.into_values()) {
                             write(job);
                         }
                         return;
@@ -518,6 +663,20 @@ impl PreviewCache {
                 let quiet: Vec<u64> = held.iter().filter(|(_, (_, at))| at.elapsed() >= SERIES_QUIET).map(|(s, _)| *s).collect();
                 for series in quiet {
                     if let Some((job, _)) = held.remove(&series) {
+                        write(job);
+                    }
+                }
+                // (quiet for as long as a series: between a series' next picture and its latest write, the one waiting
+                // here names a picture that is no longer held, and must not be written for that)
+                let ready: Vec<Hash128> = waiting
+                    .iter()
+                    .filter(|(_, (job, at))| {
+                        at.elapsed() >= SERIES_QUIET && !job.latest.as_ref().is_some_and(|l| held.values().any(|(w, _)| w.key == l.real))
+                    })
+                    .map(|(alias, _)| *alias)
+                    .collect();
+                for alias in ready {
+                    if let Some((job, _)) = waiting.remove(&alias) {
                         write(job);
                     }
                 }
