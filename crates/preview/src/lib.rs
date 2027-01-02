@@ -50,15 +50,25 @@ struct LatestWrite {
     serial: u64,
 }
 
-/// The queued writes of latest pictures that still count. A write made at once, or queued later,
-/// takes the place of the one queued before it, which is then dropped instead of undoing it.
+/// The writes of latest pictures still to be made that count. A write asked for later, made at once or queued,
+/// takes the place of the one before it, which is then dropped instead of undoing it.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 struct Queued {
-    /// The serial of the last one queued.
+    /// The serial of the last one noted.
     serial: u64,
     /// By alias, the serial of the write to make.
     of: std::collections::HashMap<Hash128, u64>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Queued {
+    /// The next serial, now the one of the write of `alias` to make.
+    fn note(&mut self, alias: Hash128) -> u64 {
+        self.serial = self.serial.wrapping_add(1);
+        self.of.insert(alias, self.serial);
+        self.serial
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -92,7 +102,7 @@ impl LatestWrites {
         self.disk.get((alias.0 % 16) as usize).map(|m| m.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
     }
 
-    /// Make the queued write `serial` of `alias`, unless another one has taken its place.
+    /// Make the write `serial` of `alias`, unless another one has taken its place.
     fn make(&self, alias: Hash128, serial: u64, write: impl FnOnce()) {
         let _order = self.order(alias);
         {
@@ -403,11 +413,16 @@ impl PreviewCache {
         // (the photo's only picture of its edit, until its next render: pruned last)
         d.keep_last_one(alias);
         if now || cfg!(target_arch = "wasm32") {
-            // (a write of an earlier picture still queued, or being made, does not come after this one)
+            // (a write of an earlier picture still queued, or being made, does not come after this one; nor does this
+            // one come after a later one queued or asked for while it waits its turn)
             #[cfg(not(target_arch = "wasm32"))]
-            let _order = self.latest_writes.order(alias);
-            #[cfg(not(target_arch = "wasm32"))]
-            self.latest_writes.queued.lock().unwrap_or_else(std::sync::PoisonError::into_inner).of.remove(&alias);
+            {
+                let serial = self.latest_writes.queued.lock().unwrap_or_else(std::sync::PoisonError::into_inner).note(alias);
+                let mut saved = true;
+                self.latest_writes.make(alias, serial, || saved = d.put_latest(alias, &img, meta));
+                saved
+            }
+            #[cfg(target_arch = "wasm32")]
             d.put_latest(alias, &img, meta)
         } else {
             let c = cost(&img);
