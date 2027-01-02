@@ -866,8 +866,10 @@ fn prepare(
         let id = PhotoId(key.parse::<u64>().map_err(|_| PrepareError::Failed(format!("{key:?} is not a photo id")))?);
         let photo = s.catalog.photo(id).ok_or_else(|| PrepareError::Failed(format!("no photo {key}")))?;
         infos.insert(key.clone(), photo_info_at(&s.catalog, photo, doc.text_codes, numbers.get(key.as_str()).copied().unwrap_or(0)));
-        let job =
-            s.export_job(id, size.side, size.side, OutputSpace::Srgb, depth).map_err(|why| PrepareError::Failed(format!("photo {key}: {why}")))?;
+        let name = photo.file_name.clone();
+        let job = s
+            .export_job(id, size.side, size.side, OutputSpace::Srgb, depth)
+            .map_err(|why| PrepareError::Failed(crate::export::naming(&name, why)))?;
         jobs.push((key, job));
     }
     Ok(Prepared { jobs, infos, claim, warning: below_resolution_warning(doc, &shapes, dpi), finish: None, scratch, width, held })
@@ -940,7 +942,11 @@ pub fn run_jobs_watched(
             })
         };
         for (key, image) in done {
-            let (mut image, d) = image.map_err(|why| RenderStop::Failed(format!("photo {key}: {why}")))?;
+            let (mut image, d) = image.map_err(|why| {
+                // the file name, which a person can look for, rather than the library's number for the photo
+                let name = infos.get(&key).map_or(key.as_str(), |i| i.filename.as_str());
+                RenderStop::Failed(crate::export::naming(name, why))
+            })?;
             if let Some(finish) = &finish {
                 finish.apply8(&mut image);
             }
@@ -3962,7 +3968,33 @@ mod tests {
         std::fs::write(&file, b"not a picture any more").unwrap();
         let out = dir.join("page.jpg");
         let e = s.execute("print.render", &json!({"document": square_doc(id, 72.0), "path": out.to_string_lossy()})).unwrap_err().to_string();
-        assert!(e.contains(&format!("photo {id}")), "{e}");
+        assert!(e.contains("one.png") && !e.contains(&format!("photo {id}")), "{e}");
+        assert!(!out.exists());
+    }
+
+    /// A spot too large for memory is reported with the photo's file name, which a person can look for.
+    #[test]
+    fn a_print_names_the_photo_whose_spot_is_too_large() {
+        let mut s = Session::with_demo();
+        let id = s.visible_cloned()[0];
+        let mut d = (*s.develop_of(id).expect("develop")).clone();
+        d.spots = vec![lcc_develop::Spot {
+            points: vec![lcc_geom::Point::new(0.43, 0.57)],
+            size: 0.05,
+            source_offset: Some(lcc_geom::Point::new(0.2, 0.0)),
+            ..Default::default()
+        }];
+        s.set_develop(id, d, "Heal").expect("set");
+        let name = s.catalog.photo(id).expect("photo").file_name.clone();
+        let dir = lcc_testkit::TempDir::new("print-spot-names");
+        let out = dir.join("page.jpg");
+        lcc_pipeline::spot_memory::hold_notices_for_test();
+        lcc_pipeline::spot_memory::limit_for_test(Some(1));
+        let refused = s.execute("print.render", &json!({"document": square_doc(id.0, 72.0), "path": out.to_string_lossy()}));
+        lcc_pipeline::spot_memory::limit_for_test(None);
+        let e = refused.expect_err("the spot can't be healed").to_string();
+        assert!(e.contains(&format!("{name}: ")) && e.contains("healing or fill spot"), "{e}");
+        assert!(!e.contains(&format!("photo {}", id.0)), "{e}");
         assert!(!out.exists());
     }
 

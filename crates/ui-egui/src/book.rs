@@ -1500,7 +1500,7 @@ fn toolbar(ui: &mut egui::Ui, app: &mut LccApp, r: Rect) {
                         Ok(files) => {
                             ui.label(egui::RichText::new(crate::i18n::tr_format!("Exported {n} file(s)", n = files.len())).color(t.text_dim))
                         }
-                        Err(e) => ui.label(egui::RichText::new(e.clone()).color(Color32::from_rgb(230, 90, 80))),
+                        Err(e) => ui.label(egui::RichText::new(crate::command_error::in_language(e)).color(Color32::from_rgb(230, 90, 80))),
                     };
                 }
             });
