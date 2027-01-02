@@ -5,10 +5,10 @@
 //! pixel off: merged frames that far apart blur the result. Here the motion is fitted again at
 //! full size:
 //!
-//! 1. **Sites.** The reference is cut into a grid of cells (≈ [`CELLS`] along the long edge); in
-//!    each, the [`PATCH`]-pixel square with the most two-dimensional texture (the smaller
-//!    eigenvalue of its gradient structure tensor, so a straight edge, which only fixes one
-//!    direction, doesn't count) is a site.
+//! 1. **Sites.** The reference is cut into a grid of cells (≈ [`CELLS`] along the long edge, four
+//!    times as many for a focus stack: [`dense_sites`]); in each, the [`PATCH`]-pixel square with
+//!    the most two-dimensional texture (the smaller eigenvalue of its gradient structure tensor,
+//!    so a straight edge, which only fixes one direction, doesn't count) is a site.
 //! 2. **Matching.** Each site's patch is compared with the frame resampled through the current
 //!    alignment, by normalised cross-correlation (immune to the frames' different brightness and
 //!    contrast) over integer offsets within a search radius, counting only pixels usable in both
@@ -20,7 +20,8 @@
 //!    one, as [`crate::align::align_pair`] does. A second, narrower pass starts from that fit.
 //!
 //! When too few patches match, or the fit isn't a plausible handheld motion, the alignment found
-//! on the small versions stays. (The refined fit is not scored against that start.)
+//! on the small versions stays. (The refined fit is not scored against that start here; a focus stack
+//! also refuses one that moves a corner too far from it.)
 
 use lcc_geom::{Homography, Point};
 use lcc_raster::{Plane, Rgb32f};
@@ -33,6 +34,9 @@ use crate::ransac::Model;
 pub const PATCH: usize = 48;
 /// Cells along the long edge (sites are picked one per cell).
 pub const CELLS: usize = 24;
+/// The same for a focus stack ([`dense_sites`]): two neighbours are sharp together only in a thin slice, and a grid of
+/// [`CELLS`] puts too few patches in it (in a macro stack of about 200 photos, 80 could be refined with 24 cells and 169 with 96).
+const DENSE_CELLS: usize = 96;
 /// RANSAC inlier threshold at full resolution (pixels).
 pub const THRESH: f64 = 0.75;
 /// Weakest correlation peak a match may have.
@@ -82,13 +86,29 @@ pub struct Match {
 /// Top-left corners of the patches to match: one per cell, where the reference has the most
 /// two-dimensional texture, `margin` pixels clear of the edges.
 pub fn sites(reference: &Plane, margin: usize) -> Vec<(usize, usize)> {
+    sites_in(reference, margin, CELLS)
+}
+
+/// [`sites`] on a grid of [`DENSE_CELLS`], without those whose contrast no match would accept (most of a focus stack's
+/// frame is blurred, and trying them all takes longer than everything else).
+pub fn dense_sites(reference: &Plane, margin: usize) -> Vec<(usize, usize)> {
+    let mut s = sites_in(reference, margin, DENSE_CELLS);
+    s.retain(|&(x, y)| {
+        let usable = (y..y + PATCH).flat_map(|v| (x..x + PATCH).map(move |u| reference.get(u, v) as f64)).filter(|v| v.is_finite());
+        let (n, sum, sq) = usable.fold((0f64, 0f64, 0f64), |(n, s, q), v| (n + 1.0, s + v, q + v * v));
+        sq / n - (sum / n).powi(2) >= (MIN_STD as f64).powi(2)
+    });
+    s
+}
+
+fn sites_in(reference: &Plane, margin: usize, cells: usize) -> Vec<(usize, usize)> {
     let (w, h) = (reference.width, reference.height);
     let need = PATCH + 2 * margin;
     if w < need || h < need {
         return Vec::new();
     }
     let long = w.max(h);
-    let cell = long.div_ceil(CELLS).max(PATCH);
+    let cell = long.div_ceil(cells).max(PATCH);
     let (nx, ny) = ((w - 2 * margin) / cell, (h - 2 * margin) / cell);
     let (nx, ny) = (nx.max(1), ny.max(1));
     let (cw, chh) = ((w - 2 * margin) / nx, (h - 2 * margin) / ny);
@@ -264,14 +284,26 @@ pub const RECOVER_RADIUS: usize = 16;
 /// identity with [`RECOVER_RADIUS`]. `None` when too few patches match or no fit is a plausible
 /// handheld motion: the caller keeps what it had.
 pub fn fit(reference: &Plane, frame: &Plane, start: &Homography, radius: usize, seed: u64, models: &Models) -> Option<Alignment> {
+    // the sites for the widest search fit the narrower one too
+    fit_at(reference, &sites(reference, radius.max(2) + 2), frame, start, radius, seed, models)
+}
+
+/// [`fit`] to the patches at `sites` (from [`sites`] or [`dense_sites`], `radius + 2` pixels clear of the edges).
+pub fn fit_at(
+    reference: &Plane,
+    sites: &[(usize, usize)],
+    frame: &Plane,
+    start: &Homography,
+    radius: usize,
+    seed: u64,
+    models: &Models,
+) -> Option<Alignment> {
     let (w, ht) = (reference.width as f64, reference.height as f64);
     let r0 = radius.max(2);
-    // the sites for the widest search fit the narrower one too
-    let s = sites(reference, r0 + 2);
     let mut cur: Option<Alignment> = None;
     for r in [r0, 2] {
         let h = cur.as_ref().map_or(*start, |a| a.h);
-        let m: Vec<Match> = s.par_iter().filter_map(|&p| match_patch(reference, p, frame, &h, r)).collect();
+        let m: Vec<Match> = sites.par_iter().filter_map(|&p| match_patch(reference, p, frame, &h, r)).collect();
         if m.len() < MIN_MATCHES {
             break;
         }
