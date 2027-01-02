@@ -908,6 +908,12 @@ pub trait HdrOutput {
     /// The display's peak over SDR white right now when the window shows HDR (`> 1`), else
     /// `None` (an SDR display, HDR switched off in the OS, or unknown). Asked every frame.
     fn headroom(&mut self) -> Option<f32>;
+    /// The colour range of the monitor showing the window while that monitor is in HDR mode, where HDR views may
+    /// go beyond sRGB. `None` (the default): they stay sRGB. Called every frame, so asking the system is rationed by who
+    /// implements it.
+    fn gamut(&mut self) -> Option<lcc_pipeline::DisplaySpace> {
+        None
+    }
     /// Upload a linear-light render (3 floats per pixel, row-major, SDR white = 1, sRGB
     /// primaries) as the HDR texture of `slot`, replacing that slot's previous one (each slot
     /// keeps its own): a view's ([`render::HDR_LOUPE`]…), or one of a zoomed view's recent
@@ -1723,6 +1729,8 @@ pub struct LccApp {
     /// The display's headroom when the window shows HDR now ([`HdrOutput::headroom`]): the loupe
     /// then draws HDR edits from their HDR render ([`render::Slot::HdrView`]).
     pub hdr_headroom: Option<f32>,
+    /// The range HDR views are fitted to while the window shows HDR ([`HdrOutput::gamut`]).
+    pub(crate) hdr_gamut: Option<lcc_pipeline::DisplaySpace>,
     /// The Export screen's preview's HDR texture ([`export_preview`]), while it has one: freed
     /// when the screen closes or the preview shows SDR.
     pub export_preview_hdr: Option<egui::TextureId>,
@@ -2193,6 +2201,7 @@ impl LccApp {
             export_picture: Default::default(),
             export_zoom: Default::default(),
             hdr_headroom: None,
+            hdr_gamut: None,
             gpu_event_seen: 0,
             last_screen: egui::Vec2::ZERO,
             export_tuning_applied: None,
@@ -3633,6 +3642,7 @@ impl LccApp {
         if let Some(h) = self.services.hdr_output.as_mut() {
             self.hdr_headroom = h.headroom();
             self.hdr_display_sdr = self.hdr_headroom.is_none();
+            self.hdr_gamut = self.hdr_headroom.and_then(|_| h.gamut());
         }
         // zoomed HDR views keep their recent windows only where the GPU has room for them, and
         // the textures of windows nothing shows or keeps any more are freed at once

@@ -201,3 +201,29 @@ fn a_switch_of_mode_on_the_same_monitor_is_followed_both_ways() {
     }
     let _ = std::fs::remove_dir_all(&*dir);
 }
+
+/// The line about colours beyond sRGB is said only while the window has an HDR view with the monitor's range: not in
+/// a window opened while the monitor was in SDR, which has none after HDR is switched on in Windows.
+#[test]
+fn colours_beyond_srgb_are_mentioned_only_with_an_hdr_view() {
+    struct HdrWindow;
+    impl crate::HdrOutput for HdrWindow {
+        fn headroom(&mut self) -> Option<f32> {
+            Some(4.0)
+        }
+        fn gamut(&mut self) -> Option<lcc_pipeline::DisplaySpace> {
+            lcc_pipeline::DisplaySpace::of(lcc_pipeline::OutputSpace::DisplayP3, 3)
+        }
+        fn upload(&mut self, _: u8, _: usize, _: usize, _: &[f32]) -> Result<egui::TextureId, String> {
+            Ok(egui::TextureId::User(1))
+        }
+    }
+    const LINE: &str = "Only the HDR view shows colours";
+    let answer: Answer = Arc::new(Mutex::new(Some(ScreenManaged::Hdr)));
+    let mut h = open(Some(&answer), "");
+    assert!(says(&h, "Windows manages this monitor's colours while it is in HDR"));
+    assert!(!says(&h, LINE), "no HDR view in this window");
+    h.app.services.hdr_output = Some(Box::new(HdrWindow));
+    frames(&mut h);
+    assert!(says(&h, LINE));
+}

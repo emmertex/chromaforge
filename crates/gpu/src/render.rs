@@ -1005,8 +1005,8 @@ pub fn render(
     fp.edge_pull = plan.edge_pull.clone();
     // soft proofing as the CPU's `finish` sets it up (an output-device table never gets here: see `render`)
     fp.proof = req.proof.map(|pr| pr.params(req.space));
-    // (a deep render is in the output space, as on the CPU: `finish::finish_deep`)
-    if let Some(d) = req.display.as_ref().filter(|_| !deep) {
+    // (of the deep renders only an HDR view's goes into a display's primaries, as on the CPU: `finish::finish_deep`)
+    if let Some(d) = req.display.as_ref() {
         fp.for_display(d, req.proof);
     }
     let present = Present {

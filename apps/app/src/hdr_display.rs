@@ -366,6 +366,9 @@ pub fn report(state: Option<&RenderState>) -> DisplayOutput {
     out
 }
 
+/// What reads the monitor's colour range.
+pub type GamutFn = Box<dyn FnMut() -> Option<lcc_pipeline::DisplaySpace>>;
+
 /// The loupe's HDR output in the desktop window ([`lcc_ui_egui::HdrOutput`]): the display's
 /// headroom (re-read every frame, as the window moves or the OS switches HDR / brightness),
 /// egui's paper-white scale, and the float textures of the views that show HDR edits (one per view).
@@ -378,6 +381,8 @@ pub struct WindowHdr {
     paper_white_override: Option<f32>,
     levels: Option<Levels>,
     upload_headroom: Option<f32>,
+    /// The monitor's colour range while it is in HDR mode ([`lcc_ui_egui::HdrOutput::gamut`]; Windows only).
+    gamut: Option<GamutFn>,
     textures: std::collections::HashMap<u8, (wgpu::Texture, egui::TextureId, [usize; 2])>,
     /// The adapter's memory once read (`lcc_gpumem`; the inner `None`: unknown).
     gpu_memory: Option<Option<u64>>,
@@ -400,9 +405,17 @@ impl WindowHdr {
             paper_white_override: paper_white(),
             levels: None,
             upload_headroom: None,
+            gamut: None,
             textures: std::collections::HashMap::new(),
             gpu_memory: None,
         }
+    }
+
+    /// Answer [`lcc_ui_egui::HdrOutput::gamut`] with `gamut`.
+    #[cfg(windows)]
+    pub fn with_gamut(mut self, gamut: GamutFn) -> Self {
+        self.gamut = Some(gamut);
+        self
     }
 
     /// The levels last applied ([`lcc_ui_egui::HdrOutput::headroom`]).
@@ -437,6 +450,10 @@ impl lcc_ui_egui::HdrOutput for WindowHdr {
         }
         let out = choose(self.extended.then_some(self.state.target_format), Platform::current(), l.headroom, disabled());
         if out.is_hdr() { l.headroom } else { None }
+    }
+
+    fn gamut(&mut self) -> Option<lcc_pipeline::DisplaySpace> {
+        self.gamut.as_mut().and_then(|read| read())
     }
 
     fn upload(&mut self, slot: u8, width: usize, height: usize, rgb: &[f32]) -> Result<egui::TextureId, String> {

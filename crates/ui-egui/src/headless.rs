@@ -6260,6 +6260,54 @@ mod tests {
         assert!(h.app.renderer.hdr_view.contains_key(&HDR_LOUPE));
     }
 
+    /// With a monitor range (a monitor in HDR mode), HDR views are asked for into it, the SDR rendition shows from the
+    /// float texture too, and an SDR photo doesn't.
+    #[test]
+    fn with_a_monitor_range_the_sdr_preview_is_an_hdr_view_too() {
+        /// The lowest and highest channel of the loupe's last picture.
+        type Range = std::rc::Rc<std::cell::Cell<(f32, f32)>>;
+        struct Fake(Range);
+        impl crate::HdrOutput for Fake {
+            fn headroom(&mut self) -> Option<f32> {
+                Some(4.0)
+            }
+            fn gamut(&mut self) -> Option<lcc_pipeline::DisplaySpace> {
+                lcc_pipeline::DisplaySpace::of(lcc_pipeline::OutputSpace::DisplayP3, 3)
+            }
+            fn upload(&mut self, view: u8, _: usize, _: usize, rgb: &[f32]) -> Result<egui::TextureId, String> {
+                if view == crate::render::HDR_LOUPE {
+                    self.0.set(rgb.iter().fold((f32::MAX, f32::MIN), |(lo, hi), v| (lo.min(*v), hi.max(*v))));
+                }
+                Ok(egui::TextureId::User(7 + u64::from(view)))
+            }
+        }
+        let t = Duration::from_secs(10);
+        let shown = Range::default();
+        let services = crate::Services { png: None, hdr_output: Some(Box::new(Fake(shown.clone()))), ..Default::default() };
+        let mut app = LccApp::new(lcc_engine::Session::with_demo(), services);
+        app.ui.view = crate::state::ViewMode::PhotoGrid;
+        let mut h = Headless::new(app, [1300.0, 900.0], 1.0);
+        h.request("ui.set", json!({"view": "detail"}), t);
+        let hdr_shown = |h: &Headless| h.app.loupe_shown.is_some_and(|(_, s)| s == "hdr");
+        assert!(h.settle(SETTLE));
+        assert!(!hdr_shown(&h), "an SDR photo stays as it was");
+        h.request("engine.execute", json!({"command": "develop.hdr", "params": {"enabled": true}}), t);
+        assert!(h.step_until(SETTLE, hdr_shown));
+        // bright and saturated: above SDR white in HDR, and beyond sRGB (a negative linear sRGB channel)
+        let r = h.request(
+            "engine.execute",
+            json!({"command": "develop.set", "params": {"values": {"light.exposure": 2.0, "color.saturation": 100.0}}}),
+            t,
+        );
+        assert_eq!(r["ok"], true, "{r}");
+        assert!(h.settle(SETTLE));
+        let (lo, hi) = shown.get();
+        assert!(lo < -0.01 && hi > 1.5, "the HDR picture, in the monitor's range: {lo}..{hi}");
+        h.app.ui.hdr_preview = false;
+        assert!(h.step_until(SETTLE, |h| hdr_shown(h) && shown.get().1 <= 1.25), "the SDR rendition: {:?}", shown.get());
+        assert!(shown.get().0 < -0.01, "still in the monitor's range: {:?}", shown.get());
+    }
+
     /// LR-HDR-SDRPREVIEW: Preview for SDR Display (under Visualize HDR) shows an HDR edit's SDR
     /// rendition on an HDR display, as View ▸ HDR Preview off does (one switch, two places); the
     /// SDR Rendition sliders say how to see them while the screen shows HDR. On a window that

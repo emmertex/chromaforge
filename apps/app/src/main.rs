@@ -37,6 +37,8 @@ mod displays;
 mod editors;
 mod first_frame;
 mod hdr_display;
+#[cfg(any(windows, test))]
+mod hdr_gamut_windows;
 mod hdr_probe;
 mod logging;
 mod logi_plugin;
@@ -1192,7 +1194,18 @@ fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::path::Path>
         system_theme: appearance::service(),
         // playing video frames graded on the window GPU (wgpu renderer only)
         video_gpu: cc.wgpu_render_state.as_ref().map(|s| Box::new(video_gpu::WindowVideoGpu::new(s)) as Box<dyn lcc_ui_egui::VideoGpu>),
-        hdr_output: cc.wgpu_render_state.as_ref().and_then(hdr_display::WindowHdr::new).map(|h| Box::new(h) as Box<dyn lcc_ui_egui::HdrOutput>),
+        hdr_output: cc.wgpu_render_state.as_ref().and_then(hdr_display::WindowHdr::new).map(|h| {
+            // Windows: while the window's monitor is in HDR, HDR views go out to that monitor's colour range
+            #[cfg(windows)]
+            let h = match window_handle(cc) {
+                Some(window) => {
+                    let mut range = hdr_gamut_windows::HdrGamut::new(window, cc.egui_ctx.clone());
+                    h.with_gamut(Box::new(move || range.space()))
+                }
+                None => h,
+            };
+            Box::new(h) as Box<dyn lcc_ui_egui::HdrOutput>
+        }),
         surface_store: surface_store(),
         pick_surface_file: Some(Box::new(|| {
             file_dialog()

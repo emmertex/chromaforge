@@ -774,7 +774,7 @@ fn basic_body(app: &mut LccApp, ui: &mut egui::Ui, cx: &Cx, d: &DevelopSettings)
             app.ui.toggle_flyout("sdrRendition");
         }
         if open {
-            let sdr_shown = !super::detail::hdr_shown(app);
+            let sdr_shown = app.hdr_headroom.is_none() || !app.ui.hdr_preview;
             if !sdr_shown {
                 egui::Frame::NONE.inner_margin(crate::widgets::row_margin(ui, egui::Margin { left: 12, right: 16, top: 2, bottom: 4 }, 2, 3)).show(
                     ui,
@@ -3676,7 +3676,7 @@ fn hdr_row(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings) {
         let r = ui.add_enabled(hdr_window, egui::Checkbox::new(&mut sdr, crate::i18n::tr("Preview for SDR Display")));
         register(ui.ctx(), "check:hdrSdrPreview", r.rect);
         let r = r
-            .on_hover_text(crate::i18n::tr("Show the photo as SDR displays and SDR exports show it, to adjust its SDR Rendition"))
+            .on_hover_text(crate::i18n::tr("Show the photo's SDR Rendition, to adjust it"))
             .on_disabled_hover_text(crate::i18n::tr(HDR_SDR_WINDOW_NOTE));
         if r.changed()
             && let Err(e) = app.run("view.hdrPreview", json!({"on": !sdr}))

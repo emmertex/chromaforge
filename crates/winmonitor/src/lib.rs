@@ -69,6 +69,20 @@ pub fn hdr(monitor: u64) -> Option<bool> {
     }
 }
 
+/// The device interface path of the monitor shown on `monitor` (`\\?\DISPLAY#…`), which names its registry entry
+/// (where its EDID is). `None` when Windows can't say, or this isn't Windows.
+pub fn device_path(monitor: u64) -> Option<String> {
+    #[cfg(windows)]
+    {
+        win::device_path(monitor)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = monitor;
+        None
+    }
+}
+
 #[cfg(windows)]
 const HDR_MODE: u32 = 2;
 
@@ -131,6 +145,7 @@ mod tests {
     fn nothing_is_answered_elsewhere() {
         assert_eq!(advanced_color(1), None);
         assert_eq!(hdr(1), None);
+        assert_eq!(device_path(1), None);
         assert_eq!(monitor_of_window(1), None);
         assert_eq!(registry_entry(1), None);
     }
@@ -141,5 +156,6 @@ mod tests {
         assert_eq!(registry_entry(0), None);
         assert_eq!(advanced_color(0), None);
         assert_eq!(hdr(0), None);
+        assert_eq!(device_path(0), None);
     }
 }
