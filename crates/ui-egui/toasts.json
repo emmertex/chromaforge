@@ -1765,6 +1765,10 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/panels/left.rs::album_label_menu::toast_error::<e>",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/panels/left.rs::folder_item::toast_error::<e>",
    "class": "failure"
   },
