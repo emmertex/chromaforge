@@ -1920,3 +1920,49 @@ fn a_job_at_the_background_priority_is_not_background() {
     assert!(p.is_queued(2), "one below it waits");
     let _ = end.send(());
 }
+
+/// A queued write of a photo's latest picture does not come after a later one written at once (a
+/// preview build) and put the earlier picture back (#2295).
+#[test]
+fn a_queued_latest_write_never_undoes_a_later_one() {
+    let dir = temp_dir("latest-late");
+    let cache = Arc::new(PreviewCache::with_disk(1 << 27, &dir, 1 << 30));
+    let g = cache.generation();
+    let (alias, early, late) = (hash_bytes(b"alias"), hash_bytes(b"early"), hash_bytes(b"late"));
+    // (the writer is busy with these while the two writes of the alias are made)
+    for i in 0..8u8 {
+        cache.put_deferred_at(g, hash_bytes(&[b'f', i]), Arc::new(gradient(1500, 1000, i)));
+    }
+    cache.put_latest_with(g, alias, early, Arc::new(gradient(40, 30, 1)), false, Some(b"early"));
+    cache.put_latest_with(g, alias, late, Arc::new(gradient(60, 30, 1)), true, Some(b"late"));
+    assert!(eventually(30, || cache.queued_bytes() == 0), "the queue drains");
+    let (got, record) = PreviewCache::with_disk(1 << 24, &dir, 1 << 30).get_latest_with(alias).unwrap();
+    assert_eq!((got.width, record.as_deref()), (60, Some(&b"late"[..])));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A write made at once that has to wait its turn does not drop a picture queued while it waited, and does not put
+/// its own, earlier one over it (#2295).
+#[test]
+fn a_waiting_immediate_latest_write_never_undoes_a_later_queued_one() {
+    let dir = temp_dir("latest-waiting");
+    let cache = Arc::new(PreviewCache::with_disk(1 << 24, &dir, 1 << 30));
+    let g = cache.generation();
+    let (alias, a, b) = (hash_bytes(b"alias"), hash_bytes(b"a"), hash_bytes(b"b"));
+    // (holds the alias's turn, so the immediate write of A stops there)
+    let writes = cache.latest_writes.clone();
+    let turn = writes.order(alias);
+    let waiting = {
+        let cache = cache.clone();
+        std::thread::spawn(move || cache.put_latest_with(g, alias, a, Arc::new(gradient(40, 30, 1)), true, Some(b"a")))
+    };
+    // (B is queued only once A has noted its write, and A can't make it before the turn is let go)
+    assert!(eventually(30, || writes.queued.lock().is_ok_and(|q| q.of.contains_key(&alias))), "A waits");
+    cache.put_latest_with(g, alias, b, Arc::new(gradient(60, 30, 1)), false, Some(b"b"));
+    drop(turn);
+    assert!(waiting.join().is_ok_and(|saved| saved));
+    assert!(eventually(30, || cache.queued_bytes() == 0), "the queue drains");
+    let (got, record) = PreviewCache::with_disk(1 << 24, &dir, 1 << 30).get_latest_with(alias).unwrap();
+    assert_eq!((got.width, record.as_deref()), (60, Some(&b"b"[..])));
+    let _ = std::fs::remove_dir_all(dir);
+}
