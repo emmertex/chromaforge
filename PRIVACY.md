@@ -1,19 +1,21 @@
 # Privacy policy
 
-Effective date: 2026-10-23
+Effective date: 2027-01-01
 
 This policy covers the app (desktop, command line, web and Android builds) published from this repository.
 
 ## What the app collects
 
 Nothing. The app has no analytics, telemetry, crash reporting, advertising, accounts or tracking. Your photos,
-catalog, edits, keywords, faces and settings stay on your device. The developers never receive any of it.
+catalog, edits, keywords, faces and settings stay on your device, unless you use a feature below that sends them to
+a service or computer you chose. The developers never receive any of it.
 
 ## When the app goes online
 
 The app works offline. It only connects to the network for the features below. None of these requests carries
-personal data beyond what any web request reveals to the server it goes to: your IP address, the time, and a
-User-Agent of the form `chromaforge/<version>`. No identifier for you or your device is sent.
+personal data beyond what any web request reveals to the server it goes to (your IP address, the time, and a
+User-Agent of the form `chromaforge/<version>`) and what the table lists. The app adds no identifier for you or your
+device. A service or server you give your own key or account to knows that the request is yours.
 
 | Feature | Server | What is sent | When | How to avoid it |
 |---|---|---|---|---|
@@ -23,6 +25,7 @@ User-Agent of the form `chromaforge/<version>`. No identifier for you or your de
 | Offline place list | `download.geonames.org` | A download request | Only when you click its download button | Don't download it |
 | Lens profiles | `github.com` (the lensfun database) | A download request | Settings ▸ Lens profiles ▸ Download | Don't download it |
 | AI models (denoise, faces, masking) | `github.com`, `huggingface.co`, or a model source you configure | A download request | Only when you ask for a model and accept its terms | Don't download them |
+| Generative fill with an online service (off until you add a key) | The service you pick: OpenAI (`api.openai.com`), Black Forest Labs (`api.bfl.ai`) or fal.ai (`queue.fal.run`), and the other addresses of theirs they give for results | A picture from your photo, the outline of what to fill, your prompt and your API key, never the photo's metadata. The picture is usually only the area around what you painted; a small or tightly cropped photo, a large painted area, or Fill Edges (a reduced copy) can send all of the visible photo | When you press **Send** in the Send window, or **Remove** or **Generate** for one area at a price shown in the panel, with a service you have already accepted. **Fetch** asks a service for a result you already sent for, and sends none of the photo | Don't add a key, use **This computer** (nothing is sent), or **Withdraw Consent** in Settings ▸ Generative Fill, which also shows what each service says it keeps and trains on |
 | Immich | Your own Immich server | Your API key, and the photos, albums and metadata you import or publish | When you connect, import or publish, and on the sync interval you set | Settings ▸ Connections: remove the account or set the interval to 0 |
 | Sync between your devices | Your other paired devices on the local network (mDNS discovery and an encrypted connection) | The device name, then your catalog changes (encrypted) | Only after you pair a device in Settings ▸ Sync; from then on at each start | Unpair every device in Settings ▸ Sync |
 | Plug-ins | Only hosts you grant to that plug-in, for web requests and SFTP; for a plug-in you allow to print, printers on your local network | What the plug-in sends: requests, files it may read, print jobs | When the plug-in runs | Grant no network access or printing (none is granted by default) |

@@ -111,6 +111,7 @@ pub fn provider_json(s: &Session, pr: lcc_genfill::cloud::Provider) -> Value {
         "keyEnv": lcc_genfill::cloud::keys::env_var(pr),
         "keyUrl": i.key_url,
         "consented": s.genfill.consented(i.id),
+        "accepted": s.genfill.accepted(i.id),
         "fillModel": i.fill_model,
         "removeModel": i.remove_model,
         "editModel": i.edit_model,
@@ -119,7 +120,7 @@ pub fn provider_json(s: &Session, pr: lcc_genfill::cloud::Provider) -> Value {
         "usdPerImage": per_image.map(|c| cents(c.usd)),
         "usdPerImageUpTo": per_image.is_some_and(|c| c.upper_bound),
         "pricesChecked": lcc_genfill::cloud::PRICES_CHECKED,
-        "policy": {"summary": i.policy.summary, "url": i.policy.url, "trainsByDefault": i.policy.trains_by_default, "checked": i.policy.checked, "provenance": i.policy.provenance},
+        "policy": {"summary": i.policy.summary, "url": i.policy.url, "trainsByDefault": i.policy.training.known(), "checked": i.policy.checked, "provenance": i.policy.provenance},
         "caveat": i.caveat,
     })
 }
@@ -138,7 +139,6 @@ pub fn plan_json(
     let spot = p.develop.spots.get(index).ok_or("no such spot")?;
     let lim = crate::genfill::Limits::for_provider(pr);
     let plan = crate::genfill::plan(spot, &p.develop, crate::media::render_lens(p), p.width as usize, p.height as usize, lim)?;
-    let n = variations.clamp(1, crate::genfill::MAX_VARIATIONS);
     // Generate sends every area of the photo that has no fill yet: the totals are a send's own
     let fill = intent == lcc_genfill::cloud::Intent::Fill;
     // (only the intent the prompt and mode make matters to the price)
@@ -149,8 +149,9 @@ pub fn plan_json(
         provider: pr.info().id.to_string(),
         prompt: prompt.to_string(),
         fill,
-        variations: n,
+        variations,
     };
+    let n = wanted.results();
     let totals = s.genfill_estimate(&wanted)?;
     // this area alone
     let alone = lcc_genfill::cloud::price(pr, intent, plan.tile.send, plan.tile.send, n);
@@ -193,7 +194,7 @@ pub fn plan_json(
         "soft": plan.scale < 0.95,
         "crop": crop,
         "photo": {"w": p.width, "h": p.height},
-        "sends": "only this crop, in one request, with the mask of the area to fill, less what retouching hides and the crop leaves out; never the whole photo unless it is smaller than the crop, never its metadata",
+        "sends": "only this crop, in one request, with the mask of the area to fill, less what retouching hides and the crop leaves out; usually the area around it, but all of the visible photo for a small or tightly cropped photo or a large area, never its metadata",
         "warnings": warnings,
     });
     Ok((v, plan))
@@ -201,7 +202,7 @@ pub fn plan_json(
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(query "genfill.providers", "Generative Fill Providers", [], None, "{} → {providers: [{id, name, default, local (runs on this computer: no key or cost; configured once model flux2-klein is installed and enabled), model, configured, keySource: none|settings|env, keyHint (last 4 characters), keyProblem (why a key that is set up can't be used), keyProblemKind: null|env|saved|file, keyProblemName, keyEnv, keyUrl, consented, maxSide, usdPerImage (for a 1 MP area), usdPerImageUpTo, pricesChecked, policy: {summary, url, trainsByDefault, checked, provenance}, caveat}], mock: bool, mockError, running}: never the keys", |_| Ok(()), |s, _| {
+        cmd!(query "genfill.providers", "Generative Fill Providers", [], None, "{} → {providers: [{id, name, default, local (runs on this computer: no key or cost; configured once model flux2-klein is installed and enabled), model, configured, keySource: none|settings|env, keyHint (last 4 characters), keyProblem (why a key that is set up can't be used), keyProblemKind: null|env|saved|file, keyProblemName, keyEnv, keyUrl, consented (to what is sent as now described), accepted (an acceptance is on record, which can be withdrawn), maxSide, usdPerImage (for a 1 MP area), usdPerImageUpTo, pricesChecked, policy: {summary, url, trainsByDefault (true|false, null where the service does not say), checked, provenance}, caveat}], mock: bool, mockError, running}: never the keys", |_| Ok(()), |s, _| {
             #[cfg(not(target_arch = "wasm32"))]
             {
                 let list: Vec<Value> = lcc_genfill::cloud::ALL.iter().map(|p| provider_json(s, *p)).collect();

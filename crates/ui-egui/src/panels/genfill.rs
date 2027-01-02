@@ -320,6 +320,10 @@ pub fn remove_section(app: &mut LccApp, ui: &mut egui::Ui, spot: Option<(usize, 
             }
         });
     }
+    // (more than one would be paid for the same picture: fal's removal takes no seed)
+    if pid == "fal" && app.ui.genfill_variations > 1 {
+        ui.label(RichText::new(crate::i18n::tr("With fal.ai, Remove without text makes one result.")).size(11.0).color(t.text_dim));
+    }
     let local = current.field("local") == true;
     let Some((index, sp)) = spot else {
         let how = match usd_each.filter(|_| !local) {
@@ -796,10 +800,11 @@ fn provider_card(ui: &mut egui::Ui, t: &Tokens, p: &Value) {
     row(
         ui,
         "Trains on uploads:",
-        crate::i18n::tr(if p.field("policy").field("trainsByDefault") == true {
-            "Yes, unless you opt out where the service allows it (see Data policy)"
-        } else {
-            "No"
+        // `null`: the service does not say
+        crate::i18n::tr(match p.field("policy").field("trainsByDefault").as_bool() {
+            Some(true) => "Yes, unless you opt out where the service allows it (see Data policy)",
+            Some(false) => "No",
+            None => "Not stated",
         })
         .to_string(),
     );
@@ -939,12 +944,13 @@ fn provider_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, p: &Value) 
         if r.clicked() {
             let _ = crate::links::open(app, p.field("policy").field("url").as_str().unwrap_or_default());
         }
-        if p.field("consented") == true && text_button(ui, &format!("genfillWithdraw-{id}"), crate::i18n::tr("Withdraw Consent"), false).clicked() {
+        // (also one given to an earlier description of what is sent: it is still on record)
+        if p.field("accepted") == true && text_button(ui, &format!("genfillWithdraw-{id}"), crate::i18n::tr("Withdraw Consent"), false).clicked() {
             let _ = app.run("genfill.consent", json!({"provider": id, "accept": false}));
             app.ui.genfill.providers = None;
         }
     });
-    if p.field("policy").field("trainsByDefault") == true {
+    if p.field("policy").field("trainsByDefault") != false {
         super::settings::hint(ui, t, crate::i18n::tr(p.field("policy").field("summary").as_str().unwrap_or_default()));
     }
 }

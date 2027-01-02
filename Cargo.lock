@@ -5054,8 +5054,10 @@ dependencies = [
 name = "lcc-genfill"
 version = "26.53.0"
 dependencies = [
+ "jpeg-encoder",
  "lcc-brand",
  "lcc-color",
+ "lcc-fetch",
  "lcc-net",
  "lcc-onnxrt",
  "lcc-raster",
@@ -5068,6 +5070,8 @@ dependencies = [
  "serde",
  "serde_json",
  "unicode-normalization",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -5594,6 +5598,7 @@ dependencies = [
  "candle-nn",
  "lcc-brand",
  "lcc-fetch",
+ "lcc-genfill",
  "lcc-pipeline",
  "lcc-readcap",
  "lcc-scenes",

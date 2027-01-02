@@ -259,7 +259,7 @@ fn a_key_echoed_in_an_error_is_redacted() {
 }
 
 #[test]
-fn replies_that_are_not_png_are_named() {
+fn replies_that_are_not_readable_pictures_are_named() {
     let jpeg = b"\xff\xd8\xff\xe0\0\x10JFIF\0".to_vec();
     let cases: Vec<(Answer, &str)> = vec![
         (openai_image(jpeg), "JPEG"),
@@ -287,7 +287,7 @@ fn replies_that_are_not_png_are_named() {
 
 /// BFL downloads its result from an address it hands back: the raw bytes there are checked too.
 #[test]
-fn a_downloaded_result_that_is_not_png_or_missing_is_an_error() {
+fn a_downloaded_result_that_is_unreadable_or_missing_is_an_error() {
     for (sample, want) in [(http("200 OK", "image/jpeg", b"\xff\xd8\xff\xdb rest"), "JPEG"), (http("404 Not Found", "text/plain", b"expired"), "404")]
     {
         let sample = std::sync::Mutex::new(Some(sample));
@@ -394,7 +394,8 @@ fn a_fal_record_cannot_send_the_key_to_another_of_its_hosts() {
     let cancel = AtomicBool::new(false);
     let ctl = Control { cancel: &cancel, stall: Duration::from_secs(10), deadline: Duration::from_secs(30), journal: None };
     let addresses = json!({"status": "https://v3.fal.media/status", "response": "https://queue.fal.run/response"});
-    let out = fetch_result(Provider::Fal, "k", &Endpoint::real(Provider::Fal), 0, &addresses, 1, &ctl);
+    let on_record = Accepted { addresses: &addresses, asked: 1, age: Duration::ZERO };
+    let out = fetch_result(Provider::Fal, "k", &Endpoint::real(Provider::Fal), 0, &on_record, &ctl);
     assert!(out.error.is_some_and(|e| e.to_string().contains("not the service's")) && out.images.is_empty());
 }
 

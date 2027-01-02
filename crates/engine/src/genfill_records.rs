@@ -71,6 +71,13 @@ impl From<Billed> for Charged {
     }
 }
 
+impl RequestState {
+    /// How long ago it was sent, as far as this computer's clock tells.
+    pub fn age(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(now().saturating_sub(self.time))
+    }
+}
+
 /// One request (`<generation>-<slot>.json`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct RequestState {
@@ -628,7 +635,7 @@ fn pictures(photo_dir: &Path, g: &Generation) -> Pictures {
             all.unread.push((slot, k));
             continue;
         };
-        match lcc_genfill::cloud::util::png_decode_rgb(&bytes) {
+        match lcc_genfill::cloud::util::picture_decode_rgb(&bytes) {
             Ok((width, height, rgb)) => all.found.push((slot, k, Image { width, height, rgb })),
             Err(_) => all.bad.push((slot, k)),
         }

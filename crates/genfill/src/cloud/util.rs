@@ -163,12 +163,43 @@ pub fn png_encode(w: usize, h: usize, channels: usize, data: &[u8]) -> Result<Ve
 /// Longest side of an image a provider may send back: twice the longest side the app sends.
 pub const MAX_DECODE_SIDE: usize = 4096;
 
+/// Whether `bytes` start as a JPEG does.
+fn is_jpeg(bytes: &[u8]) -> bool {
+    bytes.get(..3) == Some(b"\xff\xd8\xff")
+}
+
+/// Decode a picture a service sent, PNG or JPEG, to interleaved 8-bit RGB `(w, h, rgb)`. Anything else, or a side over
+/// [`MAX_DECODE_SIDE`] (told by the header, before anything is decoded): an error.
+pub fn picture_decode_rgb(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
+    if is_jpeg(bytes) { jpeg_decode_rgb(bytes) } else { png_decode_rgb(bytes) }
+}
+
+fn jpeg_decode_rgb(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
+    use zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
+    // strict: a picture cut off on the way is an error (and stays to be fetched again), not one with a grey half
+    let options = DecoderOptions::default()
+        .set_max_width(usize::from(u16::MAX))
+        .set_max_height(usize::from(u16::MAX))
+        .set_strict_mode(true)
+        .jpeg_set_out_colorspace(ColorSpace::RGB);
+    let mut dec = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(bytes), options);
+    dec.decode_headers().map_err(|e| format!("damaged JPEG: {e:?}"))?;
+    let (w, h) = dec.dimensions().ok_or("damaged JPEG")?;
+    if w > MAX_DECODE_SIDE || h > MAX_DECODE_SIDE || w == 0 || h == 0 {
+        return Err(format!("the provider sent a {w}×{h} image"));
+    }
+    let rgb = dec.decode().map_err(|e| format!("damaged JPEG: {e:?}"))?;
+    if Some(rgb.len()) != w.checked_mul(h).and_then(|n| n.checked_mul(3)) {
+        return Err("damaged JPEG".into());
+    }
+    Ok((w, h, rgb))
+}
+
 /// Decode a PNG to interleaved 8-bit RGB `(w, h, rgb)`; grey, alpha and 16-bit PNGs are converted.
 /// Not a PNG, or a side over [`MAX_DECODE_SIDE`] (told by the header, before anything is decoded): an error.
 pub fn png_decode_rgb(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
     if bytes.get(..8) != Some(b"\x89PNG\r\n\x1a\n") {
-        let kind = if bytes.get(..3) == Some(b"\xff\xd8\xff") { "a JPEG" } else { "not a PNG" };
-        return Err(format!("the provider sent {kind} image; the app asks for PNG"));
+        return Err("the provider sent something that is not a PNG or JPEG picture".into());
     }
     let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
     dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
@@ -253,6 +284,34 @@ mod tests {
         assert!(parse_multipart(b"garbage", "x").is_empty());
     }
 
+    fn jpeg(w: u16, h: u16, channels: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        let colour = if channels == 1 { jpeg_encoder::ColorType::Luma } else { jpeg_encoder::ColorType::Rgb };
+        let data = vec![128u8; usize::from(w) * usize::from(h) * channels];
+        jpeg_encoder::Encoder::new(&mut out, 90).encode(&data, w, h, colour).unwrap();
+        out
+    }
+
+    #[test]
+    fn a_jpeg_picture_is_decoded_and_a_cut_or_huge_one_refused() {
+        for channels in [1, 3] {
+            let (w, h, rgb) = picture_decode_rgb(&jpeg(9, 7, channels)).unwrap();
+            assert_eq!((w, h, rgb.len()), (9, 7, 9 * 7 * 3), "{channels}");
+            assert!(rgb.iter().all(|v| v.abs_diff(128) <= 2), "{channels}");
+        }
+        let side = u16::try_from(MAX_DECODE_SIDE).unwrap();
+        assert!(picture_decode_rgb(&jpeg(side, 1, 1)).is_ok());
+        assert!(picture_decode_rgb(&jpeg(side + 1, 1, 1)).unwrap_err().contains("image"));
+        assert!(picture_decode_rgb(&jpeg(1, side + 1, 1)).is_err());
+        let whole = jpeg(64, 64, 3);
+        for end in [3, 20, whole.len() / 2] {
+            assert!(picture_decode_rgb(&whole[..end]).unwrap_err().contains("JPEG"), "{end}");
+        }
+        assert!(picture_decode_rgb(b"spoiled").is_err() && picture_decode_rgb(b"").is_err());
+        let png = png_encode(2, 2, 1, &[0, 255, 10, 20]).unwrap();
+        assert_eq!(picture_decode_rgb(&png).unwrap(), png_decode_rgb(&png).unwrap());
+    }
+
     #[test]
     fn png_round_trips_and_refuses_other_files() {
         let rgb: Vec<u8> = (0..4 * 3 * 3).map(|i| i as u8 * 7).collect();
@@ -260,7 +319,7 @@ mod tests {
         assert_eq!(png_decode_rgb(&p).unwrap(), (4, 3, rgb));
         let grey = png_encode(2, 2, 1, &[0, 255, 10, 20]).unwrap();
         assert_eq!(png_decode_rgb(&grey).unwrap().2, vec![0, 0, 0, 255, 255, 255, 10, 10, 10, 20, 20, 20]);
-        assert!(png_decode_rgb(b"\xff\xd8\xff\xe0 jpeg").unwrap_err().contains("JPEG"));
+        assert!(png_decode_rgb(b"\xff\xd8\xff\xe0 jpeg").unwrap_err().contains("not a PNG"));
         assert!(png_decode_rgb(&p[..p.len() / 2]).is_err());
         assert!(png_encode(2, 2, 3, &[0; 5]).is_err());
         let rgba = png_encode(1, 2, 4, &[1, 2, 3, 0, 4, 5, 6, 255]).unwrap();

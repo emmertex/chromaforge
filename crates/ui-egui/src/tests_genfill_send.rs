@@ -106,6 +106,8 @@ fn a_first_use_of_a_service_goes_through_the_dialog_and_only_its_button_sends() 
     assert!(r.dialog_open(), "{:?}", r.h.app.ui.dialog);
     assert_eq!(r.posts(), 0);
     assert!(!r.h.app.session.genfill.consented("openai"), "opening the dialog accepts nothing");
+    // what is sent is said in the open where the terms are accepted
+    assert!(r.h.painted_text().iter().any(|t| t.contains("can send all of the visible photo")), "{:?}", r.h.painted_text());
 
     // every command and control route to the dialog's confirmation is refused, and leaves it open
     for (method, params) in [
@@ -203,6 +205,8 @@ fn more_than_one_area_is_looked_at_first() {
     r.click("button:genfillRemove");
     assert!(r.dialog_open(), "{:?}", r.h.app.ui.dialog);
     assert_eq!(r.posts(), 0);
+    // accepted already: what is sent is under Details, not repeated in the open
+    assert!(!r.h.painted_text().iter().any(|t| t.contains("can send all of the visible photo")));
     // closing the dialog drops what was planned
     r.h.app.ui.dialog = None;
     r.h.step();
@@ -287,5 +291,74 @@ fn a_waiting_result_is_listed_and_only_the_person_throws_it_away() {
         assert_eq!(r.posts(), sent, "{press}: nothing is sent by it");
         let filled = r.h.app.session.develop_of(photo).unwrap().spots[0].generated.is_some();
         assert_eq!(filled, press.starts_with("genfillRecordFetch"), "{press}");
+    }
+}
+
+/// fal does not say whether it trains on uploads: neither screen answers "No" for it, and its warning is in the open.
+#[test]
+fn a_service_that_does_not_say_whether_it_trains_is_shown_so() {
+    let mut r = rig_sized("genfill-not-stated", 1, 1400.0);
+    set_key_by_user(&mut r.h.app.session, "fal", Some(KEY)).unwrap();
+    let shows = |h: &mut Headless, what: &str| h.painted_text().iter().any(|t| t.contains(what));
+    // the Send window, with Details closed
+    for (pid, caveat, in_the_open) in [("fal", "FLUX models are under", true), ("openai", "The model redraws the whole crop", false)] {
+        r.h.app.ui.genfill_provider = pid.into();
+        r.h.app.ui.genfill.providers = None;
+        r.let_it_arm();
+        r.click("button:genfillRemove");
+        assert!(r.dialog_open(), "{pid}: {:?}", r.h.app.ui.dialog);
+        assert_eq!(shows(&mut r.h, caveat), in_the_open, "{pid}");
+        r.h.app.ui.dialog = None;
+        r.h.step();
+    }
+    r.h.app.ui.dialog = Some(Dialog::Settings { tab: "genfill".into() });
+    r.settle();
+    assert!(shows(&mut r.h, "Not stated"));
+    assert_eq!(r.posts(), 0);
+}
+
+/// fal's removal makes one result, and the panel says so to someone who has chosen more.
+#[test]
+fn a_choice_of_several_removals_with_fal_is_said_to_make_one() {
+    let mut r = rig_sized("genfill-fal-one", 1, 1400.0);
+    set_key_by_user(&mut r.h.app.session, "fal", Some(KEY)).unwrap();
+    r.h.app.ui.genfill_provider = "fal".into();
+    r.h.app.ui.genfill.providers = None;
+    for (chosen, said) in [(1, false), (4, true)] {
+        r.h.app.ui.genfill_variations = chosen;
+        r.h.app.ui.genfill.plan = None;
+        r.settle();
+        assert_eq!(r.h.painted_text().iter().any(|t| t.contains("makes one result")), said, "{chosen}");
+    }
+    r.let_it_arm();
+    r.click("button:genfillRemove");
+    if r.dialog_open() {
+        r.let_it_arm();
+        r.click("button:genfillSend");
+    }
+    assert_eq!(r.posts(), 1);
+}
+
+/// Send, what it agrees to and what it costs are in view without scrolling in a short window.
+#[test]
+fn send_is_in_view_in_a_short_window() {
+    for height in [560.0, 720.0] {
+        let mut r = rig_sized("genfill-short", 1, 1400.0);
+        r.let_it_arm();
+        r.click("button:genfillRemove");
+        assert!(r.dialog_open(), "{:?}", r.h.app.ui.dialog);
+        r.h.size = egui::vec2(900.0, height);
+        for _ in 0..4 {
+            r.h.step();
+        }
+        r.let_it_arm();
+        assert!(r.h.painted_text().iter().any(|t| t.contains("can send all of the visible photo")), "{height}");
+        let rect = |id: &str| r.h.app.widgets.iter().find(|(w, _)| w == id).map(|(_, rect)| *rect).unwrap();
+        let (price, send) = (rect("genfill:sendPrice"), rect("button:genfillSend"));
+        assert!(price.max.y <= send.min.y && send.max.y <= height, "{height}: {price:?} {send:?}");
+        r.h.click_as_user("button:genfillSend");
+        r.settle();
+        assert!(!r.dialog_open(), "{height}");
+        assert_eq!(r.posts(), 1, "{height}");
     }
 }

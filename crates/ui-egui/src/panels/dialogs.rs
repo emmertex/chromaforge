@@ -2560,6 +2560,10 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                 crate::dialog_frame::footer_rule(ui);
             }
             ui.add_space(4.0);
+            // (Send has a place of its own, which no key or script confirms)
+            if let Dialog::GenfillSend { plan } = &dlg {
+                crate::panels::genfill_send::footer(app, ui, plan);
+            }
             // the confirm on the right with Cancel to its left (macOS and GNOME's order), filled with
             // the accent when it is the dialog's primary action. The row spans the width the window
             // gives its content this frame (its default width, or its content's if wider), so it

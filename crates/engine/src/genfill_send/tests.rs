@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use super::testing::{self, set_up, wanted};
-use super::{NEEDS_PRESS, PLAN_TTL, send_by_user, set_key_by_user};
+use super::{NEEDS_PRESS, PLAN_TTL, Wanted, WantedJob, send_by_user, set_key_by_user};
 use crate::Session;
 use lcc_genfill::cloud::mock::{MockServer, mean_filler, pixel_sum};
 
@@ -337,7 +337,44 @@ fn taking_back_consent_or_changing_the_key_cancels_the_fill_that_service_is_maki
     s.genfill_consent("openai", false).unwrap();
     set_key_by_user(&mut s, "openai", None).unwrap();
     assert!(!c.load(Ordering::Relaxed));
+    // turning the model on this computer off stops it, and nothing that a service is making
+    let sending = running(&mut s, Some("openai"));
+    s.genfill_consent("local", false).unwrap();
+    assert!(!sending.load(Ordering::Relaxed));
+    let c = running(&mut s, None);
+    s.genfill_consent("local", false).unwrap();
+    assert!(c.load(Ordering::Relaxed));
+    // and an area being filled, on this computer only
+    let asked = || Wanted { photo, job: WantedJob::Edges, provider: String::new(), prompt: String::new(), fill: false, variations: 1 };
+    let sending = super::native::running_for_test(&mut s, photo, "openai", asked());
+    s.genfill_consent("local", false).unwrap();
+    assert!(!sending.load(Ordering::Relaxed));
+    let local = super::native::running_for_test(&mut s, photo, "local", asked());
+    s.genfill_consent("local", false).unwrap();
+    assert!(local.load(Ordering::Relaxed));
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A request on record is as old as the record says: a service that no longer knows an old one ends it, and a recent
+/// one stays to be fetched.
+#[test]
+fn a_request_the_service_does_not_know_is_judged_by_its_record_s_age() {
+    for (age, said, left) in [(60, "stays on record", 1), (2 * 60 * 60, "no longer has", 0)] {
+        let (mut s, mock, dir) = session("record-age", 2);
+        set_up(&mut s, "bfl", KEY);
+        mock.drop_next("/v1/get_result", 3);
+        generate(&mut s, json!({"provider": "bfl"})).unwrap_err();
+        let records = s.genfill_dir(s.active().unwrap()).join("requests");
+        let record = std::fs::read_dir(&records).unwrap().flatten().map(|e| e.path()).find(|p| p.to_string_lossy().ends_with("-0.json")).unwrap();
+        let mut on_disk: Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+        on_disk["time"] = json!(on_disk["time"].as_u64().unwrap() - age);
+        std::fs::write(&record, serde_json::to_vec(&on_disk).unwrap()).unwrap();
+        mock.end_next("Task not found");
+        let e = generate(&mut s, json!({"provider": "bfl"})).unwrap_err();
+        assert!(e.contains(said), "{age}: {e}");
+        assert_eq!((posts(&mock), s.genfill_on_record(s.active().unwrap()).iter().filter(|f| f.fetchable).count()), (1, left), "{age}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 
 /// Poll a background run to its end.
@@ -389,6 +426,8 @@ fn a_result_still_owed_for_part_of_an_area_is_fetched_not_bought_again() {
     assert_eq!(filled(&s).variants, 1);
     let first = filled(&s).id;
     let retry = s.genfill_retry().expect("one picture is still at the service");
+    // what was paid for is fetched also when the terms have to be accepted again (or were withdrawn)
+    s.genfill_consent("bfl", false).unwrap();
     testing::send(&mut s, retry).unwrap();
     let out = finish(&mut s).unwrap();
     assert_eq!(posts(&mock), 2, "fetched: nothing is posted");

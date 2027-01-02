@@ -73,7 +73,7 @@ impl Token {
         !view.edges
             && view.photo == self.wanted.photo
             && view.provider == self.wanted.provider
-            && view.variations == self.wanted.variations
+            && view.variations == self.wanted.results()
             && (t.areas, u64::from(t.requests), t.left_out) == (1, self.requests, 0)
             && t.usd() == Some(self.usd)
             && view.key_hint == self.key_hint
@@ -214,7 +214,40 @@ fn price_line(view: &PlanView, name: &str) -> String {
     }
 }
 
-/// The Send dialog's body, with its own Send button: what goes out, where, and what it costs.
+/// A small line of the Send dialog.
+fn line(ui: &mut egui::Ui, s: String) {
+    let colour = Tokens::get(ui.ctx()).text_label;
+    ui.add(egui::Label::new(RichText::new(s).size(11.0).color(colour)).wrap());
+}
+
+/// What is sent: in the open while the terms are being accepted, under Details afterwards.
+fn sent_line() -> String {
+    crate::i18n::tr(
+        "Sent: the pictures above, the outline of what to fill and the prompt, never the photo's metadata. A small or tightly cropped photo, a large painted area or Fill Edges can send all of the visible photo.",
+    )
+    .to_string()
+}
+
+/// The Send dialog's foot, which stays in view however short the window is: while the terms are being accepted, what is
+/// sent and that Send accepts them; then the price, and Send, which the dialog keeps apart from its own buttons.
+pub(crate) fn footer(app: &mut LccApp, ui: &mut egui::Ui, plan: &str) {
+    let Some(view) = app.session.genfill_plan_view().filter(|v| v.id == plan) else { return };
+    // (a service that is no longer listed has nothing said about it above: nothing to send by)
+    let list = super::genfill::providers(app);
+    let Some(p) = list.iter().find(|p| p.get("id").and_then(Value::as_str) == Some(view.provider.as_str())) else { return };
+    let name = super::genfill::short_name(p);
+    if !app.session.genfill.consented(&view.provider) {
+        line(ui, sent_line());
+        line(ui, crate::i18n::tr("Pressing Send accepts the service's terms; withdraw it any time in Settings → Generative Fill.").to_string());
+    }
+    let colour = Tokens::get(ui.ctx()).text;
+    let r = ui.add(egui::Label::new(RichText::new(price_line(&view, &name)).color(colour)).wrap());
+    register(ui.ctx(), "genfill:sendPrice", r.rect);
+    send_button(app, ui, &view);
+    ui.add_space(4.0);
+}
+
+/// The Send dialog's body: what goes out, where, and what it costs. Its Send button is in [`footer`].
 pub(crate) fn body(app: &mut LccApp, ui: &mut egui::Ui, plan: &str) {
     let t = Tokens::get(ui.ctx());
     let Some(view) = app.session.genfill_plan_view().filter(|v| v.id == plan) else {
@@ -252,9 +285,6 @@ pub(crate) fn body(app: &mut LccApp, ui: &mut egui::Ui, plan: &str) {
     if let Some(prompt) = prompt {
         ui.add(egui::Label::new(RichText::new(prompt).color(t.text_label)).wrap());
     }
-    let line = |ui: &mut egui::Ui, s: String| {
-        ui.add(egui::Label::new(RichText::new(s).size(11.0).color(t.text_label)).wrap());
-    };
     line(ui, crate::i18n::tr_format!("Server: {host} · model: {models}", host = view.host, models = view.models.join(", ")));
     line(
         ui,
@@ -265,8 +295,6 @@ pub(crate) fn body(app: &mut LccApp, ui: &mut egui::Ui, plan: &str) {
         },
     );
     ui.label(RichText::new(crate::i18n::tr_format!("Requests: {n}", n = view.totals.requests)).color(t.text_label));
-    let r = ui.label(RichText::new(price_line(&view, &name)).color(t.text));
-    register(ui.ctx(), "genfill:sendPrice", r.rect);
     let caution = |ui: &mut egui::Ui, s: String| {
         ui.add(egui::Label::new(RichText::new(s).size(11.0).color(t.caution)).wrap());
     };
@@ -306,18 +334,16 @@ pub(crate) fn body(app: &mut LccApp, ui: &mut egui::Ui, plan: &str) {
             }
         }
     }
-    let trains = policy.get("trainsByDefault") == Some(&Value::Bool(true));
+    // a service that may train, or does not say, has its caveat in the open; only a plain "no" puts it under Details
+    let may_train = policy.get("trainsByDefault") != Some(&Value::Bool(false));
     let caveat = crate::i18n::tr(&text(&p, "caveat")).to_string();
-    if trains && !caveat.is_empty() {
+    if may_train && !caveat.is_empty() {
         caution(ui, caveat.clone());
     }
+    let accepting = !app.session.genfill.consented(&view.provider);
     egui::CollapsingHeader::new(crate::i18n::tr("Details")).id_salt("genfill-send-details").default_open(false).show(ui, |ui| {
-        if !view.edges {
-            line(
-                ui,
-                crate::i18n::tr("Only the areas shown and the outline of what to fill are sent: not the whole photo, not its metadata.")
-                    .to_string(),
-            );
+        if !accepting {
+            line(ui, sent_line());
         }
         line(ui, crate::i18n::tr(&text(&policy, "summary")).to_string());
         let provenance = text(&policy, "provenance");
@@ -331,7 +357,7 @@ pub(crate) fn body(app: &mut LccApp, ui: &mut egui::Ui, plan: &str) {
             )
             .to_string(),
         );
-        if !trains && !caveat.is_empty() {
+        if !may_train && !caveat.is_empty() {
             line(ui, caveat.clone());
         }
         let r = ui.link(crate::i18n::tr_format!("Read {name}'s policy", name = name));
@@ -340,16 +366,6 @@ pub(crate) fn body(app: &mut LccApp, ui: &mut egui::Ui, plan: &str) {
             let _ = crate::links::open(app, &text(&policy, "url"));
         }
     });
-    if !app.session.genfill.consented(&view.provider) {
-        line(
-            ui,
-            crate::i18n::tr(
-                "Pressing Send accepts the service's terms. You are asked once per service; withdraw it any time in Settings → Generative Fill.",
-            )
-            .to_string(),
-        );
-    }
-    send_button(app, ui, &view);
 }
 
 fn send_button(app: &mut LccApp, ui: &mut egui::Ui, view: &PlanView) {

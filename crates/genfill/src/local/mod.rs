@@ -17,12 +17,14 @@ mod sampler;
 pub mod tokenizer;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, TryLockError};
+use std::time::SystemTime;
 
 use lcc_onnxrt::{Input, Session, Tensor, Want};
 
-use crate::cloud::{GenError, Image, Intent, Request};
+use crate::cloud::{GenError, Image, Intent, Request, marked_prompt};
+use crate::flux2_klein;
 use sampler::{TOKEN_CHANNELS, TOKEN_PX};
 
 /// Files of the model folder, as the export names them.
@@ -33,22 +35,8 @@ pub const VAE_DECODER: &str = "vae_decoder.onnx";
 pub const TOKENIZER: &str = "tokenizer.json";
 
 /// Every file the model needs (the graphs and the weight files they name).
-pub const FILES: &[&str] = &[
-    TEXT_ENCODER,
-    "text_encoder_q4-00000.data",
-    "text_encoder_q4-00001.data",
-    TRANSFORMER,
-    "transformer_q8-00000.data",
-    "transformer_q8-00001.data",
-    "transformer_q8-00002.data",
-    VAE_ENCODER,
-    "vae_encoder.onnx.data",
-    VAE_DECODER,
-    "vae_decoder.onnx.data",
-    TOKENIZER,
-];
-
-/// Text tokens the encoder sees (the prompt is padded to this; longer is cut, as Diffusers does).
+/// Text tokens the encoder sees (the prompt is padded to this; a longer one is refused, as cutting it would drop the
+/// instructions that follow the person's words).
 pub const TEXT_TOKENS: usize = 512;
 /// Steps of the distilled model.
 pub const STEPS: usize = 4;
@@ -56,19 +44,90 @@ pub const STEPS: usize = 4;
 pub const MAX_SIDE: usize = 1024;
 /// Smallest crop side (one token is 16 px).
 const MIN_SIDE: usize = 64;
+/// Largest mean difference (of 1) between a crop and its encode and decode.
+const ROUND_TRIP_MAX: f64 = 0.08;
+const NOT_INSTALLED: &str = "FLUX.2 klein is not installed: download it in Settings ▸ AI Models (about 6.7 GB)";
 
 /// The model folder ([`set_model_dir`]): `None` until the engine says where AI models live.
 static DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
-/// The loaded model (kept between fills: loading takes a while), for the folder it came from.
-static LOADED: Mutex<Option<(PathBuf, Arc<Model>)>> = Mutex::new(None);
+/// The loaded model, kept between fills (loading takes a while).
+static LOADED: Kept<Model> = Kept::new();
+
+/// Something loaded from files and kept until they change or [`Kept::unload`].
+struct Kept<T> {
+    slot: Mutex<Option<Loaded<T>>>,
+    /// Raised by [`Kept::unload`]: what was loaded before the last raise is not used again.
+    unloads: AtomicU64,
+}
+
+struct Loaded<T> {
+    dir: PathBuf,
+    /// The files as they were when loaded: replaced files are loaded again.
+    stamp: Stamp,
+    unloads: u64,
+    value: Arc<T>,
+}
+
+impl<T> Kept<T> {
+    const fn new() -> Self {
+        Kept { slot: Mutex::new(None), unloads: AtomicU64::new(0) }
+    }
+
+    /// What is kept for `dir` as `stamp` found it, else what `load` makes.
+    fn get(&self, dir: &Path, stamp: Stamp, load: impl FnOnce() -> Result<T, GenError>) -> Result<Arc<T>, GenError> {
+        let value = self.held(dir, stamp, load);
+        // unloaded while it was being looked up or loaded
+        self.forget_stale();
+        value
+    }
+
+    fn held(&self, dir: &Path, stamp: Stamp, load: impl FnOnce() -> Result<T, GenError>) -> Result<Arc<T>, GenError> {
+        let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
+        let unloads = self.unloads.load(Ordering::SeqCst);
+        if let Some(l) = slot.as_ref()
+            && (l.dir.as_path(), &l.stamp, l.unloads) == (dir, &stamp, unloads)
+        {
+            return Ok(l.value.clone());
+        }
+        // (the old one is freed first: two of them may not fit)
+        *slot = None;
+        let value = Arc::new(load()?);
+        *slot = Some(Loaded { dir: dir.to_path_buf(), stamp, unloads, value: value.clone() });
+        Ok(value)
+    }
+
+    /// Let go of what is kept, without waiting: whoever still holds it keeps it, and what is being loaded right now is
+    /// not kept.
+    fn unload(&self) {
+        self.unloads.fetch_add(1, Ordering::SeqCst);
+        self.forget_stale();
+    }
+
+    fn forget_stale(&self) {
+        let mut slot = match self.slot.try_lock() {
+            Ok(slot) => slot,
+            Err(TryLockError::Poisoned(p)) => p.into_inner(),
+            // (the load that holds it looks again when it is done)
+            Err(TryLockError::WouldBlock) => return,
+        };
+        if slot.as_ref().is_some_and(|l| l.unloads != self.unloads.load(Ordering::SeqCst)) {
+            *slot = None;
+        }
+    }
+}
+
+/// Length and change time of each of the model's files.
+type Stamp = Vec<(u64, Option<SystemTime>)>;
 
 /// Where the model's files are (or would be downloaded to). Forgets a model loaded from elsewhere.
 pub fn set_model_dir(dir: Option<PathBuf>) {
     let mut d = DIR.lock().unwrap_or_else(PoisonError::into_inner);
-    if *d != dir {
-        *LOADED.lock().unwrap_or_else(PoisonError::into_inner) = None;
-    }
+    let changed = *d != dir;
     *d = dir;
+    drop(d);
+    if changed {
+        unload();
+    }
 }
 
 /// The model folder, when set.
@@ -76,20 +135,52 @@ pub fn model_dir() -> Option<PathBuf> {
     DIR.lock().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
-/// Whether every file is in the folder (sizes are checked by the download, which keeps a half-finished file under
-/// another name).
+/// Every file of the model ([`crate::flux2_klein`]) with the size it must have.
+fn expected() -> Vec<(&'static str, Option<u64>)> {
+    flux2_klein::FILES.iter().chain([&flux2_klein::TOKENIZER]).map(|f| (f.name, pinned(f.size))).collect()
+}
+
+#[cfg(not(test))]
+fn pinned(size: Option<u64>) -> Option<u64> {
+    size
+}
+
+/// The tests' stand-in model is a few kilobytes: while one is in use, any size counts.
+#[cfg(test)]
+fn pinned(size: Option<u64>) -> Option<u64> {
+    if tests::STAND_IN.load(Ordering::Relaxed) { None } else { size }
+}
+
+/// The [`Stamp`] of `files` in `dir`: `None` unless each is there, not empty and of its size.
+fn stamp(dir: &Path, files: &[(&str, Option<u64>)]) -> Option<Stamp> {
+    files
+        .iter()
+        .map(|(name, size)| {
+            let m = std::fs::metadata(dir.join(name)).ok()?;
+            let right = m.is_file() && m.len() > 0 && size.is_none_or(|s| m.len() == s);
+            right.then(|| (m.len(), m.modified().ok()))
+        })
+        .collect()
+}
+
+/// Whether every file is in the folder at its pinned size (the download keeps a half-finished file under another name).
 pub fn installed_in(dir: &Path) -> bool {
-    FILES.iter().all(|f| std::fs::metadata(dir.join(f)).is_ok_and(|m| m.is_file() && m.len() > 0))
+    stamp(dir, &expected()).is_some()
 }
 
-/// Whether the model is ready to use: installed, and this build can run it.
+/// Whether the model is ready to use: installed, and this build can run it. A model whose files have gone is dropped.
 pub fn available() -> bool {
-    lcc_onnxrt::compiled_in() && model_dir().is_some_and(|d| installed_in(&d))
+    let installed = model_dir().is_some_and(|d| installed_in(&d));
+    if !installed {
+        unload();
+    }
+    lcc_onnxrt::compiled_in() && installed
 }
 
-/// Drop the loaded model (frees its memory; the next fill loads it again).
+/// Drop the loaded model (frees its memory; the next fill loads it again). It never waits: a fill that is running keeps
+/// its model until it ends, and a model being loaded right now is not kept.
 pub fn unload() {
-    *LOADED.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    LOADED.unload();
 }
 
 /// The four ONNX Runtime sessions and the tokenizer.
@@ -125,7 +216,7 @@ fn session(dir: &Path, name: &str, cpu_ok: &mut bool) -> Result<Session, GenErro
 impl Model {
     pub fn load(dir: &Path) -> Result<Model, GenError> {
         if !installed_in(dir) {
-            return Err(GenError::Local("FLUX.2 klein is not installed: download it in Settings ▸ AI Models (about 6.7 GB)".into()));
+            return Err(GenError::Local(NOT_INSTALLED.into()));
         }
         lcc_onnxrt::runtime().map_err(local)?;
         let text = lcc_readcap::read_text(&dir.join(TOKENIZER), tokenizer::MAX_FILE, lcc_readcap::Follow::Links).map_err(|e| match e {
@@ -143,18 +234,14 @@ impl Model {
     }
 }
 
-/// The model for the folder set with [`set_model_dir`], loaded once.
+/// The model for the folder set with [`set_model_dir`], loaded once and again when its files change.
 pub fn model() -> Result<Arc<Model>, GenError> {
     let dir = model_dir().ok_or_else(|| local("no folder is set for AI models"))?;
-    let mut l = LOADED.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some((d, m)) = l.as_ref()
-        && *d == dir
-    {
-        return Ok(m.clone());
-    }
-    let m = Arc::new(Model::load(&dir)?);
-    *l = Some((dir, m.clone()));
-    Ok(m)
+    let Some(stamp) = stamp(&dir, &expected()) else {
+        unload();
+        return Err(GenError::Local(NOT_INSTALLED.into()));
+    };
+    LOADED.get(&dir, stamp, || Model::load(&dir))
 }
 
 /// Inputs in `s`'s order, each found by a part of its name.
@@ -175,29 +262,16 @@ fn first(out: Vec<Tensor>) -> Result<Tensor, GenError> {
     out.into_iter().next().ok_or_else(|| local("the model gave no answer"))
 }
 
-/// The prompt the model reads: the crop shows the selection painted green.
-pub fn prompt(intent: Intent, text: &str) -> String {
-    let task = match intent {
-        Intent::Erase => "Remove the green area: fill it with the background that would be behind it, matching the surrounding scene, light, colour, grain and perspective. Do not add any new object or person.".to_string(),
-        Intent::Fill => format!(
-            "Fill the green area with: {}. Make it look photographed in the same scene: match light direction, colour, grain, depth of field and perspective.",
-            text.trim()
-        ),
-        Intent::Edit => format!(
-            "Apply this instruction to the green area only: {}. Where the instruction removes something, continue the background behind it. Match the surrounding scene, light, colour, grain and perspective.",
-            text.trim()
-        ),
-    };
-    format!(
-        "Part of this photo is painted solid bright green. {task} Replace all of the green; no green may remain. Leave everything outside the green area exactly as it is."
-    )
-}
-
 /// Token ids and attention mask of `prompt` in the Qwen3 chat template (thinking off), padded to [`TEXT_TOKENS`].
 pub fn prompt_tokens(t: &tokenizer::Tokenizer, prompt: &str) -> Result<(Vec<i64>, Vec<i64>), GenError> {
     let text = format!("<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
     let mut ids: Vec<i64> = t.encode(&text).map_err(local)?.into_iter().map(i64::from).collect();
-    ids.truncate(TEXT_TOKENS);
+    if ids.len() > TEXT_TOKENS {
+        return Err(local(format!(
+            "the prompt is too long for the model on this computer: with its instructions it comes to {} tokens and the model reads {TEXT_TOKENS}; shorten it",
+            ids.len()
+        )));
+    }
     let pad = i64::from(t.added_id("<|endoftext|>").ok_or_else(|| local("the tokenizer has no padding token"))?);
     let mut mask = vec![1i64; ids.len()];
     ids.resize(TEXT_TOKENS, pad);
@@ -238,15 +312,36 @@ fn image_tensor(rgb: &[u8], w: usize, h: usize, ww: usize, wh: usize) -> Result<
     Tensor::new(vec![1, 3, wh, ww], data).map_err(local)
 }
 
+/// An error when `who` answered with anything that is not a number: it would show as black or noise.
+fn finite(data: &[f32], who: &str) -> Result<(), GenError> {
+    if data.iter().all(|v| v.is_finite()) {
+        Ok(())
+    } else {
+        Err(local(format!("the {who} answered with values that are not numbers, so nothing was made: try again, or download the model again")))
+    }
+}
+
+/// The transformer's answer for the `n` generated tokens (an export may answer the reference image's too).
+fn velocity(pred: &Tensor, n: usize) -> Result<&[f32], GenError> {
+    let wrong = || local(format!("unexpected transformer output shape {:?}", pred.shape));
+    if !matches!(pred.shape.as_slice(), [1, count, TOKEN_CHANNELS] if *count == n || *count == 2 * n) {
+        return Err(wrong());
+    }
+    let vel = pred.data.get(..n * TOKEN_CHANNELS).ok_or_else(wrong)?;
+    finite(vel, "model")?;
+    Ok(vel)
+}
+
 /// The decoder's `[1, 3, h, w]` answer in −1..1 as 8-bit RGB.
 fn to_rgb(t: &Tensor) -> Result<Image, GenError> {
     let [1, 3, h, w] = t.shape[..] else { return Err(local(format!("the image decoder answered {:?}", t.shape))) };
+    finite(&t.data, "image decoder")?;
     let n = w * h;
     let mut rgb = vec![0u8; n * 3];
     for i in 0..n {
         for k in 0..3 {
             let v = t.data.get(k * n + i).copied().unwrap_or(0.0);
-            let v = if v.is_finite() { ((v + 1.0) * 0.5).clamp(0.0, 1.0) } else { 0.0 };
+            let v = ((v + 1.0) * 0.5).clamp(0.0, 1.0);
             if let Some(o) = rgb.get_mut(i * 3 + k) {
                 *o = (v * 255.0).round() as u8;
             }
@@ -311,6 +406,10 @@ impl Model {
     }
 }
 
+fn round_trip_agrees(mean_error: f64) -> bool {
+    mean_error.is_finite() && mean_error <= ROUND_TRIP_MAX
+}
+
 /// Decode `x0` once and compare it with the crop it was encoded from: an export whose encoder and decoder disagree
 /// (a latent read with the wrong scale or layout) would fill with noise, so it is refused in plain words.
 fn check_round_trip(m: &Model, x0: &[f32], tw: usize, th: usize, img: &Tensor) -> Result<(), GenError> {
@@ -331,7 +430,7 @@ fn check_round_trip(m: &Model, x0: &[f32], tw: usize, th: usize, img: &Tensor) -
         }
     }
     let mean = err / (n * 3) as f64;
-    if !mean.is_finite() || mean > 0.08 {
+    if !round_trip_agrees(mean) {
         return Err(local(format!(
             "the model's image encoder and decoder do not agree (mean error {:.0} %): this download of FLUX.2 klein is not one this app can use",
             mean * 100.0
@@ -361,7 +460,7 @@ pub fn generate(r: &Request, cancel: &AtomicBool, progress: &dyn Fn(u32, u32)) -
     stop()?;
     let m = model()?;
     stop()?;
-    let text = m.embed(&prompt(r.intent, &r.prompt))?;
+    let text = m.embed(&marked_prompt(r.intent, &r.prompt))?;
     progress(1, total);
     stop()?;
     let photo = image_tensor(&r.rgb, r.width, r.height, ww, wh)?;
@@ -402,10 +501,7 @@ pub fn generate(r: &Request, cancel: &AtomicBool, progress: &dyn Fn(u32, u32)) -
                 ],
             )?;
             let pred = first(m.transformer.run_inputs(&inputs).map_err(local)?)?;
-            if !matches!(pred.shape.as_slice(), [1,count,TOKEN_CHANNELS] if *count==n || *count==2*n) {
-                return Err(local(format!("unexpected transformer output shape {:?}", pred.shape)));
-            }
-            let vel = pred.data.get(..n * TOKEN_CHANNELS).ok_or_else(|| local(format!("the transformer answered {:?}", pred.shape)))?;
+            let vel = velocity(&pred, n)?;
             sampler::step(&mut x, vel, sigma, next, &keep, &x0, &eps, TOKEN_CHANNELS);
             progress((2 + v * STEPS + i + 1) as u32, total);
         }
