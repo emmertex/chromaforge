@@ -995,8 +995,6 @@ fn exchange_on(
     use super::wire::{answer, tests as wire};
     let (ca, cb) = wire::channels();
     let [ha, hb] = hubs;
-    // (as `sync.tick` does before it starts the thread that leads)
-    super::lock(&ha.links).entry(bp.device_id.clone()).or_default().running = true;
     let (h, p) = (ha.clone(), bp.clone());
     let leading = std::thread::spawn(move || wire::lead_over(&h, &p, ca));
     let (h, p) = (hb.clone(), ap.clone());

@@ -229,7 +229,12 @@ pub(crate) struct Hub {
     pub me: String,
     pub activity: Activity,
     pub jobs: Mutex<Vec<Job>>,
-    pub running: Mutex<HashSet<String>>,
+    /// The devices an exchange goes on with, and the number of the one in charge, started or answered: only that one
+    /// says how the device is doing ([`Link`]). An exchange whose connection dropped may end long after a newer one
+    /// began. Held while an exchange changes the device's [`Link`], and always taken before `links`.
+    running: Mutex<HashMap<String, u64>>,
+    /// The number the next exchange gets.
+    exchanges: AtomicU64,
     pub links: Mutex<HashMap<String, Link>>,
     /// The photos whose files travel right now.
     pub moving: Mutex<HashSet<String>>,
@@ -241,10 +246,6 @@ pub(crate) struct Hub {
     tried: Mutex<HashMap<String, Instant>>,
     /// When each device's last exchange started by it here began or ended.
     heard: Mutex<HashMap<String, Instant>>,
-    /// The devices whose own exchange is being answered now, and the number of the newest one: one that a dropped
-    /// connection left waiting ends after a newer has begun, and has no say any more.
-    answering: Mutex<HashMap<String, u64>>,
-    answered: AtomicU64,
     /// Called when a job is queued so the app runs `sync.tick` at once, not at its next timer (UI wakes next frame).
     /// `None` (headless, CLI): jobs wait for the next tick.
     waker: Mutex<Option<Waker>>,
@@ -265,7 +266,8 @@ impl Hub {
             me,
             activity,
             jobs: Mutex::new(Vec::new()),
-            running: Mutex::new(HashSet::new()),
+            running: Mutex::new(HashMap::new()),
+            exchanges: AtomicU64::new(1),
             links: Mutex::new(HashMap::new()),
             moving: Mutex::new(HashSet::new()),
             failed: Mutex::new(HashMap::new()),
@@ -273,8 +275,6 @@ impl Hub {
             offers: Mutex::new(Vec::new()),
             tried: Mutex::new(HashMap::new()),
             heard: Mutex::new(HashMap::new()),
-            answering: Mutex::new(HashMap::new()),
-            answered: AtomicU64::new(0),
             waker: Mutex::new(waker),
             pending: AtomicBool::new(false),
             replan: AtomicBool::new(false),
@@ -1623,7 +1623,7 @@ pub(crate) fn tick(s: &mut Session) -> Result<Value> {
         let r = &lib.replica;
         let member = r.in_group_with(&peer.device_id);
         let relevant = member || r.invited.contains(&peer.device_id) || r.group.as_ref().is_some_and(|g| g.devices.contains_key(&peer.device_id));
-        if lock(&hub.running).contains(&peer.device_id) {
+        if lock(&hub.running).contains_key(&peer.device_id) {
             continue;
         }
         // one side looks in regularly (also when its catalogue shares nothing: the other may invite it);
@@ -1646,21 +1646,17 @@ pub(crate) fn tick(s: &mut Session) -> Result<Value> {
             continue;
         }
         lock(&hub.tried).insert(peer.device_id.clone(), Instant::now());
-        lock(&hub.running).insert(peer.device_id.clone());
-        {
-            let mut links = lock(&hub.links);
-            let l = links.entry(peer.device_id.clone()).or_default();
-            l.running = true;
-            l.known = member && r.cursors.get(&peer.device_id).is_some_and(|c| c.acked > 0);
-        }
+        let known = member && r.cursors.get(&peer.device_id).is_some_and(|c| c.acked > 0);
+        // (none if the device's own exchange began since it was looked at above)
+        let Some(n) = wire::starts(&hub, &peer.device_id, known) else { continue };
         let (svc2, hub2) = (svc.clone(), hub.clone());
         let id = peer.device_id.clone();
-        let spawned = std::thread::Builder::new().name("sync-exchange".into()).spawn(move || wire::start(&svc2, &hub2, peer));
+        let spawned = std::thread::Builder::new().name("sync-exchange".into()).spawn(move || wire::start(&svc2, &hub2, peer, n));
         match spawned {
             Ok(_) => started += 1,
             Err(e) => {
                 log::warn!("sync: no thread for an exchange: {e}");
-                lock(&hub.running).remove(&id);
+                wire::not_started(&hub, &id, n);
             }
         }
     }

@@ -18,7 +18,7 @@
 //! that doesn't answer in time ends the exchange; nothing is confirmed that wasn't taken. That, and a connection that
 //! drops once both have said hello, is an interruption ([`Ended`]): no error, as the next exchange carries on.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -63,9 +63,42 @@ struct Patience {
 
 const PATIENCE: Patience = Patience { tell: Duration::from_secs(2), silent: Duration::from_secs(5) };
 
+/// Puts a new exchange with `device` in charge of it, and returns its number.
+fn take_charge(hub: &Hub, running: &mut HashMap<String, u64>, device: &str) -> u64 {
+    let n = hub.exchanges.fetch_add(1, Ordering::Relaxed);
+    running.insert(device.to_string(), n);
+    lock(&hub.links).entry(device.to_string()).or_default().running = true;
+    n
+}
+
+/// This device is about to start an exchange with `device` ([`start`]): its number, or none if one goes on already.
+/// `known`: see [`super::Link`].
+pub(super) fn starts(hub: &Hub, device: &str, known: bool) -> Option<u64> {
+    let mut running = lock(&hub.running);
+    if running.contains_key(device) {
+        return None;
+    }
+    let n = take_charge(hub, &mut running, device);
+    lock(&hub.links).entry(device.to_string()).or_default().known = known;
+    Some(n)
+}
+
+/// The exchange `n` that was to start got no thread.
+pub(super) fn not_started(hub: &Hub, device: &str, n: u64) {
+    let mut running = lock(&hub.running);
+    if running.get(device) == Some(&n) {
+        running.remove(device);
+        lock(&hub.links).entry(device.to_string()).or_default().running = false;
+    }
+}
+
 /// What an exchange moved.
 #[derive(Default)]
 struct Moved {
+    /// The exchange's number ([`Hub`]'s `running`).
+    exchange: u64,
+    /// This device started it.
+    started: bool,
     sent: usize,
     received: usize,
     files: usize,
@@ -78,6 +111,10 @@ struct Moved {
 }
 
 impl Moved {
+    fn by(exchange: u64, started: bool) -> Moved {
+        Moved { exchange, started, ..Default::default() }
+    }
+
     /// Whether there is anything for the status to say.
     fn counted(&self) -> bool {
         self.sent + self.received + self.files > 0
@@ -88,11 +125,16 @@ impl Moved {
         self.counted() || self.served > 0 || self.partly
     }
 
-    /// Shows the counts so far as those of `device`, once there are any.
+    /// Shows the counts so far as those of `device`, once there are any and while this exchange is in charge of it.
     fn publish(&self, hub: &Hub, device: &str) {
+        let running = lock(&hub.running);
+        if running.get(device) == Some(&self.exchange) {
+            self.show(lock(&hub.links).entry(device.to_string()).or_default());
+        }
+    }
+
+    fn show(&self, l: &mut super::Link) {
         if self.counted() {
-            let mut links = lock(&hub.links);
-            let l = links.entry(device.to_string()).or_default();
             (l.sent, l.received, l.files) = (self.sent, self.received, self.files);
         }
     }
@@ -184,20 +226,28 @@ fn refusal(r: &Refusal, name: &str) -> String {
     }
 }
 
-/// Records how an exchange ended, and frees the device for the next one.
+/// Records how an exchange ended, and frees the device for the next one. All under the lock a new exchange takes the
+/// device by, so none begins halfway.
 fn finish(hub: &Hub, device: &str, moved: &Moved, out: Result<(), Ended>) {
-    // (the other's exchange is being answered, both having started at once or this one's connection having dropped:
-    // the device stays busy with that one, which says how it goes)
-    if out.is_err() && lock(&hub.answering).contains_key(device) {
+    let mut running = lock(&hub.running);
+    // (another is in charge, both devices having started at once or this one's connection having dropped: the device
+    // stays busy with that one, which says how it goes)
+    if running.get(device) != Some(&moved.exchange) {
         return;
+    }
+    if !moved.started {
+        // (not put back if Sync Now or a return to the app cleared it meanwhile)
+        if let Some(t) = lock(&hub.heard).get_mut(device) {
+            *t = Instant::now();
+        }
     }
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     // (also what an earlier exchange got: such a file isn't asked for again for a while, and is still not here)
     let failed = hub.failed_from(device, FAILED_SHOWN);
-    moved.publish(hub, device);
     {
         let mut links = lock(&hub.links);
         let l = links.entry(device.to_string()).or_default();
+        moved.show(l);
         l.running = false;
         match out {
             Ok(()) => {
@@ -239,12 +289,22 @@ fn finish(hub: &Hub, device: &str, moved: &Moved, out: Result<(), Ended>) {
             }
         }
     }
-    lock(&hub.running).remove(device);
+    running.remove(device);
 }
 
 /// Both sides have said hello, in the same group: what stopped the last exchange is over. (Not when an exchange
-/// starts, so a device that can't be reached doesn't flicker.)
-fn under_way(hub: &Hub, device: &str) {
+/// starts, so a device that can't be reached doesn't flicker.) One that is not in charge has no say, but takes charge
+/// if it was started here and no other goes on: the device's own came and went while this one was connecting.
+fn under_way(hub: &Hub, device: &str, moved: &Moved) {
+    let mut running = lock(&hub.running);
+    match running.get(device) {
+        Some(n) if *n == moved.exchange => {}
+        None if moved.started => {
+            running.insert(device.to_string(), moved.exchange);
+            lock(&hub.links).entry(device.to_string()).or_default().running = true;
+        }
+        _ => return,
+    }
     let failed = hub.failed_from(device, FAILED_SHOWN);
     let mut links = lock(&hub.links);
     let l = links.entry(device.to_string()).or_default();
@@ -257,10 +317,10 @@ const BUSY: &str = "busy";
 const CANCELLED: &str = "syncing photos was cancelled";
 
 /// Both hellos. `Ok(false)`: nothing to exchange (other groups, or none).
-fn hello(hub: &Hub, peer: &lcc_peer::Peer, ch: &mut Channel, theirs: Option<Hello>) -> Result<bool, Ended> {
+fn hello(hub: &Hub, peer: &lcc_peer::Peer, ch: &mut Channel, theirs: Option<Hello>, moved: &Moved) -> Result<bool, Ended> {
     let same = greet(hub, peer, ch, theirs).map_err(Ended::before_hellos)?;
     if same {
-        under_way(hub, &peer.device_id);
+        under_way(hub, &peer.device_id, moved);
     }
     Ok(same)
 }
@@ -285,9 +345,9 @@ fn greet(hub: &Hub, peer: &lcc_peer::Peer, ch: &mut Channel, theirs: Option<Hell
     Ok(same)
 }
 
-/// The device that starts: connects and leads the rounds.
-pub(super) fn start(svc: &lcc_peer::Service, hub: &Arc<Hub>, peer: lcc_peer::Peer) {
-    let mut moved = Moved::default();
+/// The device that starts: connects and leads the rounds, as the exchange `n` ([`starts`]).
+pub(super) fn start(svc: &lcc_peer::Service, hub: &Arc<Hub>, peer: lcc_peer::Peer, n: u64) {
+    let mut moved = Moved::by(n, true);
     let out = match svc.connect(&peer.device_id) {
         Ok(mut ch) => lead(hub, &peer, &mut ch, &mut moved),
         Err(e @ (lcc_peer::Error::Io(_) | lcc_peer::Error::Unreachable)) => Err(Ended::Unreached(e.to_string())),
@@ -297,7 +357,7 @@ pub(super) fn start(svc: &lcc_peer::Service, hub: &Arc<Hub>, peer: lcc_peer::Pee
 }
 
 fn lead(hub: &Hub, peer: &lcc_peer::Peer, ch: &mut Channel, moved: &mut Moved) -> Result<(), Ended> {
-    if !hello(hub, peer, ch, None)? {
+    if !hello(hub, peer, ch, None, moved)? {
         let _ = send(ch, &Msg::Bye { reason: String::new() });
         return Ok(());
     }
@@ -380,21 +440,15 @@ fn ended(refused: Option<Option<String>>, untaken: bool) -> Result<(), Ended> {
     }
 }
 
-/// Notes that an exchange of `device` is being answered; returns its number.
-fn answers(hub: &Hub, device: &str) -> u64 {
-    let n = hub.answered.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    lock(&hub.answering).insert(device.to_string(), n);
-    n
-}
-
-/// The exchange `n` of `device` is over. False if a newer one took its place.
-fn answered(hub: &Hub, device: &str, n: u64) -> bool {
-    let mut answering = lock(&hub.answering);
-    let newest = answering.get(device) == Some(&n);
-    if newest {
-        answering.remove(device);
+/// An exchange `device` started is about to be answered: its number. None if this device goes on with its own instead.
+fn answers(hub: &Hub, device: &str) -> Option<u64> {
+    let mut running = lock(&hub.running);
+    if running.contains_key(device) && hub.me.as_str() < device {
+        return None;
     }
-    newest
+    let n = take_charge(hub, &mut running, device);
+    lock(&hub.heard).insert(device.to_string(), Instant::now());
+    Some(n)
 }
 
 /// The device that was called: answers until the other says goodbye.
@@ -405,32 +459,17 @@ pub(super) fn answer(hub: &Arc<Hub>, peer: lcc_peer::Peer, mut ch: Channel) {
         Ok(Msg::Hello(h)) => h,
         _ => return,
     };
-    {
-        let mut running = lock(&hub.running);
-        if running.contains(&peer.device_id) && hub.me < peer.device_id {
-            drop(running);
-            let _ = send(&mut ch, &Msg::Bye { reason: BUSY.into() });
-            return;
-        }
-        running.insert(peer.device_id.clone());
-    }
-    let mine = answers(hub, &peer.device_id);
-    lock(&hub.heard).insert(peer.device_id.clone(), Instant::now());
-    lock(&hub.links).entry(peer.device_id.clone()).or_default().running = true;
-    let mut moved = Moved::default();
-    let out = follow(hub, &peer, &mut ch, first, &mut moved);
-    if !answered(hub, &peer.device_id, mine) {
+    let Some(n) = answers(hub, &peer.device_id) else {
+        let _ = send(&mut ch, &Msg::Bye { reason: BUSY.into() });
         return;
-    }
-    // (not put back if Sync Now or a return to the app cleared it meanwhile)
-    if let Some(t) = lock(&hub.heard).get_mut(&peer.device_id) {
-        *t = Instant::now();
-    }
+    };
+    let mut moved = Moved::by(n, false);
+    let out = follow(hub, &peer, &mut ch, first, &mut moved);
     finish(hub, &peer.device_id, &moved, out);
 }
 
 fn follow(hub: &Hub, peer: &lcc_peer::Peer, ch: &mut Channel, first: Hello, moved: &mut Moved) -> Result<(), Ended> {
-    let same = hello(hub, peer, ch, Some(first))?;
+    let same = hello(hub, peer, ch, Some(first), moved)?;
     moved.met = same;
     let mut last: Option<(Outgoing, usize)> = None;
     let mut refused: Option<Option<String>> = None;
@@ -1056,48 +1095,129 @@ fn send_file(ch: &mut Channel, f: &mut (impl Read + Seek), g: &Get, size: u64, s
 pub(super) mod tests {
     use super::*;
 
+    /// An exchange this device just started with `device`.
+    fn led(hub: &Hub, device: &str) -> Moved {
+        let known = lock(&hub.links).get(device).is_some_and(|l| l.known);
+        Moved::by(starts(hub, device, known).expect("no other goes on"), true)
+    }
+
     /// The exchange [`start`] leads, over a connection that is there already.
     pub(crate) fn lead_over(hub: &Hub, peer: &lcc_peer::Peer, mut ch: Channel) {
-        let mut moved = Moved::default();
+        let mut moved = led(hub, &peer.device_id);
         let out = lead(hub, peer, &mut ch, &mut moved);
         finish(hub, &peer.device_id, &moved, out);
     }
 
     /// A try that got no connection, as [`start`] ends it.
     pub(crate) fn not_reached(hub: &Hub, device: &str, why: &str) {
-        finish(hub, device, &Moved::default(), Err(Ended::Unreached(why.into())));
+        finish(hub, device, &led(hub, device), Err(Ended::Unreached(why.into())));
+    }
+
+    fn charge(hub: &Hub) -> Option<u64> {
+        lock(&hub.running).get("you").copied()
+    }
+
+    fn link_of_you(hub: &Hub) -> crate::device_sync::Link {
+        lock(&hub.links).get("you").cloned().unwrap()
+    }
+
+    /// The hub of the device that gives way when both start at once, as `you` is the lower id.
+    fn yielding() -> Hub {
+        Hub { me: "zz".into(), ..crate::device_sync::testing::hub(None) }
     }
 
     /// Turned away because both started at once, or cut off, while the other's exchange is being answered: the device
     /// is still busy with that one, and nothing is said of the one that ended.
     #[test]
     fn an_exchange_that_ends_leaves_the_one_being_answered_running() {
-        let hub = crate::device_sync::testing::hub(None);
-        let running = || lock(&hub.running).contains("you");
-        lock(&hub.running).insert("you".into());
-        let n = answers(&hub, "you");
-        for end in [Ended::Busy, Ended::Interrupted("cut off".into()), Ended::Unreached("no way".into()), Ended::Failed("no".into())] {
-            finish(&hub, "you", &Moved::default(), Err(end));
-            assert!(running());
-            assert!(lock(&hub.links).get("you").is_none_or(|l| l.error.is_none() && !l.interrupted));
+        for end in [
+            Ok(()),
+            Err(Ended::Busy),
+            Err(Ended::Interrupted("cut off".into())),
+            Err(Ended::Unreached("no way".into())),
+            Err(Ended::Failed("no".into())),
+        ] {
+            let hub = yielding();
+            let own = led(&hub, "you");
+            let n = answers(&hub, "you").unwrap();
+            finish(&hub, "you", &own, end);
+            assert_eq!(charge(&hub), Some(n));
+            let l = link_of_you(&hub);
+            assert_eq!((l.running, l.error, l.interrupted, l.last), (true, None, false, 0));
+            finish(&hub, "you", &Moved::by(n, false), Ok(()));
+            assert_eq!((charge(&hub), link_of_you(&hub).running), (None, false));
         }
-        assert!(answered(&hub, "you", n));
-        finish(&hub, "you", &Moved::default(), Err(Ended::Busy));
-        assert!(!running());
     }
 
-    /// An answered exchange whose connection dropped silently ends long after the next one began.
+    /// An answered exchange whose connection dropped silently goes on, and ends, long after the next one began: neither
+    /// its counts nor its end are shown as the device's.
     #[test]
     fn an_older_answered_exchange_has_no_say_once_a_newer_began() {
-        let hub = crate::device_sync::testing::hub(None);
-        let old = answers(&hub, "you");
-        let new = answers(&hub, "you");
-        assert!(!answered(&hub, "you", old));
-        assert!(lock(&hub.answering).contains_key("you"), "the newer goes on");
-        assert!(answered(&hub, "you", new));
+        let hub = yielding();
+        let old = Moved { sent: 7, received: 7, files: 7, ..Moved::by(answers(&hub, "you").unwrap(), false) };
+        let new = Moved { sent: 1, met: true, ..Moved::by(answers(&hub, "you").unwrap(), false) };
+        new.publish(&hub, "you");
+        let shown = |running: bool, error: Option<&str>| {
+            let l = link_of_you(&hub);
+            assert_eq!((l.running, l.error.as_deref(), l.interrupted), (running, error, false));
+            assert_eq!((l.sent, l.received, l.files), (1, 0, 0));
+        };
+        lock(&hub.links).get_mut("you").unwrap().error = Some("as it was".into());
+        old.publish(&hub, "you");
+        under_way(&hub, "you", &old);
+        finish(&hub, "you", &old, Err(Ended::Interrupted("cut off".into())));
+        finish(&hub, "you", &old, Ok(()));
+        shown(true, Some("as it was"));
+        assert_eq!(charge(&hub), Some(new.exchange), "the newer goes on");
+        finish(&hub, "you", &new, Ok(()));
+        shown(false, None);
         // (and when the newer ended first)
-        let (old, new) = (answers(&hub, "you"), answers(&hub, "you"));
-        assert!(answered(&hub, "you", new) && !answered(&hub, "you", old));
+        old.publish(&hub, "you");
+        under_way(&hub, "you", &old);
+        finish(&hub, "you", &old, Err(Ended::Failed("no".into())));
+        shown(false, None);
+        assert_eq!(charge(&hub), None);
+    }
+
+    /// A new exchange that begins while an older one is ending waits for it: the older has given the device up and said
+    /// how it went, all at once, before the newer has it.
+    #[test]
+    fn an_exchange_begun_while_another_ends_stays_in_charge() {
+        let hub = Arc::new(yielding());
+        let old = Moved { sent: 7, met: true, ..Moved::by(answers(&hub, "you").unwrap(), false) };
+        // (holds the older one up halfway through its end)
+        let halfway = lock(&hub.links);
+        let h = hub.clone();
+        let ending = std::thread::spawn(move || finish(&h, "you", &old, Ok(())));
+        let t = Instant::now();
+        while hub.running.try_lock().is_ok_and(|r| r.contains_key("you")) {
+            assert!(t.elapsed() < Duration::from_secs(30), "the older one ends");
+            std::thread::yield_now();
+        }
+        let h = hub.clone();
+        let beginning = std::thread::spawn(move || answers(&h, "you").unwrap());
+        std::thread::sleep(Duration::from_millis(50));
+        drop(halfway);
+        ending.join().unwrap();
+        let n = beginning.join().unwrap();
+        assert_eq!(charge(&hub), Some(n));
+        assert!(link_of_you(&hub).running, "the newer one is shown to go on");
+    }
+
+    /// This device's own exchange was slow to connect, and the other's came and went meanwhile: it is the one that goes
+    /// on now. Not if yet another does.
+    #[test]
+    fn a_slow_exchange_takes_the_device_back_when_no_other_goes_on() {
+        let hub = yielding();
+        let slow = led(&hub, "you");
+        let n = answers(&hub, "you").unwrap();
+        under_way(&hub, "you", &slow);
+        assert_eq!(charge(&hub), Some(n));
+        finish(&hub, "you", &Moved::by(n, false), Ok(()));
+        under_way(&hub, "you", &slow);
+        assert_eq!((charge(&hub), link_of_you(&hub).running), (Some(slow.exchange), true));
+        finish(&hub, "you", &slow, Ok(()));
+        assert_eq!((charge(&hub), link_of_you(&hub).running), (None, false));
     }
 
     /// After a restart of this app too, a device that took records before and can't be reached is paused, not an error.
@@ -1503,28 +1623,33 @@ pub(super) mod tests {
                 assert!(matches!(recv(&mut theirs), Ok(Msg::Gets { .. })));
                 send(&mut theirs, &Msg::Blob { key: k, depth: Depth::Full, size, offset: 0, sha1: None }).unwrap();
             });
-            let mut moved = Moved::default();
+            let mut moved = led(&hub, "p");
             let want = Want { key: key.clone(), depth: Depth::Full, dest: dest.clone() };
             let out = fetch(&hub, &peer(), &mut mine, vec![want], &mut moved).map(drop);
             sender.join().unwrap();
             finish(&hub, "p", &moved, out);
         };
         let link = || lock(&hub.links).get("p").cloned().unwrap();
+        let next_under_way = || {
+            let next = led(&hub, "p");
+            under_way(&hub, "p", &next);
+            not_started(&hub, "p", next.exchange);
+        };
 
         break_off();
         assert_eq!((link().interrupted, link().error), (true, None));
-        under_way(&hub, "p");
+        next_under_way();
         assert_eq!((link().interrupted, link().error), (false, None));
         assert_eq!(*lock(&told), vec![format!("missing {key}")], "it steps aside all the same");
 
         break_off();
-        under_way(&hub, "p");
+        next_under_way();
         assert!(link().error.is_some_and(|e| e.contains("to-a.nef") && e.contains("broken off")));
 
         // once it has come whole, the next time is the first again
         hub.came_whole(&key);
         break_off();
-        under_way(&hub, "p");
+        next_under_way();
         assert_eq!(link().error, None);
     }
 
@@ -1718,7 +1843,7 @@ pub(super) mod tests {
     fn a_damaged_file_is_shown_with_what_came() {
         let hub = super::super::testing::hub(None);
         let after = |device: &str, files: usize| {
-            finish(&hub, device, &Moved { files, met: true, ..Default::default() }, Ok(()));
+            finish(&hub, device, &Moved { files, met: true, ..led(&hub, device) }, Ok(()));
             lock(&hub.links).get(device).cloned().unwrap()
         };
         hub.came_not("p", "ka", "a.nef".into(), Fault::Damaged);
