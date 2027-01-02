@@ -1470,11 +1470,18 @@ fn awaits_original(p: &Photo, waiting: &std::collections::HashSet<PhotoId>) -> b
 
 /// Whether a photo device sync lists without its original can take an imported file as it: its file is known not to be
 /// there. One that can't be looked at (no permission, a drive that doesn't answer) may well be.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn may_take_original(p: &Photo) -> bool {
     !p.local
         && p.copy_of.is_none()
         && !crate::remote::is_link_only(p)
         && matches!(&p.source, Source::File { path } if matches!(Path::new(path).try_exists(), Ok(false)))
+}
+
+/// (The web app has no device sync.)
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn may_take_original(_: &Photo) -> bool {
+    false
 }
 
 /// The names a file's bytes can match a waiting photo by.
