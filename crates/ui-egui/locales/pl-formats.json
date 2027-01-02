@@ -693,6 +693,7 @@
   "{count} modules in the plug-ins folder weren't loaded: it holds more than it can load.": "Nie wczytano modułów z folderu wtyczek ({count}): jest ich więcej, niż można wczytać.",
   "{count} more failures.": "{count} innych niepowodzeń.",
   "{count} more warnings.": "Pozostałe ostrzeżenia: {count}.",
+  "{count} photos kept what this library already had where the catalog says otherwise.": "{count} zdjęć zachowało to, co już miało w tej bibliotece, tam, gdzie katalog podaje co innego.",
   "{count} smart preview{} · {:.1} MB": "Inteligentne podglądy: {count}{:.0} · {:.1} MB",
   "{done} downloaded": "Pobrano {done}",
   "{done} of {total}": "{done} z {total}",

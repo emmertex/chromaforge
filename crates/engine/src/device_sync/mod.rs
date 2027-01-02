@@ -1086,6 +1086,18 @@ fn library_dir(s: &Session) -> Option<PathBuf> {
     s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.clone())
 }
 
+/// Whether the open catalogue is, or was, shared with another device: its develop settings can then have been
+/// changed there, which leaves no History here.
+pub(crate) fn library_syncs(s: &Session) -> bool {
+    let Some(dir) = library_dir(s) else { return false };
+    if let Some(lib) = s.device_sync.lib.as_ref().filter(|l| l.dir == dir) {
+        return lib.replica.group.is_some();
+    }
+    let path = replica_path(&dir);
+    // (one that is there and can't be read counts: it may name a group)
+    path.exists() && !matches!(read_replica(&path, MAX_REPLICA), Ok(Some(r)) if r.group.is_none())
+}
+
 fn library_name(dir: &Path) -> String {
     dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "Catalogue".into())
 }

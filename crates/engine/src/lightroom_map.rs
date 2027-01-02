@@ -31,6 +31,10 @@ pub(crate) struct MapContext<'a> {
     /// Lightroom's values replace what the library has of its own (`updateExisting`).
     pub update_existing: bool,
     pub capture_one: bool,
+    /// [`crate::lightroom_catalog::CatalogImport::develop_read`].
+    pub develop_read: bool,
+    /// The library is shared with another device, whose edits arrive without History.
+    pub synced: bool,
 }
 
 /// What the catalog's data goes onto.
@@ -144,6 +148,11 @@ pub(crate) struct CaptureOneTally {
     saturation_rendered: usize,
     /// a positive Saturation on a rendered file, which isn't imported
     saturation_unimported: usize,
+    /// Settings found not to apply only while putting them on the photo (the catalog's reader names the others), with
+    /// the photos each was left off.
+    apply_skipped: BTreeMap<String, usize>,
+    /// Photos that may have edits of their own, which Update Existing did not take back to a default
+    kept_edited_here: usize,
     /// Film curves whose base curve file isn't installed, by file stem, with the photos using each
     missing_curves: BTreeMap<String, usize>,
     /// (the curve folder is scanned again once per import, when a curve is missing but its file is in the folder)
@@ -166,6 +175,8 @@ impl CaptureOneTally {
             saturation_as_vibrance,
             saturation_rendered,
             saturation_unimported,
+            apply_skipped,
+            kept_edited_here,
             missing_curves,
             rescanned: _,
             not_raw,
@@ -206,6 +217,15 @@ impl CaptureOneTally {
             warnings.push(format!(
                 "Capture One White Balance: approximate on {wb_approximate} photo(s); their raws are edited on the \
                  relative white balance scale, where Capture One's change can only be approximated"
+            ));
+        }
+        for (setting, photos) in apply_skipped {
+            warnings.push(format!("Capture One {setting}: not applied to {photos} photo(s); they keep the rest of their settings"));
+        }
+        if *kept_edited_here > 0 {
+            warnings.push(format!(
+                "Capture One Update Existing: {kept_edited_here} photo(s) may have edits of their own (made here, or on a device the library \
+                 syncs with), so a setting they have that the catalog doesn't was left as it is"
             ));
         }
         if !missing_curves.is_empty() {
@@ -311,6 +331,10 @@ pub(crate) fn start_photo(ctx: &MapContext<'_>, src: &CatalogPhoto, from: StartF
             // (Lightroom's format says RAW or DNG; Capture One's is the extension)
             if c1_raw || ["RAW", "DNG"].iter().any(|f| p.format.eq_ignore_ascii_case(f)) || crate::import::is_raw_pair_name(&src.path) {
                 p.kind = MediaKind::Raw;
+            }
+            // (Lightroom's own code, RAW or JPG or TIFF, has done its work: the record is named as a read file is)
+            if let Some(format) = crate::files::format_of_name(&file_name()) {
+                p.format = format;
             }
             p
         }
@@ -522,6 +546,9 @@ pub(crate) fn map_photo(ctx: &MapContext<'_>, src: &CatalogPhoto, started: Start
         lightroom_settings(ctx, src, frame, fresh, &time, &mut m)
     } else if let Some(c1) = src.capture_one.as_deref() {
         capture_one_settings(ctx, c1, curve.as_deref(), fresh, &time, &mut m, tally)
+    } else if ctx.capture_one && ctx.update_existing && !fresh {
+        // (a variant with no settings left: those it was imported with go back to their defaults)
+        capture_one_settings(ctx, &Default::default(), None, fresh, &time, &mut m, tally)
     } else {
         false
     };
@@ -817,6 +844,41 @@ fn capture_one_settings(
     tally: &mut CaptureOneTally,
 ) -> bool {
     let p = &mut m.photo;
+    // Update Existing takes the catalog's settings, so one put back to its default in Capture One since the last import
+    // goes back here too: a catalog says nothing of a setting at its default. Only on a photo with no edit of the
+    // person's own, as far as that can be told (no History, and no other device to have made one): an import records no
+    // History, and what the person set can't be told from what an earlier import set. Not when the layers, or a value of
+    // this variant's, could not be read: saying nothing then means nothing.
+    let mut reset = false;
+    let mut left_here = None;
+    if ctx.update_existing && !fresh && ctx.develop_read && !c1.unreadable {
+        use crate::capture_one_develop::reset_to_baseline;
+        let look = p.import_defaults();
+        let relative = if curve.is_some() || look.profile.camera == "lc" {
+            lcc_catalog::relative_wb_camera_as(p.colour_format(), &p.meta.camera, "lc")
+        } else {
+            p.relative_wb()
+        };
+        let camera = p.camera_defaults_as(relative);
+        // The import's look stays the baseline where there is nothing to take back from it, and where it is a film
+        // curve's own (the camera's defaults and a profile). Any other holds a default preset's values, which a variant
+        // with settings never had.
+        let untouched = reset_to_baseline(&p.develop, &look) == *p.develop;
+        let curve_look = curve.is_some() && lcc_develop::DevelopSettings { profile: look.profile.clone(), ..camera.clone() } == look;
+        let mut back = reset_to_baseline(&p.develop, if untouched || curve_look { &look } else { &camera });
+        // (a curve the catalog still names and this computer hasn't got was not reset: the photo keeps the one it has)
+        if curve.is_none() && c1.film_curve.is_some() && !p.develop.profile.base_curve.is_empty() {
+            back.profile = p.develop.profile.clone();
+        }
+        if back != *p.develop {
+            if p.history.is_empty() && !ctx.synced {
+                reset = true;
+                p.develop = Arc::new(back);
+            } else {
+                left_here = Some(back);
+            }
+        }
+    }
     // what the variant uses that isn't imported is reported for it, settings applied or not
     let target = if curve.is_some() { crate::crs::Target::for_photo_as(p, "lc") } else { crate::crs::Target::for_photo(p) };
     // (a rendered file's exposure is converted: Capture One's acts on its encoded values; a raw's, even one shown from
@@ -827,6 +889,10 @@ fn capture_one_settings(
     // app may have read under such a profile)
     let as_shot = if curve.is_some() { None } else { p.as_shot_wb };
     let (mut partial, unknown) = crate::capture_one_develop::partial_for(c1, target, as_shot, rendered);
+    // (the positive Saturation on a rendered file has a line of its own below)
+    for setting in unknown.iter().filter(|u| !c1.not_imported.contains(u) && u.as_str() != crate::capture_one_develop::SATURATION_POSITIVE_RENDERED) {
+        add_one(tally.apply_skipped.entry(setting.clone()).or_default());
+    }
     if rendered && c1.exposure.is_some_and(crate::capture_one_develop::exposure_is_approximate) {
         add_one(&mut tally.exposure_approximate);
     }
@@ -878,10 +944,17 @@ fn capture_one_settings(
     let applies = partial.as_object().is_some_and(|o| !o.is_empty());
     if applies {
         p.develop = Arc::new(lcc_develop::apply_partial(&p.develop, &partial, 1.0));
+    }
+    // (counted only where taking them back would have made a difference)
+    if left_here.is_some_and(|back| lcc_develop::apply_partial(&back, &partial, 1.0) != *p.develop) {
+        add_one(&mut tally.kept_edited_here);
+    }
+    let dated = applies || reset;
+    if dated {
         time.date(m, ctx.now);
     }
     m.unmapped = unknown;
-    applies
+    dated
 }
 
 #[cfg(test)]

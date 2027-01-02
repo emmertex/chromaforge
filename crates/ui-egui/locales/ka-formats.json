@@ -693,6 +693,7 @@
   "{count} modules in the plug-ins folder weren't loaded: it holds more than it can load.": "დანამატების საქაღალდეში {count} მოდული არ ჩაიტვირთა: მასში იმაზე მეტია, ვიდრე ჩატვირთვა შეიძლება.",
   "{count} more failures.": "კიდევ {count} შეცდომა.",
   "{count} more warnings.": "კიდევ {count} გაფრთხილება.",
+  "{count} photos kept what this library already had where the catalog says otherwise.": "{count} ფოტომ შეინარჩუნა ის, რაც ამ ბიბლიოთეკაში უკვე ჰქონდა, იქ, სადაც კატალოგი სხვას ამბობს.",
   "{count} smart preview{} · {:.1} MB": "ჭკვიანი წინასწარი ხედი: {count}{:.0} · {:.1} MB",
   "{done} downloaded": "ჩამოტვირთულია {done}",
   "{done} of {total}": "{done} / {total}",

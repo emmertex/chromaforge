@@ -693,6 +693,7 @@
   "{count} modules in the plug-ins folder weren't loaded: it holds more than it can load.": "Některé moduly ve složce zásuvných modulů nebyly načteny ({count}): je jich víc, než lze načíst.",
   "{count} more failures.": "Dalších {count} selhání.",
   "{count} more warnings.": "Další varování: {count}.",
+  "{count} photos kept what this library already had where the catalog says otherwise.": "{count} fotografií si tam, kde katalog uvádí něco jiného, ponechalo to, co už v této knihovně mělo.",
   "{count} smart preview{} · {:.1} MB": "Inteligentní náhledy: {count}{0:.0} · {1:.1} MB",
   "{done} downloaded": "{done} staženo",
   "{done} of {total}": "{done} z {total}",

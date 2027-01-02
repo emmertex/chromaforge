@@ -693,6 +693,7 @@
   "{count} modules in the plug-ins folder weren't loaded: it holds more than it can load.": "{count} módulos de la carpeta de complementos no se cargaron: contiene más de los que se pueden cargar.",
   "{count} more failures.": "{count} errores más.",
   "{count} more warnings.": "{count} advertencias más.",
+  "{count} photos kept what this library already had where the catalog says otherwise.": "{count} fotos conservaron lo que esta biblioteca ya tenía donde el catálogo dice otra cosa.",
   "{count} smart preview{} · {:.1} MB": "{count} vista{0} previa{0} inteligente{0} · {1:.1} MB",
   "{done} downloaded": "{done} descargados",
   "{done} of {total}": "{done} de {total}",

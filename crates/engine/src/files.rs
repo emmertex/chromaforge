@@ -326,6 +326,17 @@ fn ext_upper(name: &str) -> String {
     std::path::Path::new(name).extension().map(|e| e.to_string_lossy().to_uppercase()).unwrap_or_default()
 }
 
+/// The [`Photo::format`] a file of this name gets when it is read: its extension in capitals, `JPEG` for a JPEG.
+/// `None` for a name without one. A record made without reading the file (a catalog import) takes it too, so that
+/// reading the file later changes nothing and rules on the format match both.
+pub(crate) fn format_of_name(name: &str) -> Option<String> {
+    match ext_upper(name).as_str() {
+        "" => None,
+        "JPG" | "JPEG" => Some("JPEG".to_string()),
+        e => Some(e.to_string()),
+    }
+}
+
 /// The lens correction for a raw file's bytes with the lens the user `picked` ([`crate::lens_profiles::resolve_picked`])
 /// → (the correction, whether it is the file's own). Not a raw: an error.
 pub fn lens_for_bytes(bytes: &[u8], picked: Option<&crate::lens_profiles::GivenLens>) -> Result<(Option<lcc_develop::EmbeddedLens>, bool), String> {
@@ -480,11 +491,7 @@ pub fn probe_bytes_hashed(name: &str, bytes: &[u8], hashed: bool) -> Result<Prob
         }
         meta.regions = regions;
     }
-    let format = match ext_upper(name).as_str() {
-        "JPG" | "JPEG" => "JPEG".to_string(),
-        "" => format!("{fmt:?}").to_uppercase(),
-        e => e.to_string(),
-    };
+    let format = format_of_name(name).unwrap_or_else(|| format!("{fmt:?}").to_uppercase());
     meta.source_colour = Some(crate::source_colour::of_bytes(bytes));
     Ok(ProbeInfo {
         width: w,

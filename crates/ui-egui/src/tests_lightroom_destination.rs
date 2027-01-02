@@ -469,3 +469,17 @@ fn the_location_field_fills_the_row_beside_choose() {
         assert_eq!(bare.width(), window.width(), "{size:?}: the window is as wide either way");
     }
 }
+
+/// A Capture One catalog is a folder, a package or its database: the window asks where it goes as for a `.lrcat`.
+#[test]
+fn a_capture_one_catalog_folder_is_asked_about() {
+    let f = Fixture::new("c1-folder");
+    let folder = f.root.join("Work.cocatalog");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("Work.cocatalogdb"), b"not really SQLite").unwrap();
+    let mut h = f.app(false);
+    let r = h.app.run("file.importLightroom", json!({"path": folder.to_string_lossy()})).unwrap();
+    assert_eq!(r["asking"], true, "{r}");
+    let missing = f.root.join("Gone.cocatalog");
+    assert!(h.app.run("file.importLightroom", json!({"path": missing.to_string_lossy()})).is_err());
+}

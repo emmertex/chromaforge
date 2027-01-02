@@ -693,6 +693,7 @@
   "{count} modules in the plug-ins folder weren't loaded: it holds more than it can load.": "プラグインフォルダー内の {count} 個のモジュールは読み込まれませんでした: 読み込める数を超えています。",
   "{count} more failures.": "ほかに {count} 件の失敗。",
   "{count} more warnings.": "ほかに{count}件の警告があります。",
+  "{count} photos kept what this library already had where the catalog says otherwise.": "{count} 枚の写真は、カタログと内容が異なる箇所について、このライブラリの元の内容を保持しました。",
   "{count} smart preview{} · {:.1} MB": "スマートプレビュー{count}枚{:.0}・{:.1}MB",
   "{done} downloaded": "{done} ダウンロード済み",
   "{done} of {total}": "{total}件中{done}件",

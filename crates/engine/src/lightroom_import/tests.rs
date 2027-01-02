@@ -1385,3 +1385,22 @@ fn an_unfinished_import_without_a_source_is_still_named() {
     };
     assert!(blocking.text().contains("name can't be read"), "{}", blocking.text());
 }
+
+/// A record made from the catalog alone is named as a read file is, so reading its original later changes nothing and
+/// rules on the format match it.
+#[test]
+fn a_catalog_only_record_has_the_format_a_read_file_gets() {
+    let mut l = lib("format-names");
+    let lr = catalog_with(&l.root, "f", 3, |t| {
+        for (i, (file, ext, format)) in [("1.RAF", "RAF", "RAW"), ("2.jpg", "jpg", "JPG"), ("3.tif", "tif", "TIFF")].iter().enumerate() {
+            t[2].rows[i][3] = text(ext);
+            t[2].rows[i][5] = text(file);
+            t[3].rows[i][2] = text(format);
+        }
+    });
+    import(&mut l.s, &lr, json!({})).unwrap();
+    let mut got: Vec<(String, String, bool)> =
+        l.s.catalog.photos().map(|p| (p.file_name.clone(), p.format.clone(), p.kind == lcc_catalog::MediaKind::Raw)).collect();
+    got.sort();
+    assert_eq!(got, [("1.RAF".into(), "RAF".into(), true), ("2.jpg".into(), "JPEG".into(), false), ("3.tif".into(), "TIF".into(), false)]);
+}

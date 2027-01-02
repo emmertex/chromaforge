@@ -256,7 +256,7 @@ impl MemoryBudget {
 }
 
 /// About what `row` takes in memory: each column's name and value, and the map's share per entry.
-fn row_bytes(row: &Row) -> usize {
+pub(crate) fn row_bytes(row: &Row) -> usize {
     row.iter().fold(0usize, |sum, (k, v)| sum.saturating_add(72).saturating_add(k.len()).saturating_add(value_bytes(v)))
 }
 
@@ -373,8 +373,14 @@ impl Reader {
     }
 
     /// Charge `bytes` that the read keeps for `what` to its memory budget ([`import_memory_budget`]).
-    fn charge(&self, what: &str, bytes: usize) -> Result<(), String> {
+    pub(crate) fn charge(&self, what: &str, bytes: usize) -> Result<(), String> {
         self.memory.charge(bytes).map_err(|e| format!("{what}: {e}"))
+    }
+
+    /// A budget of `bytes` in place of this machine's, for tests of the Capture One reader.
+    #[cfg(test)]
+    pub(crate) fn limit_memory(&mut self, bytes: usize) {
+        self.memory = MemoryBudget::new(bytes);
     }
 
     /// Whether the read has needed more memory than its budget: it fails then, rather than skipping a table and
@@ -970,6 +976,14 @@ impl CatalogPhoto {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CatalogImport {
     pub source: String,
+    /// Which program's catalog was read. Set by the reader and used from then on: asking the file system again later
+    /// gives the wrong answer once the drive is gone.
+    #[serde(default)]
+    pub kind: CatalogKind,
+    /// A Capture One catalog's develop layers could be read whole, so a setting a variant doesn't have is one it
+    /// doesn't set (Update Existing then takes it back to the photo's default).
+    #[serde(default)]
+    pub develop_read: bool,
     pub photos: Vec<CatalogPhoto>,
     pub collections: Vec<Row>,
     pub members: Vec<Row>,
@@ -985,6 +999,15 @@ pub struct CatalogImport {
     /// The images that were left out by [`refuse_non_media`], which says so in `warnings` too.
     #[serde(skip)]
     pub not_media: Vec<NotMedia>,
+}
+
+/// The program a catalog came from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CatalogKind {
+    #[default]
+    Lightroom,
+    CaptureOne,
 }
 
 /// A catalog image that was not imported because its original is not a file type the app reads.
@@ -1490,7 +1513,7 @@ fn relocated_root(absolute: &str, relative: &str, catalog: &Path) -> Option<Path
 
 /// Whether a folder path or file name from the catalog is absolute: `Path::join` would put it in
 /// place of the root folder.
-fn is_absolute_part(part: &str) -> bool {
+pub(crate) fn is_absolute_part(part: &str) -> bool {
     let bytes = part.as_bytes();
     part.starts_with(['/', '\\'])
         || (bytes.first().is_some_and(u8::is_ascii_alphabetic) && bytes.get(1) == Some(&b':'))
@@ -1780,6 +1803,8 @@ pub(crate) fn read_lightroom(
     let unkeyed = members.iter().filter(|m| image_of(m).is_none()).count();
     warn_unkeyed("AgLibraryCollectionImage", unkeyed, "added to no album", &mut warnings);
     let mut out = CatalogImport {
+        kind: Default::default(),
+        develop_read: false,
         source: path.to_string_lossy().into(),
         photos: Vec::new(),
         collections,
@@ -2395,7 +2420,7 @@ fn apply(s: &mut crate::Session, data: CatalogImport, update_existing: bool) -> 
         mode: crate::import::ImportMode::Add,
         keep_sidecars: true,
         import_held_companions: true,
-        ignore_xmp: crate::capture_one_catalog::is_capture_one(Path::new(&data.source)),
+        ignore_xmp: data.kind == CatalogKind::CaptureOne,
         ..Default::default()
     };
     let files = crate::import::import_with(s, &paths, &opts)?;
@@ -2464,8 +2489,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
     refuse_non_media(&mut data);
     validate(&data).map_err(error)?;
     // the undo step names the program the catalog comes from
-    let step =
-        if crate::capture_one_catalog::is_capture_one(Path::new(&data.source)) { "Import Capture One Catalog" } else { "Import Lightroom Catalog" };
+    let step = if data.kind == CatalogKind::CaptureOne { "Import Capture One Catalog" } else { "Import Lightroom Catalog" };
     // photos this import makes records for: once a part of the import is committed they are in the catalog, and a
     // later image with the same original must still get its own record, as when the import was one commit
     let mut created: HashSet<PhotoId> = HashSet::new();
@@ -2491,6 +2515,10 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
     let mut promoted = HashSet::new();
     let mut unmapped = BTreeMap::new();
     let mut tally = CaptureOneTally::default();
+    #[cfg(not(target_arch = "wasm32"))]
+    let synced = crate::device_sync::library_syncs(s);
+    #[cfg(target_arch = "wasm32")]
+    let synced = false;
     let mut records_seen: HashSet<PhotoId> = HashSet::new();
     let mut preserved = 0;
     let mut history_imported = 0usize;
@@ -2507,7 +2535,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
     // record as it was before the master's catalog data was applied, and with no develop settings, import look or edit
     // date of the master's. (A Lightroom virtual copy's own settings replace its master's, so it keeps starting from
     // the master as it is.)
-    let is_capture_one = crate::capture_one_catalog::is_capture_one(Path::new(&data.source));
+    let is_capture_one = data.kind == CatalogKind::CaptureOne;
     // (for the lines of the result window that name the program the catalog came from)
     let source_name = if is_capture_one { "Capture One" } else { "Lightroom" };
     let mut unmerged_masters: HashMap<PhotoId, Photo> = HashMap::new();
@@ -2563,8 +2591,15 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                 StartFrom::Catalog { id }
             }
         };
-        let ctx =
-            MapContext { catalog: &s.catalog, look: crate::import::NewPhotoLook::of(s), now: &now, update_existing, capture_one: is_capture_one };
+        let ctx = MapContext {
+            catalog: &s.catalog,
+            look: crate::import::NewPhotoLook::of(s),
+            now: &now,
+            update_existing,
+            capture_one: is_capture_one,
+            develop_read: data.develop_read,
+            synced,
+        };
         let started = start_photo(&ctx, src, from);
         let photo_id = started.photo.id;
         ids.insert(src.source_id, photo_id);
@@ -2996,6 +3031,8 @@ pub(crate) mod tests {
         copy.settings = "s = { ConvertToGrayscale = true, Exposure2012 = -0.5 }".into();
         photo.image.insert("captureTime".into(), json!("2024-01-16T12:34:56"));
         CatalogImport {
+            kind: Default::default(),
+            develop_read: false,
             source: "test.lrcat".into(),
             photos: vec![copy, photo],
             collections: vec![
@@ -7147,6 +7184,8 @@ pub(crate) mod tests {
             capture_one: None,
         };
         let data = CatalogImport {
+            kind: Default::default(),
+            develop_read: false,
             source: "test.lrcat".into(),
             photos: vec![photo(1, &dng), photo(2, &raw)],
             collections: Vec::new(),
@@ -7233,6 +7272,8 @@ pub(crate) mod tests {
             });
         }
         let data = CatalogImport {
+            kind: Default::default(),
+            develop_read: false,
             source: "test.lrcat".into(),
             photos,
             collections: Vec::new(),
@@ -7277,6 +7318,8 @@ pub(crate) mod tests {
         let dng = dir.join("embedded.dng");
         std::fs::write(&dng, crate::tests_xmp::synthetic_dng_with(Some(saved), Default::default())).unwrap();
         let data = CatalogImport {
+            kind: Default::default(),
+            develop_read: false,
             source: "test.lrcat".into(),
             photos: vec![CatalogPhoto {
                 source_id: 1,

@@ -245,7 +245,10 @@ fn add_to_photos(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let job = crate::apple_photos::import_job(&runner, &s.apple_photos_imports, paths, album, !wait, Some(&s.activity)).map_err(|e| bad(ID, e))?;
     match job.outcome() {
-        Some(crate::apple_photos::Outcome::Failed(e)) => Err(bad(ID, e)),
+        // what Photos had added goes with the error: a one-shot process can't ask for the job afterwards
+        Some(crate::apple_photos::Outcome::Failed(e)) => {
+            Err(crate::EngineError::PhotosImportFailed { msg: bad(ID, e).to_string(), job: Box::new(job.json()) })
+        }
         _ => Ok(job.json()),
     }
 }
@@ -356,7 +359,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Add to Apple Photos",
         [],
         None,
-        "{paths: [absolute file paths], album?: name (an album at the top level of Photos, made when missing; default none), wait?} → once Photos is done, {job, running: false, requested, album, imported, ids: [Photos media item ids], warning?}; with wait: false, at once {job, running: true, requested, album} and the outcome later from export.photosImports {job}. wait defaults to true without a window (lcc-cli, the MCP server) and to false in the desktop app, where wait: true is refused (its control requests are answered on the UI thread, which never waits for Photos). macOS: asks Photos to import the files (the first time, macOS asks the user to allow the app to control Photos). One import runs at a time, and an export adding to Photos reserves it before writing: another is refused until it ends. app.export does this for the files it writes with `addToPhotos: true`",
+        "{paths: [absolute file paths], album?: name (an album at the top level of Photos, made when missing; default none), wait?} → once Photos is done, {job, running: false, requested, album, imported, ids: [Photos media item ids], warning?}, or the error photosImportFailed, whose errorData is the job as export.photosImports tells it (job, error, and imported, ids and filesSent when some files got there); with wait: false, at once {job, running: true, requested, album} and the outcome later from export.photosImports {job}. wait defaults to true without a window (lcc-cli, the MCP server) and to false in the desktop app, where wait: true is refused (its control requests are answered on the UI thread, which never waits for Photos). macOS: asks Photos to import the files (the first time, macOS asks the user to allow the app to control Photos). One import runs at a time, and an export adding to Photos reserves it before writing: another is refused until it ends. app.export does this for the files it writes with `addToPhotos: true`",
         photos_enabled,
         add_to_photos
     ));

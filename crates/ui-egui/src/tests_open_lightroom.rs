@@ -103,3 +103,21 @@ fn open_library_on_a_lightroom_catalog_offers_its_import() {
     drop(h);
     lcc_testkit::remove_dir_settled(&dir);
 }
+
+/// A Capture One catalog is refused in its own name, with the button that imports it.
+#[test]
+fn open_library_on_a_capture_one_catalog_says_capture_one() {
+    let root = lcc_testkit::TempDir::new("open-c1");
+    let folder = root.join("Work.cocatalog");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("Work.cocatalogdb"), b"").unwrap();
+    let mut h = Headless::new(LccApp::new(lcc_engine::Session::new().with_fs(), Services { png: None, ..Default::default() }), [1200.0, 800.0], 1.0);
+    h.step();
+    let r = h.app.run("app.openLibrary", json!({"path": folder.to_string_lossy()})).unwrap();
+    assert_eq!(r["opened"], false, "{r}");
+    h.step();
+    h.step();
+    assert!(matches!(&h.app.ui.dialog, Some(Dialog::LightroomCatalog { .. })), "{:?}", h.app.ui.dialog);
+    let shown = h.painted_text().join(" ");
+    assert!(shown.contains("This is a Capture One catalog") && !shown.contains("This is a Lightroom catalog"), "{shown}");
+}

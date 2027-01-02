@@ -693,6 +693,7 @@
   "{count} modules in the plug-ins folder weren't loaded: it holds more than it can load.": "外掛程式資料夾中有 {count} 個模組未載入：其中的模組超出了可載入的數量。",
   "{count} more failures.": "另有 {count} 個失敗。",
   "{count} more warnings.": "另有 {count} 則警告。",
+  "{count} photos kept what this library already had where the catalog says otherwise.": "{count} 張照片在與目錄不同之處保留了本圖庫原有的內容。",
   "{count} smart preview{} · {:.1} MB": "{count} 張智慧型預覽{:.0} · {:.1} MB",
   "{done} downloaded": "已下載 {done}",
   "{done} of {total}": "{done}／{total}",

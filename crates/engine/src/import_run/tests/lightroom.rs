@@ -167,6 +167,8 @@ fn image(r: &mut Rng, id: i64, master: i64) -> CatalogPhoto {
 
 fn catalog_of(photos: Vec<CatalogPhoto>) -> CatalogImport {
     CatalogImport {
+        kind: Default::default(),
+        develop_read: false,
         source: SOURCE.into(),
         photos,
         collections: vec![],
