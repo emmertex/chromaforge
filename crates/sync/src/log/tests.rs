@@ -105,6 +105,9 @@ fn every_kind_of_change_is_in_its_line() {
     let out = d.r.outgoing("b", 100);
     assert_eq!(d.r.confirmed("b", &out), ["h5"]);
     d.save();
+    d.r.everything.insert("b".into(), crate::model::Take::Previews);
+    d.r.by_hand.insert("x".into());
+    d.save();
     d.r.set_collection_deleted("c", true, 120).unwrap();
     d.r.camera_roll = Some("/roll".into());
     d.r.private_immich.insert("u".into());

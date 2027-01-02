@@ -22,6 +22,9 @@ fn has(h: &Headless, id: &str) -> bool {
 }
 
 fn click(h: &mut Headless, id: &str) {
+    if has(h, "settings:rows") {
+        crate::settings_screen::reveal(h, id);
+    }
     let r = h.request("ui.clickWidget", json!({"id": id}), T);
     assert_eq!(r["ok"], true, "{id}: {r}");
     h.settle(SETTLE);
@@ -118,9 +121,9 @@ fn the_sync_collections_fit_a_phone_and_read_apart() {
     let mut app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
     app.ui.modern.enabled = true;
     let mut collections = vec![
-        json!({"id": "roll:b", "kind": "cameraRoll", "name": "Camera Roll - Fold7", "ownerName": "Fold7", "grant": "sync", "take": "previews", "most": "fullSync", "letters": "RP", "photos": 120}),
+        json!({"id": "roll:b", "kind": "cameraRoll", "name": "Camera Roll - Fold7", "owner": "b", "ownerName": "Fold7", "grant": "sync", "take": "previews", "most": "fullSync", "letters": "RP", "photos": 120}),
         json!({"id": "unfiled:a", "kind": "unfiled", "mine": true, "ownerName": "g1-cachy", "grant": "preview", "take": "none", "most": "none", "letters": "LN", "photos": 4}),
-        json!({"id": "unfiled:b", "kind": "unfiled", "ownerName": "Fold7", "grant": "sync", "take": "none", "most": "fullSync", "letters": "RN", "photos": 9}),
+        json!({"id": "unfiled:b", "kind": "unfiled", "owner": "b", "ownerName": "Fold7", "grant": "sync", "take": "none", "most": "fullSync", "letters": "RN", "photos": 9}),
     ];
     for i in 0..4 {
         collections.push(json!({"id": format!("immich:u:{i}"), "kind": "collection", "immich": true, "name": format!("A rather long Immich album name {i}"), "grant": "sync", "take": if i == 0 { "previews" } else { "none" }, "most": "fullQuality", "letters": "IN", "photos": 30}));
@@ -138,14 +141,23 @@ fn the_sync_collections_fit_a_phone_and_read_apart() {
     let mut h = phone(app);
     h.app.ui.dialog = Some(Dialog::Settings { tab: "sync".into() });
     h.settle(SETTLE);
-    for key in ["roll:b", "unfiled:a", "unfiled:b"] {
-        let id = format!("combo:syncPick-{key}");
-        crate::settings_screen::reveal(&mut h, &id);
-        let r = rect(&h, &id).unwrap_or_else(|| panic!("no {id}"));
-        assert!(r.right() <= 400.0 + 0.5, "{id} is on screen: {r:?}");
+    // this device's own on the sharing page, the other's on its page
+    for (page, keys) in [("button:syncSharing", &["unfiled:a"][..]), ("button:syncDevice-b", &["roll:b", "unfiled:b"][..])] {
+        click(&mut h, page);
+        // the other device's collections are folded until asked for
+        if page == "button:syncDevice-b" {
+            click(&mut h, "button:syncSome-b");
+        }
+        for key in keys {
+            let id = format!("combo:syncPick-{key}");
+            crate::settings_screen::reveal(&mut h, &id);
+            let r = rect(&h, &id).unwrap_or_else(|| panic!("no {id}"));
+            assert!(r.right() <= 400.0 + 0.5, "{id} is on screen: {r:?}");
+        }
+        let unfiled = h.app.widgets.iter().filter(|(w, _)| w.starts_with("text:syncCollection-unfiled")).count();
+        assert_eq!(unfiled, 1, "{page} has only its device's unfiled row");
+        click(&mut h, "button:syncBack");
     }
-    let names: Vec<String> = h.app.widgets.iter().filter(|(w, _)| w.starts_with("text:syncCollection-unfiled")).map(|(w, _)| w.clone()).collect();
-    assert_eq!(names.len(), 2, "both devices' unfiled rows: {names:?}");
     assert_eq!(crate::panels::peer_sync::unfiled_name("Fold7"), crate::i18n::tr_format!("Not in a collection on {device}", device = "Fold7"));
 
     crate::settings_screen::reveal(&mut h, "text:syncImmichGroup");
@@ -189,6 +201,7 @@ fn the_address_is_typed_checked_and_saved_and_this_devices_is_copyable() {
         h.settle(SETTLE);
     };
     let id = "field:syncAddress-bb";
+    click(&mut h, "button:syncDevice-bb");
     crate::settings_screen::reveal(&mut h, id);
     let r = rect(&h, id).unwrap_or_else(|| panic!("no {id}"));
     assert!(r.right() <= 400.0 + 0.5 && r.width() > 60.0, "{id} fits the phone's screen: {r:?}");
@@ -196,6 +209,8 @@ fn the_address_is_typed_checked_and_saved_and_this_devices_is_copyable() {
     let port = h.app.peer_sync.status_port().filter(|p| *p > 0).expect("the listening port is in the status");
     assert_eq!(saved().0.map(u64::from), Some(port), "the port is saved for the next start");
     // this device's addresses (none on a machine with no network) are listed with it, ready to copy
+    click(&mut h, "button:syncBack");
+    click(&mut h, "button:syncSharing");
     let addresses = h.app.peer_sync.addresses_in_status();
     for a in addresses.iter().take(1) {
         assert!(a.ends_with(&format!(":{port}")), "{a}");
@@ -205,6 +220,8 @@ fn the_address_is_typed_checked_and_saved_and_this_devices_is_copyable() {
         assert_eq!(h.view.clipboard, *a, "Copy puts the address on the clipboard");
     }
     shot(&mut h, "sync-address-port");
+    click(&mut h, "button:syncBack");
+    click(&mut h, "button:syncDevice-bb");
 
     // bad input: the error shows and nothing is saved
     type_into(&mut h, "field:syncAddress-bb", "desk");
@@ -332,6 +349,10 @@ fn a_device_that_is_not_listed_is_paired_by_its_address() {
     let mine = h.app.peer_sync.status_port().unwrap();
     assert!(h.step_until(T, |_| saved("other.json").is_some()));
     assert_eq!(saved("other.json"), Some(format!("127.0.0.1:{mine}")));
+    // "OK" leads back to the main page, where the device now has its row
+    click(&mut h, "button:syncPairingDone");
+    let row = h.app.widgets.iter().find(|(w, _)| w.starts_with("button:syncDevice-")).map(|(w, _)| w.clone()).expect("the paired device's row");
+    click(&mut h, &row);
     let id =
         h.app.widgets.iter().find(|(w, _)| w.starts_with("field:syncAddress-")).map(|(w, _)| w.clone()).expect("the paired device's Address field");
     // leaving that field untouched keeps the address

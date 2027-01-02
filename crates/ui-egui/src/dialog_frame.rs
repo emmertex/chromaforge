@@ -281,6 +281,17 @@ pub fn stacked_form<R>(ui: &mut Ui, label_w: f32, add: impl FnOnce(&mut Ui) -> R
     out
 }
 
+/// Rows drawn by `add` stack their label over the control and don't indent what stands on its own, as in
+/// [`stacked_form`] but inside the form already open: for a column too narrow for a label column.
+pub fn stacked_rows<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let key = Id::new("dialog-form-stacked");
+    let outer = stacked(ui);
+    ui.ctx().data_mut(|d| d.insert_temp(key, true));
+    let out = add(ui);
+    ui.ctx().data_mut(|d| d.insert_temp(key, outer));
+    out
+}
+
 pub fn plain_form<R>(ui: &mut Ui, label_w: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
     let key = Id::new("dialog-form-plain");
     let outer = plain(ui);

@@ -482,6 +482,39 @@ fn a_photo_under_synced_that_the_replica_does_not_know_is_joined_by_the_resend()
     assert_eq!(p.b.catalog.photos().count(), 2);
 }
 
+/// The level for everything from a device, and which collection was set by hand, are in the log's lines: a kill after the
+/// regular save, the replica never written whole, loses neither.
+#[test]
+fn the_level_for_everything_and_what_was_set_by_hand_outlive_a_kill() {
+    let mut p = pair("lcc-engine-sync-log-everything");
+    let beach = p.a.execute("album.create", &json!({"name": "Beach"})).unwrap()["id"].as_u64().unwrap();
+    share(&mut p, beach);
+    let of_a = |s: &Session, album: u64| s.device_sync.lib.as_ref().unwrap().replica.collection_of_album(album).unwrap().to_string();
+    let (trip, beach, from) = (of_a(&p.a, p.trip), of_a(&p.a, beach), p.ap.device_id.clone());
+    // (the replica is whole on disk: what follows is in the log alone)
+    super::flush(&mut p.b);
+    let whole = std::fs::read(p.b.catalog_dir().unwrap().join("sync/replica.json")).unwrap();
+    p.b.execute("sync.take", &json!({"from": from, "take": "previews"})).unwrap();
+    p.b.execute("sync.take", &json!({"collection": beach, "take": "fullQuality"})).unwrap();
+    p.b.execute("sync.take", &json!({"collection": trip, "same": true})).unwrap();
+    tick(&mut p.b);
+    let chosen = |s: &Session| {
+        let r = &s.device_sync.lib.as_ref().unwrap().replica;
+        let take = |id: &str| r.collection(id).unwrap().take_of(&r.device);
+        (r.everything.clone(), r.by_hand.clone(), take(&trip), take(&beach))
+    };
+    let before = chosen(&p.b);
+    assert_eq!((before.0.len(), before.1.iter().collect::<Vec<_>>()), (1, vec![&beach]));
+    let lib = killed(&mut p);
+    assert_eq!(std::fs::read(lib.join("sync/replica.json")).unwrap(), whole, "only a line was written");
+    restart(&mut p, &lib);
+    assert_eq!(chosen(&p.b), before);
+    // and the one set by hand still doesn't follow
+    p.b.execute("sync.take", &json!({"from": p.ap.device_id, "take": "thumbnails"})).unwrap();
+    assert_eq!(chosen(&p.b).3, before.3);
+    assert_ne!(chosen(&p.b).2, before.2);
+}
+
 /// A line the catalogue never got is cut off as the library opens, also when sync doesn't run: the numbers it was for go
 /// to other changes.
 #[test]

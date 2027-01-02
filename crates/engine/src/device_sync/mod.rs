@@ -52,10 +52,10 @@ mod wire;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use lcc_catalog::PhotoId;
 use lcc_sync::model::{CollectionKind, Grant, Mode, Take};
@@ -79,6 +79,8 @@ const SAVE_EVERY: Duration = Duration::from_secs(5);
 const OPENED_KEEP: usize = 16;
 /// How soon a device is tried again for opened photos it hasn't sent yet.
 const OPEN_RETRY: Duration = Duration::from_secs(5);
+/// A gap between two ticks this long means the app was away (in the background, or the machine asleep).
+const AWAY_AFTER: Duration = Duration::from_secs(10);
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -153,8 +155,8 @@ pub(crate) enum Job {
     /// A file arrived whole and checked (`original`: what an original's bytes are).
     Got { key: String, depth: Depth, original: Option<Arrived> },
     /// `peer` isn't asked for the file for a while: it doesn't have it, what it sent was damaged, or the file can't be
-    /// taken in here.
-    Missing { peer: String, key: String },
+    /// taken in here. `lacks`: the depth asked for, when `peer` answered that it can't supply it.
+    Missing { peer: String, key: String, lacks: Option<Depth> },
 }
 
 /// How the exchanges with one device go.
@@ -164,11 +166,32 @@ pub(crate) struct Link {
     pub running: bool,
     /// When the last exchange finished (Unix seconds).
     pub last: u64,
+    /// What needs a person.
     pub error: Option<String>,
-    /// Records sent and taken, files received, in the last exchange that moved anything.
+    /// The last exchange was cut off after both hellos (the other app didn't answer in time, or the connection
+    /// dropped): sync carries on by itself.
+    pub interrupted: bool,
+    /// Records sent and taken, files received, in the running exchange or the last one that moved anything.
     pub sent: usize,
     pub received: usize,
     pub files: usize,
+    /// Interruptions in a row in which nothing moved.
+    #[serde(skip)]
+    pub stalls: u8,
+    /// Tries in a row in which the other device wasn't heard from.
+    pub unheard: u8,
+    /// There were so many of those that it is taken to be away.
+    #[serde(skip)]
+    pub away: bool,
+    /// Why the last of those got no connection; `None` when it got one and only no hello.
+    #[serde(skip)]
+    pub unreached: Option<String>,
+    /// `error` only says which files didn't come.
+    #[serde(skip)]
+    pub note: bool,
+    /// It has taken records from this device at some time, maybe before this app was started.
+    #[serde(skip)]
+    pub known: bool,
 }
 
 /// An invitation to a group.
@@ -206,14 +229,23 @@ pub(crate) struct Hub {
     pub me: String,
     pub activity: Activity,
     pub jobs: Mutex<Vec<Job>>,
-    pub running: Mutex<HashSet<String>>,
+    /// The devices an exchange goes on with, and the number of the one in charge, started or answered: only that one
+    /// says how the device is doing ([`Link`]). An exchange whose connection dropped may end long after a newer one
+    /// began. Held while an exchange changes the device's [`Link`], and always taken before `links`.
+    running: Mutex<HashMap<String, u64>>,
+    /// The number the next exchange gets.
+    exchanges: AtomicU64,
     pub links: Mutex<HashMap<String, Link>>,
     /// The photos whose files travel right now.
     pub moving: Mutex<HashSet<String>>,
     /// The files that failed to come and have not come whole since: (device, key) → its name, why, and when.
     failed: Mutex<HashMap<(String, String), (String, Fault, Instant)>>,
+    /// The files a dropped connection broke off with not a byte more of them come: (device, key) → how often in a row.
+    broken: Mutex<HashMap<(String, String), u32>>,
     offers: Mutex<Vec<Offer>>,
     tried: Mutex<HashMap<String, Instant>>,
+    /// When each device's last exchange started by it here began or ended.
+    heard: Mutex<HashMap<String, Instant>>,
     /// Called when a job is queued so the app runs `sync.tick` at once, not at its next timer (UI wakes next frame).
     /// `None` (headless, CLI): jobs wait for the next tick.
     waker: Mutex<Option<Waker>>,
@@ -234,12 +266,15 @@ impl Hub {
             me,
             activity,
             jobs: Mutex::new(Vec::new()),
-            running: Mutex::new(HashSet::new()),
+            running: Mutex::new(HashMap::new()),
+            exchanges: AtomicU64::new(1),
             links: Mutex::new(HashMap::new()),
             moving: Mutex::new(HashSet::new()),
             failed: Mutex::new(HashMap::new()),
+            broken: Mutex::new(HashMap::new()),
             offers: Mutex::new(Vec::new()),
             tried: Mutex::new(HashMap::new()),
+            heard: Mutex::new(HashMap::new()),
             waker: Mutex::new(waker),
             pending: AtomicBool::new(false),
             replan: AtomicBool::new(false),
@@ -264,6 +299,22 @@ impl Hub {
     /// A file of photo `key` came whole (from any device).
     fn came_whole(&self, key: &str) {
         lock(&self.failed).retain(|(_, k), _| k != key);
+        lock(&self.broken).retain(|(_, k), _| k != key);
+    }
+
+    /// A dropped connection broke off the file of photo `key` from `device` with nothing more of it come: whether that
+    /// happened to it before. Once may be the connection alone; a file the sender can't read halfway looks the same,
+    /// and does it again.
+    fn broke_again(&self, device: &str, key: &str) -> bool {
+        let mut broken = lock(&self.broken);
+        let times = broken.entry((device.to_string(), key.to_string())).or_default();
+        *times = times.saturating_add(1);
+        *times > 1
+    }
+
+    /// The file got further before it broke off: it is not stuck.
+    fn got_further(&self, device: &str, key: &str) {
+        lock(&self.broken).remove(&(device.to_string(), key.to_string()));
     }
 
     /// What to say of the files that failed to come from `device` within the last `within`, and have not come since.
@@ -325,6 +376,10 @@ pub(crate) struct Lib {
     pub online: Vec<String>,
     /// Files a device said it doesn't have (not asked again for a while).
     pub missing: HashMap<(String, String), Instant>,
+    /// What each device answered it can't supply, by (device, key): the depth it was asked for. It stays when the file
+    /// is asked again, until the file comes: "being made" doesn't end it, as a device that couldn't make a file tries
+    /// once more after a while and says so first. Memory only: the first exchanges after a start learn it again.
+    pub lacking: HashMap<(String, String), Depth>,
     pub dirty: bool,
     /// What of the replica is on disk ([`store`]).
     pub saved: store::Saved,
@@ -442,6 +497,7 @@ impl Lib {
             opened: Vec::new(),
             online: Vec::new(),
             missing: HashMap::new(),
+            lacking: HashMap::new(),
             dirty: false,
             saved: store::Saved::default(),
             saved_at: Instant::now(),
@@ -480,6 +536,8 @@ pub struct State {
     pub port: Option<u16>,
     /// How often exchanges start; `None` = [`EXCHANGE_EVERY`] (tests go faster).
     pub exchange_every: Option<Duration>,
+    /// When the last tick ran, on both clocks (the monotonic one stands still while the machine sleeps).
+    ticked: Option<(Instant, SystemTime)>,
     service: Option<Arc<lcc_peer::Service>>,
     /// The activity row while looking for devices, and its cancel flag.
     finding: Option<(TaskGuard, Arc<AtomicBool>)>,
@@ -814,7 +872,7 @@ pub(crate) fn status(s: &mut Session) -> Result<Value> {
                 .collect()
         })
         .unwrap_or_default();
-    let links = s.device_sync.hub.as_ref().map(|h| serde_json::to_value(&*lock(&h.links)).unwrap_or(Value::Null)).unwrap_or_else(|| json!({}));
+    let links = s.device_sync.hub.as_ref().map(|h| shown_links(&lock(&h.links), &online)).unwrap_or_else(|| json!({}));
     let catalogue = catalogue_status(s, &online, &paired);
     if let Some(o) = v.as_object_mut() {
         o.insert("offers".into(), json!(offers));
@@ -822,6 +880,19 @@ pub(crate) fn status(s: &mut Session) -> Result<Value> {
         o.insert("catalogue".into(), catalogue);
     }
     Ok(v)
+}
+
+/// `links` of `sync.status`. A device that is away, still shows as online and takes no connection is there but can't be
+/// reached (a firewall, say): that is an error, with the reason the last try gave. One that takes the connection and
+/// says nothing is an app in the background, and no error.
+fn shown_links(links: &HashMap<String, Link>, online: &HashSet<String>) -> Value {
+    let mut links = links.clone();
+    for (id, l) in &mut links {
+        if l.away && online.contains(id) {
+            l.error = l.unreached.clone();
+        }
+    }
+    serde_json::to_value(links).unwrap_or(Value::Null)
 }
 
 fn catalogue_status(s: &Session, online: &HashSet<String>, paired: &[lcc_peer::Peer]) -> Value {
@@ -880,26 +951,40 @@ fn catalogue_status(s: &Session, online: &HashSet<String>, paired: &[lcc_peer::P
                 "most": if c.is_immich() { c.grant.v.most().min(Take::FullQuality) } else { c.grant.v.most() },
                 "private": r.is_private(c),
                 "takes": takes,
+                // its level was picked here: it stays, whatever is kept of everything from its device
+                "byHand": r.by_hand.contains(id),
                 "photos": progress.colls.get(id).map_or(0, |n| n.photos),
                 "progress": progress.colls.get(id).map_or_else(|| json!([]), progress::Counts::json),
+                "details": progress.colls.get(id).copied().unwrap_or_default().details(),
                 "letters": format!("{}{}", location.letter(), depth.letter()),
                 "pill": collection_pill(lib, id, s.device_sync.hub.as_deref()),
             }));
         }
     }
-    let total = progress.total.json();
+    // how much everything of each other device is kept at
+    let everything: serde_json::Map<String, Value> =
+        r.group.iter().flat_map(|g| g.members()).filter(|(id, _)| *id != me).map(|(id, _)| (id.clone(), json!(r.everything_from(id)))).collect();
+    let (total, details) = (progress.total.json(), progress.total.details());
+    let lacks = progress.lacks_json();
     drop(progress);
     let (photos, unkeyed) = catalogue_counts(s, lib);
     json!({
         "name": name,
         "group": group,
         "collections": collections,
+        "everything": everything,
+        // the devices a level for everything is stored for: only their new collections are taken by themselves
+        "everythingChosen": r.everything.keys().collect::<Vec<_>>(),
         "undecided": catalog::undecided(s, lib),
         "unkeyed": unkeyed,
         "cameraRoll": r.camera_roll,
         "photos": photos,
         // what this device takes of other devices' collections: held / wanted at each depth
         "progress": total,
+        // of those photos, the ones whose record has arrived / all of them
+        "details": details,
+        // by device, the photos it answered it can't supply, by the depth asked for
+        "lacks": lacks,
     })
 }
 
@@ -1034,6 +1119,7 @@ pub(crate) fn unpair(s: &mut Session, device: &str) -> Result<Value> {
         lock(&h.offers).retain(|o| o.peer.device_id != device);
         lock(&h.links).remove(device);
         lock(&h.failed).retain(|(d, _), _| d != device);
+        lock(&h.broken).retain(|(d, _), _| d != device);
     }
     status(s)
 }
@@ -1156,8 +1242,10 @@ pub(crate) fn ensure_lib(s: &mut Session) {
         old.kept.save(&old.dir);
     }
     if let Some(h) = &s.device_sync.hub {
-        // (they were files of the catalogue that is left)
+        // (they were files and exchanges of the catalogue that is left)
+        lock(&h.links).clear();
         lock(&h.failed).clear();
+        lock(&h.broken).clear();
     }
     let (Some(dir), Some(device)) = (dir, s.device_sync.device_id()) else { return };
     let opened = s.library.as_ref().map_or(0, |l| l.opened_seq);
@@ -1355,6 +1443,9 @@ pub(crate) fn leave(s: &mut Session) -> Result<Value> {
     lib.replica.leave(&me, now_ms()).map_err(other)?;
     touched(lib);
     store::save_now(s);
+    if let Some(h) = &s.device_sync.hub {
+        lock(&h.links).clear();
+    }
     sync_now(s);
     status(s)
 }
@@ -1408,14 +1499,20 @@ pub(crate) fn set_grant(s: &mut Session, p: &Value, grant: Grant) -> Result<Valu
     status(s)
 }
 
-/// What this device takes of a collection another device (or Immich) owns.
+/// What this device takes of a collection another device (or Immich) owns, or (`from`) of everything of a device.
 pub(crate) fn set_take(s: &mut Session, p: &Value, take: Take) -> Result<Value> {
     ensure_lib(s);
     let Some(mut lib) = s.device_sync.lib.take() else { return Err(group_err(None)) };
     let _ = store::ready(s, &mut lib);
     let at = s.pending_log.len();
     let out = (|| -> Result<()> {
+        if let Some(owner) = p.get("from").and_then(Value::as_str) {
+            return lib.replica.take_everything(owner, take, now_ms()).map_err(other);
+        }
         let id = collection_id(&lib, p).ok_or_else(|| other(lcc_sync::replica::Refused::NoCollection))?;
+        if p.get("same").and_then(Value::as_bool) == Some(true) {
+            return lib.replica.take_same(&id, now_ms()).map_err(other);
+        }
         lib.replica.set_take(&id, take, now_ms()).map_err(other)?;
         Ok(())
     })();
@@ -1442,11 +1539,23 @@ pub(crate) fn skip(s: &mut Session, album: u64) -> Result<Value> {
 /// Exchange with every device now, not when it is next due.
 pub(crate) fn sync_now(s: &mut Session) {
     if let Some(h) = &s.device_sync.hub {
-        lock(&h.tried).clear();
+        all_due(h);
     }
     if let Some(lib) = &mut s.device_sync.lib {
         lib.changed_at = Some(Instant::now() - SOON);
     }
+}
+
+/// Every device is due for an exchange.
+fn all_due(hub: &Hub) {
+    lock(&hub.tried).clear();
+    lock(&hub.heard).clear();
+}
+
+/// Whether the app was away since the tick at `last` ([`AWAY_AFTER`]).
+fn was_away(last: (Instant, SystemTime), now: (Instant, SystemTime)) -> bool {
+    let asleep = now.1.duration_since(last.1).unwrap_or_default();
+    now.0.saturating_duration_since(last.0).max(asleep) > AWAY_AFTER
 }
 
 /// The pills of some photos (`null` for a photo that isn't shared).
@@ -1470,6 +1579,12 @@ pub(crate) fn tick(s: &mut Session) -> Result<Value> {
         return Ok(json!({"running": true, "jobs": 0, "started": 0}));
     }
     ensure_lib(s);
+    // back after a while: an exchange may have been cut off, and what was known of who is reachable is old
+    let now = (Instant::now(), SystemTime::now());
+    if s.device_sync.ticked.replace(now).is_some_and(|last| was_away(last, now)) {
+        svc.check_addresses_now();
+        all_due(&hub);
+    }
     if let Some(mut lib) = s.device_sync.lib.take() {
         if catalog::scan(s, &mut lib) {
             touched(&mut lib);
@@ -1520,35 +1635,40 @@ pub(crate) fn tick(s: &mut Session) -> Result<Value> {
         let r = &lib.replica;
         let member = r.in_group_with(&peer.device_id);
         let relevant = member || r.invited.contains(&peer.device_id) || r.group.as_ref().is_some_and(|g| g.devices.contains_key(&peer.device_id));
-        if lock(&hub.running).contains(&peer.device_id) {
+        if lock(&hub.running).contains_key(&peer.device_id) {
             continue;
         }
         // one side looks in regularly (also when its catalogue shares nothing: the other may invite it);
-        // either side starts at once when it has something for the other
+        // either side starts at once when it has something for the other; the other side looks in too once
+        // two rounds pass without the first calling (it may have no way to reach this one)
         let owes = relevant
             && lib.changed_at.is_some_and(|t| t.elapsed() >= soon)
             && (r.has_outgoing(&peer.device_id) || r.invited.contains(&peer.device_id) || (member && !lib.wanting.is_empty()));
         // photos opened in the editor wait for their preview: asked at once, and again whenever a device is reachable
         let opened = member && lib.open_pending(&peer.device_id);
         let since = lock(&hub.tried).get(&peer.device_id).map(Instant::elapsed);
-        let due = match since {
-            None => me < peer.device_id || owes || opened,
-            Some(t) => (me < peer.device_id && t >= every) || (owes && t >= soon.max(Duration::from_millis(500))) || (opened && t >= OPEN_RETRY),
-        };
+        let heard = lock(&hub.heard).get(&peer.device_id).map(Instant::elapsed);
+        let silent = me > peer.device_id && since.into_iter().chain(heard).min().is_none_or(|t| t >= every.saturating_mul(2));
+        let due = silent
+            || match since {
+                None => me < peer.device_id || owes || opened,
+                Some(t) => (me < peer.device_id && t >= every) || (owes && t >= soon.max(Duration::from_millis(500))) || (opened && t >= OPEN_RETRY),
+            };
         if !due {
             continue;
         }
         lock(&hub.tried).insert(peer.device_id.clone(), Instant::now());
-        lock(&hub.running).insert(peer.device_id.clone());
-        lock(&hub.links).entry(peer.device_id.clone()).or_default().running = true;
+        let known = member && r.cursors.get(&peer.device_id).is_some_and(|c| c.acked > 0);
+        // (none if the device's own exchange began since it was looked at above)
+        let Some(n) = wire::starts(&hub, &peer.device_id, known) else { continue };
         let (svc2, hub2) = (svc.clone(), hub.clone());
         let id = peer.device_id.clone();
-        let spawned = std::thread::Builder::new().name("sync-exchange".into()).spawn(move || wire::start(&svc2, &hub2, peer));
+        let spawned = std::thread::Builder::new().name("sync-exchange".into()).spawn(move || wire::start(&svc2, &hub2, peer, n));
         match spawned {
             Ok(_) => started += 1,
             Err(e) => {
                 log::warn!("sync: no thread for an exchange: {e}");
-                lock(&hub.running).remove(&id);
+                wire::not_started(&hub, &id, n);
             }
         }
     }
@@ -1721,6 +1841,12 @@ fn answer_job(s: &mut Session, hub: &Arc<Hub>, job: Job) {
         Job::Got { key, depth, original } => {
             let mut on_open = false;
             if let Some(mut lib) = s.device_sync.lib.take() {
+                // (it can be had after all: what was counted as not to be had is counted afresh)
+                let lacked = lib.lacking.len();
+                lib.lacking.retain(|(_, k), _| *k != key);
+                if lib.lacking.len() != lacked {
+                    lib.generation = lib.generation.wrapping_add(1);
+                }
                 lib.keeping_in_line(|lib| {
                     let old = lib.replica.photos.get(&key).map_or(Depth::None, |e| e.have);
                     let have = old.max(depth);
@@ -1757,11 +1883,25 @@ fn answer_job(s: &mut Session, hub: &Arc<Hub>, job: Job) {
                 kept::evict(s);
             }
         }
-        Job::Missing { peer, key } => {
+        Job::Missing { peer, key, lacks } => {
             if let Some(lib) = &mut s.device_sync.lib {
-                lib.missing.insert((peer, key), Instant::now());
+                lib.missing.insert((peer.clone(), key.clone()), Instant::now());
+                set_lacking(lib, peer, key, lacks);
             }
         }
+    }
+}
+
+/// `peer` can't supply `key` at depth `lacks` (`None`: nothing says so any more).
+fn set_lacking(lib: &mut Lib, peer: String, key: String, lacks: Option<Depth>) {
+    let at = (peer, key);
+    let was = match lacks {
+        Some(d) => lib.lacking.insert(at, d),
+        None => lib.lacking.remove(&at),
+    };
+    // (the counts the Sync screen shows)
+    if was != lacks {
+        lib.generation = lib.generation.wrapping_add(1);
     }
 }
 

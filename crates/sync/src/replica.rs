@@ -289,6 +289,14 @@ pub struct Replica {
     pub cursors: BTreeMap<String, Cursor>,
     #[serde(default)]
     pub private_immich: BTreeSet<String>,
+    /// The level this device chose for everything from another one, by that device's id: its collections that are
+    /// told of or first allowed later are kept at it. This device's alone, never sent.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub everything: BTreeMap<String, Take>,
+    /// The collections of other devices whose level the person picked here: they stay at it. Every other one is kept
+    /// as everything from its device is, once a level for that is stored. This device's alone, never sent.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub by_hand: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub camera_roll: Option<String>,
     #[serde(default)]
@@ -383,6 +391,8 @@ impl Replica {
         let s = self.stamp(now_ms);
         let mut devices = BTreeMap::new();
         devices.insert(self.device.clone(), Lww::new(DeviceInfo { name: clean(my_name), left: false }, s));
+        // (invitations still out were for a group this device is no longer in)
+        self.invited.clear();
         self.group = Some(Group { id: id.to_string(), mode, keeper, devices });
         self.group_via = None;
         self.group_seq = self.next_seq(self.group_seq, Ref::Group);
@@ -400,7 +410,12 @@ impl Replica {
         let mut g = Group { id: group.id.clone(), mode: group.mode, keeper: group.keeper.clone(), devices: BTreeMap::new() };
         g.merge(group);
         g.devices.insert(self.device.clone(), Lww::new(DeviceInfo { name: clean(my_name), left: false }, s));
+        if !self.group.as_ref().is_some_and(|g| g.has(&self.device)) {
+            // (invitations still out were for a group this device is no longer in)
+            self.invited.clear();
+        }
         self.group = Some(g);
+        self.forget_levels(None);
         self.group_via = None;
         self.group_seq = self.next_seq(self.group_seq, Ref::Group);
         Ok(())
@@ -431,7 +446,13 @@ impl Replica {
         g.devices.insert(device.to_string(), Lww::new(DeviceInfo { name, left: true }, s));
         self.group_via = None;
         self.group_seq = self.next_seq(self.group_seq, Ref::Group);
-        self.invited.remove(device);
+        if device == self.device {
+            self.invited.clear();
+        } else {
+            self.invited.remove(device);
+        }
+        let other = (device != self.device).then_some(device);
+        self.forget_levels(other);
         Ok(())
     }
 
@@ -468,6 +489,18 @@ impl Replica {
         if !mine.merge(g) {
             return false;
         }
+        // (what was chosen for a device that is gone; all of it, when this one is what was removed)
+        let gone: Vec<Option<String>> = if mine.has(&self.device) {
+            self.everything
+                .keys()
+                .cloned()
+                .chain(self.collections.values().map(|e| e.c.owner.clone()))
+                .filter(|d| *d != self.device && !mine.has(d))
+                .map(Some)
+                .collect()
+        } else {
+            vec![None]
+        };
         let joined: Vec<String> = mine.members().map(|(id, _)| id.clone()).filter(|id| !before.contains(id)).collect();
         self.group_via = self.via_for(self.group_seq, self.group_via.as_deref(), Some(from));
         self.group_seq = self.next_seq(self.group_seq, Ref::Group);
@@ -477,7 +510,22 @@ impl Replica {
             let c = self.cursors.entry(d).or_default();
             c.resend.extend(ids.into_iter().map(Ref::Coll));
         }
+        for d in gone {
+            self.forget_levels(d.as_deref());
+        }
         true
+    }
+
+    /// Drops what was chosen here to keep of `device`'s collections, or (`None`) of every device's.
+    fn forget_levels(&mut self, device: Option<&str>) {
+        let Some(device) = device else {
+            self.everything.clear();
+            self.by_hand.clear();
+            return;
+        };
+        self.everything.remove(device);
+        let collections = &self.collections;
+        self.by_hand.retain(|id| collections.get(id).is_none_or(|e| e.c.owner != device));
     }
 
     pub fn collection(&self, id: &str) -> Option<&Collection> {
@@ -610,7 +658,27 @@ impl Replica {
         })
     }
 
+    /// The person's own choice for one collection: it stays at `take`, whatever is chosen for everything.
     pub fn set_take(&mut self, id: &str, take: Take, now_ms: u64) -> Result<bool, Refused> {
+        let changed = self.put_take(id, take, now_ms)?;
+        self.by_hand.insert(id.to_string());
+        Ok(changed)
+    }
+
+    /// The person's "same as everything" for one collection: it follows its device's level again.
+    pub fn take_same(&mut self, id: &str, now_ms: u64) -> Result<(), Refused> {
+        let c = self.collection(id).ok_or(Refused::NoCollection)?;
+        // (an Immich album is no device's: there is no level for it to follow)
+        if c.is_immich() {
+            return Err(Refused::NotAllowed);
+        }
+        let take = self.everything_from(&c.owner).within(c.grant.v);
+        self.put_take(id, take, now_ms)?;
+        self.by_hand.remove(id);
+        Ok(())
+    }
+
+    fn put_take(&mut self, id: &str, take: Take, now_ms: u64) -> Result<bool, Refused> {
         self.edit_collection(id, now_ms, |c, s, me| {
             if c.owner == me {
                 return Err(Refused::Owner);
@@ -625,6 +693,83 @@ impl Replica {
             }
             Ok(changed)
         })
+    }
+
+    /// The collections of `owner` that "everything from it" speaks of: not a set, not gone, not an Immich album
+    /// (those are no device's), and allowed.
+    fn everything_of<'a>(&'a self, owner: &'a str) -> impl Iterator<Item = &'a Collection> + 'a {
+        self.collections
+            .values()
+            .map(|e| &e.c)
+            .filter(move |c| c.owner == owner && !c.is_immich() && !c.gone() && c.kind != CollectionKind::Set && c.grant.v != Grant::None)
+    }
+
+    /// How much everything of `owner` is kept at here: what was chosen, or before anything was, what most of its
+    /// collections have (one capped at what its owner allows counting as having more; the lower of two as common).
+    pub fn everything_from(&self, owner: &str) -> Take {
+        if let Some(take) = self.everything.get(owner) {
+            return *take;
+        }
+        let me = self.device.as_str();
+        let mut levels: Vec<Take> = self.everything_of(owner).map(|c| c.take_of(me)).collect();
+        levels.sort();
+        levels.dedup();
+        let mut best = (0, Take::None);
+        for level in levels {
+            let n = self.everything_of(owner).filter(|c| c.take_of(me) == level.within(c.grant.v)).count();
+            if n > best.0 {
+                best = (n, level);
+            }
+        }
+        best.1
+    }
+
+    /// Keeps everything of `owner` at `take`: its collections not set by hand, each as far as their owner allows.
+    /// The first time, one kept otherwise than everything was until then counts as set by hand, so it stays.
+    pub fn take_everything(&mut self, owner: &str, take: Take, now_ms: u64) -> Result<(), Refused> {
+        if owner == self.device {
+            return Err(Refused::Owner);
+        }
+        if !self.in_group_with(owner) {
+            return Err(Refused::NoGroup);
+        }
+        if !self.everything.contains_key(owner) {
+            let was = self.everything_from(owner);
+            let differ: Vec<String> = self
+                .everything_of(owner)
+                .filter(|c| c.takes.contains_key(&self.device) && c.take_of(&self.device) != was.within(c.grant.v))
+                .map(|c| c.id.clone())
+                .collect();
+            self.by_hand.extend(differ);
+        }
+        self.everything.insert(owner.to_string(), take);
+        let ids: Vec<String> = self.everything_of(owner).map(|c| c.id.clone()).collect();
+        for id in ids {
+            self.follow_everything(&id, now_ms);
+        }
+        Ok(())
+    }
+
+    /// Keeps a collection of another device as everything from it is, unless it was set by hand or no level is stored.
+    fn follow_everything(&mut self, id: &str, now_ms: u64) {
+        let Some(c) = self.collection(id) else { return };
+        let Some(&level) = self.everything.get(&c.owner) else { return };
+        if self.by_hand.contains(id)
+            || c.is_immich()
+            || c.gone()
+            || c.kind == CollectionKind::Set
+            || c.grant.v == Grant::None
+            || c.owner == self.device
+        {
+            return;
+        }
+        // (nothing is written to say that nothing is kept of a new one)
+        if level == Take::None && !c.takes.contains_key(&self.device) {
+            return;
+        }
+        let take = level.within(c.grant.v);
+        // (it is within what the owner allows, so nothing refuses it)
+        let _ = self.put_take(id, take, now_ms);
     }
 
     pub fn set_collection_meta(&mut self, id: &str, name: &str, parent: Option<String>, now_ms: u64) -> Result<bool, Refused> {
@@ -673,6 +818,10 @@ impl Replica {
         };
         if changed {
             self.touch_collection(&c.id, Some(from), before.as_ref());
+            if self.collection(&c.id).is_some_and(|c| c.gone()) {
+                self.by_hand.remove(&c.id);
+            }
+            self.follow_everything(&c.id, now_ms);
         }
         changed
     }

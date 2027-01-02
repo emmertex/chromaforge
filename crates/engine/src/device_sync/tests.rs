@@ -972,9 +972,29 @@ fn one_exchange_moves_a_queue_of_resent_items_longer_than_a_batch() {
 /// One whole exchange between two sessions over a connection, led by `a`, each session answering its own thread as
 /// `sync.tick` does. Returns what each side's status says of it.
 fn exchange(a: &mut Session, ap: &lcc_peer::Peer, b: &mut Session, bp: &lcc_peer::Peer) -> (super::Link, super::Link) {
+    let hubs = two_hubs();
+    exchange_on(&hubs, a, ap, b, bp, |_, job| Some(job))
+}
+
+type Hubs = [std::sync::Arc<super::Hub>; 2];
+
+fn two_hubs() -> Hubs {
+    [std::sync::Arc::new(hub(None)), std::sync::Arc::new(hub(None))]
+}
+
+/// [`exchange`] on hubs that are kept from one to the next. `meet` sees each job before the session of its side (0: `a`,
+/// 1: `b`) answers it; one it keeps is never answered, as by an app that is busy.
+fn exchange_on(
+    hubs: &Hubs,
+    a: &mut Session,
+    ap: &lcc_peer::Peer,
+    b: &mut Session,
+    bp: &lcc_peer::Peer,
+    mut meet: impl FnMut(usize, super::Job) -> Option<super::Job>,
+) -> (super::Link, super::Link) {
     use super::wire::{answer, tests as wire};
     let (ca, cb) = wire::channels();
-    let (ha, hb) = (std::sync::Arc::new(hub(None)), std::sync::Arc::new(hub(None)));
+    let [ha, hb] = hubs;
     let (h, p) = (ha.clone(), bp.clone());
     let leading = std::thread::spawn(move || wire::lead_over(&h, &p, ca));
     let (h, p) = (hb.clone(), ap.clone());
@@ -983,10 +1003,12 @@ fn exchange(a: &mut Session, ap: &lcc_peer::Peer, b: &mut Session, bp: &lcc_peer
     loop {
         // (looked at first: what a thread asked last is still answered)
         let done = leading.is_finished() && following.is_finished();
-        for (s, h) in [(&mut *a, &ha), (&mut *b, &hb)] {
+        for (side, (s, h)) in [(&mut *a, ha), (&mut *b, hb)].into_iter().enumerate() {
             let jobs = std::mem::take(&mut *super::lock(&h.jobs));
             for job in jobs {
-                super::answer_job(s, h, job);
+                if let Some(job) = meet(side, job) {
+                    super::answer_job(s, h, job);
+                }
             }
         }
         if done {
@@ -997,8 +1019,249 @@ fn exchange(a: &mut Session, ap: &lcc_peer::Peer, b: &mut Session, bp: &lcc_peer
     }
     leading.join().unwrap();
     following.join().unwrap();
-    let link = |h: &super::Hub, peer: &lcc_peer::Peer| super::lock(&h.links).get(&peer.device_id).cloned().unwrap();
-    (link(&ha, bp), link(&hb, ap))
+    (link(ha, bp), link(hb, ap))
+}
+
+fn link(h: &super::Hub, peer: &lcc_peer::Peer) -> super::Link {
+    super::lock(&h.links).get(&peer.device_id).cloned().unwrap()
+}
+
+/// `b`'s app stops answering once both have said hello, before it takes any records.
+fn stops_answering(side: usize, job: super::Job) -> Option<super::Job> {
+    (side == 0 || !matches!(job, super::Job::Apply { .. })).then_some(job)
+}
+
+/// A change at `s` that the next exchange has to send.
+fn rate(s: &mut Session, id: u64, rating: u8) {
+    s.execute("photo.rate", &json!({"ids": [id], "rating": rating})).unwrap();
+    let mut l = s.device_sync.lib.take().unwrap();
+    assert!(super::catalog::scan(s, &mut l));
+    super::touched(&mut l);
+    s.device_sync.lib = Some(l);
+}
+
+/// An app that doesn't answer (it is in the background, say) cuts the exchange off on both sides: no error, and as soon
+/// as the next one is past the hellos, nothing says so any more.
+#[test]
+fn an_interruption_is_not_an_error_and_is_over_once_the_next_exchange_is_under_way() {
+    let dir = lcc_testkit::TempDir::new("lcc-engine-sync-interrupted");
+    let (mut a, ap, mut b, bp, ..) = shared_at(&dir, "thumbnails");
+    let hubs = two_hubs();
+    let (la, lb) = exchange_on(&hubs, &mut a, &ap, &mut b, &bp, stops_answering);
+    for l in [&la, &lb] {
+        assert_eq!((l.interrupted, l.error.as_deref(), l.running), (true, None, false), "{l:?}");
+    }
+    let shown = serde_json::to_value(&la).unwrap();
+    assert_eq!(shown["interrupted"], true);
+    assert!(shown.get("stalls").is_none());
+
+    // (looked at when each side's session is first asked something after the hellos)
+    let mut seen = [None, None];
+    let (la, lb) = exchange_on(&hubs, &mut a, &ap, &mut b, &bp, |side, job| {
+        let past = matches!((side, &job), (0, super::Job::Prepare { .. }) | (1, super::Job::Apply { .. }));
+        if past && seen[side].is_none() {
+            seen[side] = Some(link(&hubs[side], if side == 0 { &bp } else { &ap }));
+        }
+        Some(job)
+    });
+    for l in seen.into_iter().map(Option::unwrap) {
+        assert_eq!((l.interrupted, l.error.as_deref(), l.running), (false, None, true), "{l:?}");
+    }
+    assert!(!la.interrupted && !lb.interrupted);
+}
+
+/// `b`'s app doesn't even say hello.
+fn no_hello(side: usize, job: super::Job) -> Option<super::Job> {
+    (side == 0 || !matches!(job, super::Job::Hello { .. })).then_some(job)
+}
+
+/// A phone in a pocket: cut off, then not listening at all. Paused at first, then simply away with its last sync; never
+/// an error on either side, and however long it was away, being cut off once more is no error either.
+#[test]
+fn a_device_that_stops_listening_is_paused_and_then_away_without_an_error() {
+    let dir = lcc_testkit::TempDir::new("lcc-engine-sync-pocket");
+    let (mut a, ap, mut b, bp, ..) = shared_at(&dir, "thumbnails");
+    let hubs = two_hubs();
+    let (la, _) = exchange_on(&hubs, &mut a, &ap, &mut b, &bp, |_, job| Some(job));
+    let synced = la.last;
+    assert!(synced > 0 && la.error.is_none(), "{la:?}");
+    for first in [true, false] {
+        // (the first time round it is cut off mid-exchange first; the second it just isn't there after a sync)
+        if first {
+            let (la, _) = exchange_on(&hubs, &mut a, &ap, &mut b, &bp, stops_answering);
+            assert!(la.interrupted && la.error.is_none(), "{la:?}");
+        } else {
+            exchange_on(&hubs, &mut a, &ap, &mut b, &bp, |_, job| Some(job));
+        }
+        for n in 1..=12 {
+            let (la, lb) = exchange_on(&hubs, &mut a, &ap, &mut b, &bp, no_hello);
+            assert_eq!((la.interrupted, la.error.as_deref()), (n < 10, None), "{n}: {la:?}");
+            assert!(lb.error.is_none(), "{n}: {lb:?}");
+            assert!(la.last >= synced, "{n}: {la:?}");
+        }
+        let (la, _) = exchange_on(&hubs, &mut a, &ap, &mut b, &bp, stops_answering);
+        assert!(la.interrupted && la.error.is_none(), "{la:?}");
+    }
+}
+
+/// Still shown as online when the tries are used up, a device is there and can't be reached: the reason is the error.
+#[test]
+fn a_device_that_is_online_and_cannot_be_reached_says_why() {
+    let dir = lcc_testkit::TempDir::new("lcc-engine-sync-unreached");
+    let (mut a, ap, mut b, bp, ..) = shared_at(&dir, "thumbnails");
+    let hubs = two_hubs();
+    exchange_on(&hubs, &mut a, &ap, &mut b, &bp, |_, job| Some(job));
+    let online = std::collections::HashSet::from([bp.device_id.clone()]);
+    let shown = |on: &std::collections::HashSet<String>| super::shown_links(&super::lock(&hubs[0].links), on)[bp.device_id.as_str()].clone();
+    for n in 1..=10 {
+        super::wire::tests::not_reached(&hubs[0], &bp.device_id, "connection refused");
+        assert_eq!(shown(&online)["error"].is_string(), n == 10, "{n}: {}", shown(&online));
+    }
+    assert_eq!(shown(&online)["error"], "connection refused");
+    assert_eq!(shown(&online)["unheard"], 10, "the page tells paused from reconnecting by it");
+    assert!(shown(&Default::default())["error"].is_null(), "offline, it is only away");
+    // (connected, and nothing said: the other app is in the background)
+    exchange_on(&hubs, &mut a, &ap, &mut b, &bp, no_hello);
+    assert!(shown(&online)["error"].is_null(), "{}", shown(&online));
+    exchange_on(&hubs, &mut a, &ap, &mut b, &bp, |_, job| Some(job));
+    assert!(shown(&online)["error"].is_null(), "{}", shown(&online));
+}
+
+/// Tries nobody answered neither add to the interruptions nor start their count again.
+#[test]
+fn an_unanswered_try_does_not_start_the_count_of_interruptions_again() {
+    let dir = lcc_testkit::TempDir::new("lcc-engine-sync-stalls-unheard");
+    let (mut a, ap, mut b, bp, ..) = shared_at(&dir, "thumbnails");
+    let hubs = two_hubs();
+    exchange_on(&hubs, &mut a, &ap, &mut b, &bp, |_, job| Some(job));
+    for unanswered in [false, true] {
+        let meet = if unanswered { no_hello } else { stops_answering };
+        let (la, _) = exchange_on(&hubs, &mut a, &ap, &mut b, &bp, meet);
+        assert!(la.interrupted && la.error.is_none(), "{la:?}");
+    }
+    let (la, _) = exchange_on(&hubs, &mut a, &ap, &mut b, &bp, stops_answering);
+    assert!(la.interrupted && la.error.is_none(), "{la:?}");
+    let (la, _) = exchange_on(&hubs, &mut a, &ap, &mut b, &bp, stops_answering);
+    assert!(!la.interrupted && la.error.is_some(), "the third with nothing moved: {la:?}");
+}
+
+/// A note of a file that didn't come doesn't make an error of the app going to the background after it.
+#[test]
+fn a_file_that_did_not_come_does_not_stand_in_the_way_of_paused() {
+    let dir = lcc_testkit::TempDir::new("lcc-engine-sync-note");
+    let (mut a, ap, mut b, bp, ..) = shared_at(&dir, "thumbnails");
+    let hubs = two_hubs();
+    hubs[0].came_not(&bp.device_id, "k", "a.nef".into(), super::Fault::Damaged);
+    let note = |l: &super::Link| l.error.as_deref().is_some_and(|e| e.contains("a.nef"));
+    let (la, _) = exchange_on(&hubs, &mut a, &ap, &mut b, &bp, |_, job| Some(job));
+    assert!(note(&la), "{la:?}");
+    let (la, _) = exchange_on(&hubs, &mut a, &ap, &mut b, &bp, no_hello);
+    assert!(la.interrupted && la.error.is_none(), "{la:?}");
+    let (la, _) = exchange_on(&hubs, &mut a, &ap, &mut b, &bp, |_, job| Some(job));
+    assert!(!la.interrupted && note(&la), "{la:?}");
+}
+
+/// Stop Syncing forgets how the exchanges went, and a hello that finds nothing to exchange is no sync.
+#[test]
+fn a_device_no_longer_in_the_sync_has_no_last_sync() {
+    let dir = lcc_testkit::TempDir::new("lcc-engine-sync-gone");
+    let (mut a, ap, mut b, bp, ..) = shared_at(&dir, "thumbnails");
+    let hubs = two_hubs();
+    let (la, _) = exchange_on(&hubs, &mut a, &ap, &mut b, &bp, |_, job| Some(job));
+    assert!(la.last > 0, "{la:?}");
+    b.execute("sync.leave", &json!({})).unwrap();
+    for _ in 0..2 {
+        let (la, lb) = exchange_on(&hubs, &mut a, &ap, &mut b, &bp, |_, job| Some(job));
+        assert!(la.error.is_none() && lb.error.is_none(), "{la:?} {lb:?}");
+    }
+    let (la, lb) = exchange_on(&hubs, &mut a, &ap, &mut b, &bp, |_, job| Some(job));
+    assert_eq!((la.last, lb.last), (0, 0), "{la:?} {lb:?}");
+}
+
+/// Interrupted again and again with nothing to show for it, something is wrong: that is an error. An exchange that moved
+/// anything starts the count again.
+#[test]
+fn interruptions_that_get_nowhere_become_an_error() {
+    let dir = lcc_testkit::TempDir::new("lcc-engine-sync-stalls");
+    let (mut a, ap, mut b, bp, ia, ..) = shared_at(&dir, "thumbnails");
+    let hubs = two_hubs();
+    for n in 1..=2 {
+        let (la, _) = exchange_on(&hubs, &mut a, &ap, &mut b, &bp, stops_answering);
+        assert!(la.interrupted && la.error.is_none(), "{n}: {la:?}");
+    }
+    // the records go across before `a` stops answering: that one got somewhere
+    rate(&mut a, ia, 3);
+    let (la, lb) = exchange_on(&hubs, &mut a, &ap, &mut b, &bp, |side, job| (side == 1 || !matches!(job, super::Job::Wants { .. })).then_some(job));
+    assert!(la.interrupted && lb.interrupted && la.sent > 0 && lb.received > 0, "{la:?} {lb:?}");
+    for n in 1..=2 {
+        let (la, _) =
+            exchange_on(&hubs, &mut a, &ap, &mut b, &bp, |side, job| (side == 1 || !matches!(job, super::Job::Prepare { .. })).then_some(job));
+        assert!(la.interrupted && la.error.is_none(), "{n}: {la:?}");
+    }
+    let (la, _) = exchange_on(&hubs, &mut a, &ap, &mut b, &bp, |side, job| (side == 1 || !matches!(job, super::Job::Prepare { .. })).then_some(job));
+    assert!(!la.interrupted && la.error.as_deref().is_some_and(|e| e.contains("busy")), "{la:?}");
+    let (la, _) = exchange_on(&hubs, &mut a, &ap, &mut b, &bp, |_, job| Some(job));
+    assert!(!la.interrupted && la.error.is_none(), "{la:?}");
+}
+
+/// Versions that can't sync need a person, and so does a device never heard from: both are errors.
+#[test]
+fn a_refusal_or_no_hello_is_still_an_error() {
+    let dir = lcc_testkit::TempDir::new("lcc-engine-sync-refused");
+    let (mut a, ap, mut b, bp, ..) = shared_at(&dir, "thumbnails");
+    let (la, _) = exchange_on(&two_hubs(), &mut a, &ap, &mut b, &bp, |side, job| match job {
+        super::Job::Hello { reply, .. } if side == 1 => {
+            let _ = reply.send(lcc_sync::proto::Hello {
+                proto: lcc_sync::proto::VERSION,
+                app: "0.0.1".into(),
+                name: "b".into(),
+                now_ms: super::now_ms(),
+                group: Some("g".into()),
+                catalogue: String::new(),
+                invite: None,
+            });
+            None
+        }
+        job => Some(job),
+    });
+    assert!(!la.interrupted && la.error.as_deref().is_some_and(|e| e.contains("0.0.1")), "{la:?}");
+    // a first connection with nothing before it, to an app too busy to say hello: said on the side that tried, not on
+    // the busy one
+    let (la, lb) = exchange_on(&two_hubs(), &mut a, &ap, &mut b, &bp, no_hello);
+    assert!(!la.interrupted && la.error.is_some(), "{la:?}");
+    assert!(!lb.interrupted && lb.error.is_none(), "{lb:?}");
+}
+
+/// The counts go up while the exchange runs, on the side that leads and the side that answers, and the status says how
+/// many of the photos taken have their details.
+#[test]
+fn the_counts_rise_while_an_exchange_runs() {
+    let dir = lcc_testkit::TempDir::new("lcc-engine-sync-live");
+    let (mut a, ap, mut b, bp, ..) = shared_n(&dir, "thumbnails", 2);
+    let trip = a.catalog.albums().find(|al| al.name == "Trip").unwrap().id.0;
+    a.execute("sync.allow", &json!({"album": trip, "allow": "serve"})).unwrap();
+    swap(&mut a, &ap, &mut b, &bp);
+    b.execute("sync.take", &json!({"album": b.catalog.albums().find(|al| al.name == "Trip").unwrap().id.0, "take": "fullQuality"})).unwrap();
+    swap(&mut a, &ap, &mut b, &bp);
+    let ids: Vec<u64> = a.catalog.photos().map(|p| p.id.0).collect();
+    for id in ids {
+        rate(&mut a, id, 4);
+    }
+    let hubs = two_hubs();
+    let (mut sent, mut received, mut files) = (0, 0, 0);
+    exchange_on(&hubs, &mut a, &ap, &mut b, &bp, |side, job| {
+        let l = link(&hubs[side], if side == 0 { &bp } else { &ap });
+        if l.running {
+            (sent, received, files) =
+                if side == 0 { (sent.max(l.sent), received, files) } else { (sent, received.max(l.received), files.max(l.files)) };
+        }
+        Some(job)
+    });
+    assert!(sent > 0 && received > 0, "records: {sent} sent, {received} received while running");
+    assert_eq!(files, 2, "both originals counted before the exchange ended");
+    let v = status(&mut b);
+    assert_eq!(v["catalogue"]["details"], json!({"have": 2, "want": 2}), "{v}");
+    assert_eq!(collection(&v, "Trip").unwrap()["details"], json!({"have": 2, "want": 2}), "{v}");
 }
 
 /// A rating written into a JPEG changes the file, not the photo: another device that lists it already takes the
@@ -1656,7 +1919,7 @@ fn opening_a_thumbnail_only_photo_fetches_its_preview_first_and_upgrades_it() {
 
     // offline: a device that doesn't have it is not asked again until the person opens the photo again
     let h = std::sync::Arc::new(hub(None));
-    super::answer_job(&mut b, &h, super::Job::Missing { peer: a_id.clone(), key: others[0].clone() });
+    super::answer_job(&mut b, &h, super::Job::Missing { peer: a_id.clone(), key: others[0].clone(), lacks: None });
     assert!(wants_of(&mut b, &a_id).iter().all(|w| w.key != others[0]));
     assert_eq!(b.sync_preview_state(bulk), Some(super::PreviewFetch::Offline), "the only device lacks it");
     assert!(!b.device_sync.lib.as_ref().unwrap().open_pending(&a_id));
@@ -1908,6 +2171,284 @@ fn a_torn_catalogs_replica_is_neither_saved_nor_kept() {
     assert_eq!(saved(), before, "nor when another library is opened after it");
 }
 
+// ── devices that reach each other only by address ────────────────────────────────────────────
+
+/// Two devices that don't hear each other (each has its own discovery port), paired by address. `small`, the one
+/// with the lower id, owns the collection Trip of one photo, which `large` takes.
+struct ByAddress {
+    small: Session,
+    large: Session,
+    small_id: String,
+    large_id: String,
+    /// `small`'s session name and discovery port, to start it again.
+    small_at: (&'static str, u16),
+    /// The photo at `small`, and at `large`.
+    photo: lcc_catalog::PhotoId,
+    there: lcc_catalog::PhotoId,
+    collection: String,
+}
+
+fn by_address(dir: &std::path::Path, slot: u16, take: &str) -> ByAddress {
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    let src = dir.join("src/one.png");
+    write_png(&src, 1);
+    let port = 38000 + (std::process::id() % 1000) as u16 * 8 + slot * 2;
+    let (mut small, mut large) = (session(dir, "a", port), session(dir, "b", port + 1));
+    for s in [&mut small, &mut large] {
+        s.execute("sync.find", &json!({"on": true})).unwrap();
+    }
+    let (mut small_id, mut large_id) = (device_id(&mut small), device_id(&mut large));
+    let mut small_at = ("a", port);
+    if small_id > large_id {
+        std::mem::swap(&mut small, &mut large);
+        std::mem::swap(&mut small_id, &mut large_id);
+        small_at = ("b", port + 1);
+    }
+    small.execute("sync.rename", &json!({"name": "Studio"})).unwrap();
+    large.execute("sync.rename", &json!({"name": "Tablet"})).unwrap();
+    let small_port = status(&mut small)["port"].as_u64().unwrap();
+    large.execute("sync.pairAddress", &json!({"address": format!("127.0.0.1:{small_port}")})).unwrap();
+    tick_until(&mut [&mut small, &mut large], "the codes", |all| all.iter_mut().all(|s| status(s)["pairing"]["stage"] == "confirm"));
+    for s in [&mut small, &mut large] {
+        s.execute("sync.confirm", &json!({"accept": true})).unwrap();
+    }
+    tick_until(&mut [&mut small, &mut large], "both paired", |all| {
+        all.iter_mut().all(|s| status(s)["paired"].as_array().is_some_and(|p| p.len() == 1))
+    });
+    for s in [&mut small, &mut large] {
+        s.execute("sync.clearPairing", &json!({})).unwrap();
+    }
+
+    let photo = small.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap()["imported"][0].as_u64().unwrap();
+    let photo = lcc_catalog::PhotoId(photo);
+    let trip = small.execute("album.create", &json!({"name": "Trip"})).unwrap()["id"].as_u64().unwrap();
+    small.selection = crate::Selection::single(photo);
+    small.execute("album.addPhotos", &json!({"id": trip, "ids": [photo.0]})).unwrap();
+    small.execute("sync.setup", &json!({"device": large_id, "mode": "collections"})).unwrap();
+    small.execute("sync.allow", &json!({"album": trip, "allow": "sync"})).unwrap();
+    tick_until(&mut [&mut small, &mut large], "the invitation", |all| status(all[1])["offers"].as_array().is_some_and(|o| !o.is_empty()));
+    large.execute("sync.answer", &json!({"device": small_id, "accept": true})).unwrap();
+    tick_until(&mut [&mut small, &mut large], "Trip", |all| collection(&status(all[1]), "Trip").is_some());
+    let collection = collection(&status(&mut large), "Trip").unwrap()["id"].as_str().unwrap().to_string();
+    large.execute("sync.take", &json!({"collection": collection, "take": take})).unwrap();
+    tick_until(&mut [&mut small, &mut large], "the photo and its file", |all| {
+        let there = all[1].catalog.photos().next().map(|p| p.id);
+        there.is_some_and(|id| all[1].sync_holds(id) >= Some(lcc_sync::pill::Depth::Preview))
+    });
+    let there = large.catalog.photos().next().unwrap().id;
+    ByAddress { small, large, small_id, large_id, small_at, photo, there, collection }
+}
+
+/// Both are idle, and more than a minute has passed since the last change on either (what was still owed by the
+/// clock is owed no more).
+fn a_minute_later(a: &mut Session, b: &mut Session) {
+    tick_until(&mut [&mut *a, &mut *b], "both idle", |all| {
+        all.iter_mut().all(|s| status(s)["links"].as_object().is_some_and(|l| l.values().all(|d| d["running"] == false)))
+    });
+    for s in [a, b] {
+        s.device_sync.lib.as_mut().unwrap().changed_at = None;
+    }
+}
+
+impl ByAddress {
+    /// `small` loses its way to `large`: only `large` can start an exchange now.
+    fn only_large_reaches(&mut self) {
+        self.small.execute("sync.setAddress", &json!({"device": self.large_id, "address": ""})).unwrap();
+        a_minute_later(&mut self.small, &mut self.large);
+    }
+}
+
+/// The device with the lower id can't reach the other: its changes still arrive, the other looks in.
+#[test]
+fn a_change_on_a_device_that_cannot_reach_the_other_arrives() {
+    let dir = lcc_testkit::TempDir::new("lcc-engine-sync-one-way-change");
+    let mut p = by_address(&dir, 0, "previews");
+    p.only_large_reaches();
+    p.small.execute("photo.rate", &json!({"ids": [p.photo.0], "rating": 5})).unwrap();
+    let there = p.there;
+    tick_until(&mut [&mut p.small, &mut p.large], "the rating", |all| all[1].catalog.photo(there).unwrap().rating == 5);
+}
+
+/// An exchange was cut off with a file still wanted, long ago: the device that alone can reach the other carries
+/// on by itself.
+#[test]
+fn a_cut_off_exchange_carries_on_when_only_the_higher_id_can_reach_the_other() {
+    let dir = lcc_testkit::TempDir::new("lcc-engine-sync-one-way-cut");
+    let mut p = by_address(&dir, 1, "previews");
+    p.only_large_reaches();
+    let original = match &p.large.catalog.photo(p.there).unwrap().source {
+        lcc_catalog::Source::File { path } => std::path::PathBuf::from(path),
+        other => panic!("a file: {other:?}"),
+    };
+    assert!(!original.is_file());
+    p.large.execute("sync.take", &json!({"collection": p.collection, "take": "fullQuality"})).unwrap();
+    // as after an exchange that was tried and broke off, more than a minute ago
+    let hub = p.large.device_sync.hub.clone().unwrap();
+    super::lock(&hub.tried).insert(p.small_id.clone(), Instant::now());
+    p.large.device_sync.lib.as_mut().unwrap().changed_at = None;
+    tick_until(&mut [&mut p.small, &mut p.large], "the original", |_| original.is_file());
+}
+
+/// Both reach each other by address and start at once: both changes arrive and neither shows an error.
+#[test]
+fn two_devices_reaching_each_other_by_address_start_at_once_without_an_error() {
+    let dir = lcc_testkit::TempDir::new("lcc-engine-sync-both-ways");
+    let mut p = by_address(&dir, 2, "previews");
+    a_minute_later(&mut p.small, &mut p.large);
+    let (photo, there) = (p.photo, p.there);
+    p.small.execute("photo.rate", &json!({"ids": [photo.0], "rating": 5})).unwrap();
+    let mut d = (*p.large.catalog.photo(there).unwrap().develop).clone();
+    d.light.exposure = 0.5;
+    p.large.set_develop(there, d, "test").unwrap();
+    for s in [&mut p.small, &mut p.large] {
+        super::sync_now(s);
+    }
+    tick_until(&mut [&mut p.small, &mut p.large], "both changes", |all| {
+        all[1].catalog.photo(there).unwrap().rating == 5 && all[0].catalog.photo(photo).unwrap().develop.light.exposure == 0.5
+    });
+    a_minute_later(&mut p.small, &mut p.large);
+    for s in [&mut p.small, &mut p.large] {
+        let v = status(s);
+        assert!(v["links"].as_object().unwrap().values().all(|l| l["error"].is_null()), "{v}");
+    }
+}
+
+/// Back after a gap in the ticks, a saved address is tried and the exchange made at once, not when next due.
+#[test]
+fn after_a_gap_in_the_ticks_the_address_is_tried_and_the_exchange_made_at_once() {
+    let dir = lcc_testkit::TempDir::new("lcc-engine-sync-gap");
+    let mut p = by_address(&dir, 3, "previews");
+    p.only_large_reaches();
+    // nothing is due for hours by the clock
+    p.large.device_sync.exchange_every = Some(Duration::from_secs(3600));
+    let hub = p.large.device_sync.hub.clone().unwrap();
+    super::lock(&hub.tried).insert(p.small_id.clone(), Instant::now());
+
+    // the other device goes away, and a check finds that out
+    let (name, port) = p.small_at;
+    // (as the app does when it is closed)
+    super::flush(&mut p.small);
+    drop(p.small);
+    p.large.device_sync.service.as_ref().unwrap().check_addresses_now();
+    tick_until(&mut [&mut p.large], "it to be offline", |all| status(all[0])["paired"][0]["online"] == false);
+    // it comes back, with a change
+    let mut small = session(&dir, name, port);
+    small.execute("sync.start", &json!({})).unwrap();
+    small.execute("sync.tick", &json!({})).unwrap();
+    small.execute("photo.rate", &json!({"ids": [p.photo.0], "rating": 5})).unwrap();
+
+    p.large.device_sync.ticked = Some((Instant::now(), std::time::SystemTime::now() - Duration::from_secs(30)));
+    let (t, there) = (Instant::now(), p.there);
+    tick_until(&mut [&mut small, &mut p.large], "the rating", |all| all[1].catalog.photo(there).unwrap().rating == 5);
+    // (the next check by the clock is a minute after the last)
+    assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
+}
+
+/// What is chosen for everything from a device is applied to the collections it has, and to one it allows later.
+#[test]
+fn a_collection_allowed_later_is_taken_as_everything_from_its_device_is() {
+    let dir = lcc_testkit::TempDir::new("lcc-engine-sync-everything");
+    let port = 35000 + (std::process::id() % 2000) as u16;
+    let (mut a, mut b) = (session(&dir, "a", port), session(&dir, "b", port));
+    let trip = a.execute("album.create", &json!({"name": "Trip"})).unwrap()["id"].as_u64().unwrap();
+    pair_up(&mut a, &mut b);
+    let (a_id, b_id) = (device_id(&mut a), device_id(&mut b));
+    a.execute("sync.setup", &json!({"device": b_id, "mode": "collections"})).unwrap();
+    a.execute("sync.allow", &json!({"album": trip, "allow": "sync"})).unwrap();
+    tick_until(&mut [&mut a, &mut b], "the invitation", |all| status(all[1])["offers"].as_array().is_some_and(|o| !o.is_empty()));
+    b.execute("sync.answer", &json!({"device": a_id, "accept": true})).unwrap();
+    tick_until(&mut [&mut a, &mut b], "b to see Trip", |all| collection(&status(all[1]), "Trip").is_some());
+    let v = b.execute("sync.take", &json!({"from": a_id, "take": "previews"})).unwrap();
+    assert_eq!(v["catalogue"]["everything"][a_id.as_str()], "previews", "{v}");
+    assert_eq!(collection(&v, "Trip").unwrap()["take"], "previews", "{v}");
+    assert_eq!((&v["catalogue"]["everythingChosen"], &collection(&v, "Trip").unwrap()["byHand"]), (&json!([a_id]), &json!(false)), "{v}");
+    let cid = collection(&v, "Trip").unwrap()["id"].clone();
+    let v = b.execute("sync.take", &json!({"collection": cid, "take": "previews"})).unwrap();
+    assert_eq!(collection(&v, "Trip").unwrap()["byHand"], true, "{v}");
+    let v = b.execute("sync.take", &json!({"collection": cid, "same": true})).unwrap();
+    assert_eq!(collection(&v, "Trip").unwrap()["byHand"], false, "{v}");
+    let later = a.execute("album.create", &json!({"name": "Later"})).unwrap()["id"].as_u64().unwrap();
+    a.execute("sync.allow", &json!({"album": later, "allow": "serve"})).unwrap();
+    tick_until(&mut [&mut a, &mut b], "b to take Later", |all| collection(&status(all[1]), "Later").is_some_and(|c| c["take"] == "previews"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ── files the other device can't supply ──────────────────────────────────────────────────────
+
+/// An exchange in which `a` answers for each file `b` asks for as `answer` says (`None`: as it really is; `Some(later)`:
+/// not here).
+fn exchange_lacking(
+    hubs: &Hubs,
+    a: &mut Session,
+    ap: &lcc_peer::Peer,
+    b: &mut Session,
+    bp: &lcc_peer::Peer,
+    answer: impl Fn(&str) -> Option<bool>,
+) -> Vec<String> {
+    let mut asked = Vec::new();
+    exchange_on(hubs, a, ap, b, bp, |side, job| match job {
+        super::Job::Locate { wants, reply, peer } if side == 0 => {
+            asked.extend(wants.iter().map(|w| w.0.clone()));
+            let answers: Vec<_> = wants.iter().map(|w| answer(&w.0)).collect();
+            if answers.iter().any(Option::is_none) {
+                return Some(super::Job::Locate { wants, reply, peer });
+            }
+            reply.send(answers.into_iter().map(|a| Err(a == Some(true))).collect()).unwrap();
+            None
+        }
+        job => Some(job),
+    });
+    asked
+}
+
+/// The thumbnails' progress at `b`, and what `ap` is said to lack.
+fn thumbs_and_lacks(b: &mut Session, ap: &lcc_peer::Peer) -> (u64, u64, u64, u64) {
+    let c = status(b)["catalogue"].clone();
+    let t = &c["progress"][0];
+    let n = |v: &Value| v.as_u64().unwrap_or(0);
+    (n(&t["have"]), n(&t["want"]), n(&t["gone"]), n(&c["lacks"][ap.device_id.as_str()]["thumb"]))
+}
+
+/// A thumbnail the other device says it can't supply is counted as such; one it hasn't answered for isn't; and one
+/// it has after all is asked for again and counted as here.
+#[test]
+fn what_a_device_cannot_supply_is_counted_until_it_can() {
+    let dir = lcc_testkit::TempDir::new("lcc-engine-sync-lacking");
+    let (mut a, ap, mut b, bp, ..) = shared_n(&dir, "thumbnails", 2);
+    let hubs = two_hubs();
+    let mut keys: Vec<String> = b.device_sync.lib.as_ref().unwrap().keys.keys().cloned().collect();
+    keys.sort();
+    let (first, second) = (keys[0].clone(), keys[1].clone());
+
+    // only the second is asked for, and can't be had: the first is still to come
+    b.device_sync.lib.as_mut().unwrap().missing.insert((ap.device_id.clone(), first.clone()), Instant::now());
+    let asked = exchange_lacking(&hubs, &mut a, &ap, &mut b, &bp, |_| Some(false));
+    assert_eq!(asked, std::slice::from_ref(&second));
+    assert_eq!(thumbs_and_lacks(&mut b, &ap), (0, 2, 1, 1));
+
+    // the first can't be had either: only those are left
+    b.device_sync.lib.as_mut().unwrap().missing.retain(|(_, k), _| *k != first);
+    let asked = exchange_lacking(&hubs, &mut a, &ap, &mut b, &bp, |_| Some(false));
+    assert_eq!(asked, std::slice::from_ref(&first));
+    assert_eq!(thumbs_and_lacks(&mut b, &ap), (0, 2, 2, 2));
+
+    // later the first is asked for again, the count holding meanwhile; it is made first, then sent
+    b.device_sync.lib.as_mut().unwrap().missing.retain(|(_, k), _| *k != first);
+    assert_eq!(thumbs_and_lacks(&mut b, &ap), (0, 2, 2, 2));
+    let id = a.device_sync.lib.as_ref().unwrap().keys[&first];
+    let photo = a.catalog.photo(id).unwrap().clone();
+    let thumb = crate::smart::sharded_file_path(a.media.thumb_dir.as_ref().unwrap(), &photo);
+    std::fs::create_dir_all(thumb.parent().unwrap()).unwrap();
+    std::fs::write(&thumb, proxy_bytes(64, 40, true)).unwrap();
+    let answered = std::cell::Cell::new(0);
+    let asked = exchange_lacking(&hubs, &mut a, &ap, &mut b, &bp, |_| {
+        answered.set(answered.get() + 1);
+        (answered.get() == 1).then_some(true)
+    });
+    assert_eq!(asked, [first.clone(), first]);
+    assert_eq!(thumbs_and_lacks(&mut b, &ap), (1, 2, 1, 1));
+}
+
 /// While the replica of a large library is read (`super::opening`) the tick takes nothing in and starts nothing; when
 /// the reading breaks off it is done again.
 #[test]
@@ -1925,7 +2466,7 @@ fn a_tick_waits_for_the_replica_that_is_being_read() {
     });
     let seq = s.library.as_ref().unwrap().opened_seq;
     s.device_sync.opening = Some(super::Opening { dir: super::library_dir(&s).unwrap(), seq, thread });
-    s.device_sync.hub.as_ref().unwrap().ask(super::Job::Missing { peer: "p".into(), key: "k".into() });
+    s.device_sync.hub.as_ref().unwrap().ask(super::Job::Missing { peer: "p".into(), key: "k".into(), lacks: None });
     let v = s.execute("sync.tick", &json!({})).unwrap();
     assert_eq!((&v["jobs"], &v["started"]), (&json!(0), &json!(0)), "{v}");
     assert!(s.device_sync.opening.is_some() && s.device_sync.lib.is_none(), "still being read");

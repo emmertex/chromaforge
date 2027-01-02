@@ -804,6 +804,12 @@ impl Service {
             .collect()
     }
 
+    /// Asks the paired devices again now, not when each is next due: after the app was away, what is known of who
+    /// is reachable is old.
+    pub fn check_addresses_now(&self) {
+        lock(&self.inner.state).checked.clear();
+    }
+
     /// The paired devices that answered that they aren't paired with this device (any more): they
     /// unpaired it. They are listed among the found devices again while they look for a pairing.
     pub fn not_paired_there(&self) -> Vec<String> {

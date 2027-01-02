@@ -260,6 +260,22 @@ fn hostile_items_change_nothing_and_never_panic() {
     assert!(!a.r.may_fetch("stranger", "k", Depth::Preview));
 }
 
+/// A device that started a sync of its own and invited another, then left it to join that other's: it has no
+/// invitation out, so nothing is waited for.
+#[test]
+fn leaving_or_joining_a_sync_forgets_the_invitations_this_device_had_out() {
+    let (mut phone, mut pc) = (Replica::new("phone"), Replica::new("pc"));
+    phone.start_group("own", Mode::Catalogue, Some("phone".into()), "Phone", 1000).unwrap();
+    pc.start_group("g", Mode::Catalogue, Some("pc".into()), "PC", 1000).unwrap();
+    phone.invited.insert("pc".into());
+    phone.leave("phone", 2000).unwrap();
+    assert!(phone.invited.is_empty());
+    // (one an older build kept over the leaving goes when another sync is joined)
+    phone.invited.insert("pc".into());
+    phone.join_group(pc.group.as_ref().unwrap(), "Phone", 3000).unwrap();
+    assert!(phone.invited.is_empty());
+}
+
 #[test]
 fn a_second_group_is_refused_and_names_are_unique() {
     let (mut a, mut b) = (Dev::new("a"), Dev::new("b"));
@@ -514,4 +530,216 @@ fn replica_files_from_before_thumbnails_still_load() {
     let back: Replica = serde_json::from_str(&text).unwrap();
     assert_eq!(back.photos["p"].have, Depth::Thumb);
     assert_eq!(back.collection("c").unwrap().take_of("b"), Take::Thumbnails);
+}
+
+/// A desktop with one collection allowed in full, and a phone that syncs collections with it.
+fn owner_and_phone() -> (Dev, Dev) {
+    let (mut a, mut b) = (Dev::new("a"), Dev::new("b"));
+    group(Mode::Collections, Grant::Sync, &mut a, &mut [&mut b]);
+    (a, b)
+}
+
+fn another(a: &mut Dev, b: &mut Dev, id: &str, grant: Grant) {
+    let now = a.tick();
+    a.r.add_collection(id, CollectionKind::Album, id, None, grant, None, now);
+    both(a, b);
+    both(a, b);
+}
+
+#[test]
+fn a_new_collection_follows_the_level_chosen_for_everything() {
+    let (mut a, mut b) = owner_and_phone();
+    let now = b.tick();
+    b.r.take_everything("a", Take::Previews, now).unwrap();
+    assert_eq!(b.r.collection("c").unwrap().take_of("b"), Take::Previews);
+    another(&mut a, &mut b, "later", Grant::Sync);
+    assert_eq!(b.r.collection("later").unwrap().take_of("b"), Take::Previews);
+    assert_eq!(a.r.collection("later").unwrap().take_of("b"), Take::Previews, "the owner is told what is taken");
+    // one not allowed yet follows when it first is, and one allowed less follows up as far as it may
+    another(&mut a, &mut b, "kept", Grant::None);
+    let now = a.tick();
+    a.r.set_grant("kept", Grant::Preview, now).unwrap();
+    both(&mut a, &mut b);
+    assert_eq!(b.r.collection("kept").unwrap().take_of("b"), Take::Previews);
+    let now = b.tick();
+    b.r.take_everything("a", Take::FullSync, now).unwrap();
+    assert_eq!(b.r.collection("kept").unwrap().take_of("b"), Take::Previews, "capped");
+    let now = a.tick();
+    a.r.set_grant("kept", Grant::Serve, now).unwrap();
+    both(&mut a, &mut b);
+    assert_eq!(b.r.collection("kept").unwrap().take_of("b"), Take::FullQuality);
+}
+
+#[test]
+fn a_collection_set_differently_and_none_by_hand_stay() {
+    let (mut a, mut b) = owner_and_phone();
+    another(&mut a, &mut b, "big", Grant::Sync);
+    another(&mut a, &mut b, "off", Grant::Sync);
+    let now = b.tick();
+    b.r.take_everything("a", Take::Thumbnails, now).unwrap();
+    b.r.set_take("big", Take::FullQuality, now).unwrap();
+    b.r.set_take("off", Take::None, now).unwrap();
+    let now = b.tick();
+    b.r.take_everything("a", Take::Previews, now).unwrap();
+    let takes: Vec<Take> = ["c", "big", "off"].iter().map(|id| b.r.collection(id).unwrap().take_of("b")).collect();
+    assert_eq!(takes, [Take::Previews, Take::FullQuality, Take::None]);
+    // (told of again, it stays none)
+    let now = a.tick();
+    a.r.set_grant("off", Grant::Serve, now).unwrap();
+    both(&mut a, &mut b);
+    assert_eq!(b.r.collection("off").unwrap().take_of("b"), Take::None);
+}
+
+#[test]
+fn a_replica_from_before_keeps_what_it_has_until_a_level_is_picked() {
+    let (mut a, mut b) = owner_and_phone();
+    let now = b.tick();
+    b.r.set_take("c", Take::Previews, now).unwrap();
+    let saved = serde_json::to_string(&b.r).unwrap();
+    assert!(!saved.contains("everything"), "nothing is written until a level is picked");
+    let mut old: Replica = serde_json::from_str(&saved).unwrap();
+    old.rebuild();
+    assert!(old.everything.is_empty());
+    assert_eq!(old.everything_from("a"), Take::Previews, "what most have");
+    b.r = old;
+    another(&mut a, &mut b, "later", Grant::Sync);
+    assert_eq!(b.r.collection("later").unwrap().take_of("b"), Take::None, "nothing changes by itself");
+    assert!(b.r.everything.is_empty());
+}
+
+#[test]
+fn the_level_for_everything_is_never_sent_and_goes_with_the_device() {
+    let (mut a, mut b) = owner_and_phone();
+    let now = b.tick();
+    b.r.take_everything("a", Take::Previews, now).unwrap();
+    let out = b.r.outgoing("a", 100);
+    for r in &out.refs {
+        let item = b.r.item(r, |k| b.cat.get(k).map(|f| (json!({}), f.clone()))).unwrap();
+        let sent = serde_json::to_string(&item).unwrap();
+        assert!(!sent.contains("everything") && !sent.contains("by_hand"));
+    }
+    send(&mut b, &mut a);
+    assert!(a.r.everything.is_empty());
+    assert_eq!(b.r.take_everything("b", Take::Previews, now), Err(Refused::Owner));
+    assert_eq!(b.r.take_everything("nobody", Take::Previews, now), Err(Refused::NoGroup));
+    // the other device leaves: what was chosen for it goes
+    let now = a.tick();
+    a.r.leave("a", now).unwrap();
+    send(&mut a, &mut b);
+    assert!(b.r.everything.is_empty() && b.r.by_hand.is_empty());
+}
+
+fn takes(d: &Dev, id: &str) -> Take {
+    d.r.collection(id).unwrap().take_of(&d.r.device)
+}
+
+fn allow(a: &mut Dev, b: &mut Dev, id: &str, grant: Grant) {
+    let now = a.tick();
+    a.r.set_grant(id, grant, now).unwrap();
+    both(a, b);
+    both(a, b);
+}
+
+#[test]
+fn a_follower_goes_down_with_what_is_allowed_and_comes_back_up() {
+    let (mut a, mut b) = owner_and_phone();
+    let now = b.tick();
+    b.r.take_everything("a", Take::FullQuality, now).unwrap();
+    for grant in [Grant::Preview, Grant::None, Grant::Serve] {
+        allow(&mut a, &mut b, "c", grant);
+    }
+    assert_eq!(takes(&b, "c"), Take::FullQuality);
+    allow(&mut a, &mut b, "c", Grant::Preview);
+    allow(&mut a, &mut b, "c", Grant::Sync);
+    assert_eq!(takes(&b, "c"), Take::FullQuality);
+    assert!(b.r.by_hand.is_empty());
+}
+
+#[test]
+fn a_level_picked_by_hand_stays_also_when_it_equals_everything() {
+    let (mut a, mut b) = owner_and_phone();
+    another(&mut a, &mut b, "same", Grant::Preview);
+    let now = b.tick();
+    b.r.take_everything("a", Take::Previews, now).unwrap();
+    b.r.set_take("same", Take::Previews, now).unwrap();
+    allow(&mut a, &mut b, "same", Grant::Sync);
+    assert_eq!(takes(&b, "same"), Take::Previews, "not taken up with what is allowed");
+    let now = b.tick();
+    b.r.take_everything("a", Take::FullSync, now).unwrap();
+    assert_eq!((takes(&b, "c"), takes(&b, "same")), (Take::FullSync, Take::Previews));
+    let now = b.tick();
+    b.r.take_same("same", now).unwrap();
+    assert_eq!(takes(&b, "same"), Take::FullSync, "same as everything again");
+    let now = b.tick();
+    b.r.take_everything("a", Take::Thumbnails, now).unwrap();
+    assert_eq!(takes(&b, "same"), Take::Thumbnails);
+}
+
+#[test]
+fn picking_a_level_the_first_time_leaves_what_differs_and_lowers_none_of_it() {
+    let (mut a, mut b) = owner_and_phone();
+    another(&mut a, &mut b, "two", Grant::Sync);
+    another(&mut a, &mut b, "big", Grant::Sync);
+    let now = b.tick();
+    for (id, take) in [("c", Take::Previews), ("two", Take::Previews), ("big", Take::FullSync)] {
+        b.r.set_take(id, take, now).unwrap();
+    }
+    // (as a library from before has it: nothing recorded)
+    b.r.by_hand.clear();
+    assert_eq!(b.r.everything_from("a"), Take::Previews);
+    let now = b.tick();
+    b.r.take_everything("a", Take::Previews, now).unwrap();
+    assert_eq!(b.r.by_hand.iter().collect::<Vec<_>>(), ["big"]);
+    assert_eq!(takes(&b, "big"), Take::FullSync);
+    let now = b.tick();
+    b.r.take_everything("a", Take::Thumbnails, now).unwrap();
+    assert_eq!((takes(&b, "c"), takes(&b, "big")), (Take::Thumbnails, Take::FullSync));
+}
+
+#[test]
+fn what_was_chosen_goes_with_the_collection_the_device_and_the_group() {
+    let chosen = |b: &mut Dev| {
+        let now = b.tick();
+        b.r.take_everything("a", Take::Previews, now).unwrap();
+        b.r.set_take("c", Take::None, now).unwrap();
+    };
+    // the collection is deleted
+    let (mut a, mut b) = owner_and_phone();
+    chosen(&mut b);
+    let now = a.tick();
+    a.r.set_collection_deleted("c", true, now).unwrap();
+    both(&mut a, &mut b);
+    assert!(b.r.by_hand.is_empty());
+    // this device leaves
+    let (_a, mut b) = owner_and_phone();
+    chosen(&mut b);
+    let now = b.tick();
+    b.r.leave("b", now).unwrap();
+    assert!(b.r.everything.is_empty() && b.r.by_hand.is_empty());
+    // another removes this one
+    let (mut a, mut b) = owner_and_phone();
+    chosen(&mut b);
+    let now = a.tick();
+    a.r.leave("b", now).unwrap();
+    send(&mut a, &mut b);
+    assert!(b.r.everything.is_empty() && b.r.by_hand.is_empty());
+    // it joins (again)
+    let (a, mut b) = owner_and_phone();
+    chosen(&mut b);
+    let now = b.tick();
+    b.r.join_group(a.r.group.as_ref().unwrap(), "b", now).unwrap();
+    assert!(b.r.everything.is_empty() && b.r.by_hand.is_empty());
+}
+
+#[test]
+fn an_immich_album_cannot_be_the_same_as_everything() {
+    let (mut a, mut b) = owner_and_phone();
+    let now = a.tick();
+    assert!(a.r.immich_collection("immich:u1", "u1", None, "Immich", None, now));
+    assert!(a.r.immich_collection("immich:u1:al1", "u1", Some("al1"), "Holiday", Some("immich:u1".into()), now));
+    both(&mut a, &mut b);
+    both(&mut a, &mut b);
+    let now = b.tick();
+    assert_eq!(b.r.take_same("immich:u1:al1", now), Err(Refused::NotAllowed));
+    assert!(b.r.by_hand.is_empty());
 }

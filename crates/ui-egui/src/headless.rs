@@ -5066,19 +5066,19 @@ mod tests {
             // nothing paired, nothing found for a while: the troubleshooting hint
             (
                 json!({"running": true, "name": "Here", "found": [], "paired": [], "pairing": null, "catalogue": null}),
-                vec!["field:syncDeviceName", "text:syncNothingFound"],
+                vec![("", "button:syncSharing"), ("button:syncSharing", "field:syncDeviceName"), ("button:syncPairDevice", "text:syncNothingFound")],
             ),
             // a device found, another of an older version
             (
                 json!({"running": true, "name": "Here", "paired": [], "pairing": null, "catalogue": null,
                        "found": [{"deviceId": "a", "name": "Laptop", "paired": false, "compatible": true}, {"deviceId": "b", "name": "Old", "paired": false, "compatible": false}]}),
-                vec!["button:syncPair-a", "button:syncPair-b"],
+                vec![("button:syncPairDevice", "button:syncPair-a"), ("", "button:syncPair-b")],
             ),
             // the code to compare
             (
                 json!({"running": true, "name": "Here", "paired": [], "catalogue": null,
                        "pairing": {"deviceId": "a", "name": "Laptop", "code": "123456", "stage": "confirm", "incoming": true}}),
-                vec!["syncCode", "button:syncCodesMatch", "button:syncCancelPairing"],
+                vec![("", "syncCode"), ("", "button:syncCodesMatch"), ("", "button:syncCancelPairing")],
             ),
             // paired, not syncing, an invitation to a shared catalog while this one has photos
             (
@@ -5086,7 +5086,13 @@ mod tests {
                        "paired": [{"deviceId": "a", "name": "Laptop", "online": true, "notPairedThere": false}, {"deviceId": "b", "name": "Desk", "online": false, "notPairedThere": true}],
                        "offers": [{"deviceId": "b", "name": "Desk", "catalogue": "Trips", "mode": "catalogue", "keeper": "b", "needsEmptyCatalogue": true}],
                        "catalogue": {"name": "Main", "photos": 12, "unkeyed": 3, "group": null, "collections": [], "undecided": []}}),
-                vec!["button:syncWith-a", "button:syncOfferJoin-b", "button:syncNewCatalog-offer:b", "button:syncUnpair-a", "text:syncUnkeyed"],
+                vec![
+                    ("", "button:syncWith-a"),
+                    ("", "button:syncOfferJoin-b"),
+                    ("", "button:syncNewCatalog-offer:b"),
+                    ("", "text:syncUnkeyed"),
+                    ("button:syncDevice-a", "button:syncUnpair-a"),
+                ],
             ),
             // syncing collections only: members, a failed exchange, the collections table
             (
@@ -5104,21 +5110,27 @@ mod tests {
                                 "grant": "sync", "take": "none", "most": "fullSync", "photos": 2, "letters": "EF", "pill": null}],
                            "undecided": []}}),
                 vec![
-                    "text:syncMode",
-                    "text:syncMember-a",
-                    "error:sync-link-a",
-                    "button:syncNow",
-                    "button:syncLeave",
-                    "combo:syncPick-c1",
-                    "combo:syncPick-c2",
-                    "combo:syncPick-unfiled",
+                    ("", "text:syncMode"),
+                    ("", "text:syncMember-a"),
+                    ("", "error:sync-link-a"),
+                    ("", "button:syncNow"),
+                    ("", "button:syncLeave"),
+                    ("button:syncSharing", "combo:syncPick-c2"),
+                    ("", "combo:syncPick-unfiled"),
+                    ("button:syncDevice-a", "combo:syncEverything-a"),
                 ],
             ),
         ];
         for (status, ids) in states {
             h.app.peer_sync.set_status_for_test(status.clone());
             h.settle(SETTLE);
-            for id in ids {
+            // (the row that opens a page, when the thing isn't on the one shown)
+            for (page, id) in ids {
+                if !page.is_empty() {
+                    let r = h.request("ui.clickWidget", json!({"id": page}), t);
+                    assert_eq!(r["ok"], true, "{page}: {r}");
+                    h.settle(SETTLE);
+                }
                 assert!(has(&h, id), "{id} on screen for {status}");
             }
         }
@@ -5146,7 +5158,8 @@ mod tests {
         h.settle(SETTLE);
         let has = |h: &Headless, id: &str| h.app.widgets.iter().any(|(w, _)| w == id);
         let group = json!({"id": "g", "mode": "collections", "keeper": null, "invited": [],
-            "devices": [{"deviceId": "me", "name": "Here", "me": true, "online": true, "paired": true, "left": false}]});
+            "devices": [{"deviceId": "me", "name": "Here", "me": true, "online": true, "paired": true, "left": false},
+                {"deviceId": "o", "name": "Phone", "me": false, "online": true, "paired": true, "left": false}]});
         let progress = json!([{"depth": "preview", "have": 10, "want": 20}, {"depth": "full", "have": 0, "want": 2}]);
         let c = |id: &str, progress: Value| {
             json!({"id": id, "album": null, "name": id, "kind": "album", "owner": "o", "ownerName": "Phone", "mine": false,
@@ -5157,6 +5170,12 @@ mod tests {
                 "collections": [c("withprogress", progress.clone()), c("without", json!([]))]}}));
         h.settle(SETTLE);
         assert!(has(&h, "text:syncProgress"), "the catalog's line");
+        let r = h.request("ui.clickWidget", json!({"id": "button:syncDevice-o"}), Duration::from_secs(10));
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        let r = h.request("ui.clickWidget", json!({"id": "button:syncSome-o"}), Duration::from_secs(10));
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
         assert!(has(&h, "text:syncProgress-withprogress"), "a collection taken in part");
         assert!(!has(&h, "text:syncProgress-without"), "nothing taken, nothing counted");
     }

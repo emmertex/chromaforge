@@ -17,7 +17,7 @@ fn device(p: &Value, cmd: &str) -> crate::Result<String> {
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(query "sync.status", "Sync Status", [], None, "{} → {running, available, deviceId, name, finding, found: [{deviceId, name}], paired: [{deviceId, name, online, pairedAt, address}], port, addresses: [ip:port], pairing: {deviceId, name, code, stage, incoming, message?, problem?: unreachable|notLooking|itself} | null, offers: [{deviceId, name, catalogue, mode, keeper, needsEmptyCatalogue}], links: {<deviceId>: {running, last, error, sent, received, files}}, catalogue: {name, photos, unkeyed, progress: [{depth: preview|full, have, want}], group: {id, mode, keeper, devices: [{deviceId, name, me, online, paired, left}], invited} | null, collections: [{id, album, name, kind, owner, ownerName, mine, grant, take, most, takes, photos, progress: [{depth, have, want}], letters, pill}], undecided: [{album, name}]} | null}", always, |s, _p| sync::status(s)),
+        cmd!(query "sync.status", "Sync Status", [], None, "{} → {running, available, deviceId, name, finding, found: [{deviceId, name}], paired: [{deviceId, name, online, pairedAt, address}], port, addresses: [ip:port], pairing: {deviceId, name, code, stage, incoming, message?, problem?: unreachable|notLooking|itself} | null, offers: [{deviceId, name, catalogue, mode, keeper, needsEmptyCatalogue}], links: {<deviceId>: {running, last, error, interrupted, sent, received, files}}, catalogue: {name, photos, unkeyed, progress: [{depth: preview|full, have, want}], details: {have, want}, group: {id, mode, keeper, devices: [{deviceId, name, me, online, paired, left}], invited} | null, everything: {<deviceId>: take}, collections: [{id, album, name, kind, owner, ownerName, mine, grant, take, most, takes, photos, progress: [{depth, have, want}], details: {have, want}, letters, pill}], undecided: [{album, name}]} | null}", always, |s, _p| sync::status(s)),
         cmd!(query "sync.find", "Find Devices", [], None, "{on: bool}: look for devices to pair with (while Settings ▸ Sync is open) → sync.status", always, |s, p| {
             let on = bool_req(p, "on", "sync.find")?;
             sync::find(s, on)
@@ -76,9 +76,14 @@ pub fn specs() -> Vec<CommandSpec> {
             let grant = str_param(p, "allow").and_then(Grant::parse).ok_or_else(|| bad(C, "missing `allow` (none|preview|serve|sync)"))?;
             sync::set_grant(s, p, grant)
         }),
-        cmd!(query "sync.take", "Set What This Device Takes", [], None, "{album | collection, take: none|previews|fullQuality|fullSync}: what this device takes of a collection another device owns (never more than it allows). none: nothing kept here; previews: previews, edits go back; fullQuality: originals, edits go back; fullSync: also photos added here go to the others → sync.status", always, |s, p| {
+        cmd!(query "sync.take", "Set What This Device Takes", [], None, "{album | collection | from: deviceId, take: none|previews|fullQuality|fullSync} or {collection, same: true}: what this device takes of a collection another device owns (never more than it allows); it then stays at that. `from`: of everything of that device, which its collections not set one by one follow, later ones too (each as far as allowed). `same`: this one follows again. none: nothing kept here; previews: previews, edits go back; fullQuality: originals, edits go back; fullSync: also photos added here go to the others → sync.status", always, |s, p| {
             const C: &str = "sync.take";
-            let take = str_param(p, "take").and_then(Take::parse).ok_or_else(|| bad(C, "missing `take` (none|previews|fullQuality|fullSync)"))?;
+            // (`same` names no level: the one in force for everything is taken)
+            let same = p.get("same").and_then(Value::as_bool) == Some(true) && p.get("from").is_none();
+            let take = str_param(p, "take")
+                .and_then(Take::parse)
+                .or(same.then_some(Take::None))
+                .ok_or_else(|| bad(C, "missing `take` (none|previews|fullQuality|fullSync)"))?;
             sync::set_take(s, p, take)
         }),
         cmd!(query "sync.skip", "Keep a Collection on This Device", [], None, "{album}: a new collection isn't shared (the question isn't asked again) → sync.status", always, |s, p| {

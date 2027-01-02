@@ -14,7 +14,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::Group;
+use crate::model::{Group, Take};
 use crate::replica::{CollEntry, Cursor, MemberEntry, PhotoEntry, Ref, Replica};
 use crate::{Clock, Item};
 
@@ -58,6 +58,10 @@ struct Rest {
     asked: std::collections::BTreeSet<u64>,
     private_immich: std::collections::BTreeSet<String>,
     camera_roll: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    everything: BTreeMap<String, Take>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    by_hand: std::collections::BTreeSet<String>,
     clock: Clock,
     seq: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -90,6 +94,8 @@ pub fn line(r: &Replica, cat: u64, last: Marks) -> Option<(String, Marks)> {
             asked: r.asked.clone(),
             private_immich: r.private_immich.clone(),
             camera_roll: r.camera_roll.clone(),
+            everything: r.everything.clone(),
+            by_hand: r.by_hand.clone(),
             clock: r.clock.clone(),
             seq: r.seq,
             cursors: (now.cursors != last.cursors).then(|| r.cursors.clone()),
@@ -160,6 +166,8 @@ fn apply(r: &mut Replica, body: Body<PhotoEntry, MemberEntry, CollEntry>) {
     r.asked = rest.asked;
     r.private_immich = rest.private_immich;
     r.camera_roll = rest.camera_roll;
+    r.everything = rest.everything;
+    r.by_hand = rest.by_hand;
     r.clock = rest.clock;
     r.seq = rest.seq;
     if let Some(c) = rest.cursors {

@@ -22,6 +22,7 @@ Peer-to-peer LAN sync of catalogs or selected collections without a central serv
 - **Collection ownership & grants**: each collection has one owner (device or Immich server). Unfiled photos per device form `unfiled:<device>`.
   - Grants: `none` (unshared), `preview` (previews + edits, no adds), `serve` (originals + edits, no adds), `sync` (bidirectional adds + originals).
   - Takes (clamped by grant): `none`, `thumbnails` (small previews, edits return; `preview` grant allows it, Immich albums don't offer it), `previews` (edits return), `fullQuality` (originals + edits return), `fullSync` (bidirectional adds).
+  - `sync.take {from: <device>, take}` stores a level for everything from a device (`Replica::everything`). A collection of that device follows it exactly while a level is stored and the collection isn't in `Replica::by_hand`: it takes the level, as far as allowed, when it is told of, allowed, or allowed more or less. `sync.take {collection, take}` puts a collection in that set, also at the level in force; `{collection, same: true}` takes it out. The first time a level is stored, the collections that differ from the one shown until then go into the set, so nothing lowers them. Both are this device's alone (never sent), and are dropped with the collection or the other device, and all when this device leaves, is removed or joins a group. With no level stored (older replicas), `sync.status` gives the one most collections have in `everything`, the device is not in `everythingChosen`, and new collections aren't taken by themselves. `byHand` on a collection says it is in the set. Immich albums are no part of this (`same` is refused for one).
 - **Undecided collections**: collections created in Catalogue mode stay *undecided* until answered via `sync.allow` or `sync.skip`.
 - **Per-photo merge**: develop settings, rating, flag, label, and metadata merge field-by-field via hybrid logical clock (HLC, latest wins). What a photo had before it was first shared counts as older than any edit: see *A photo both devices had*.
 
@@ -157,7 +158,33 @@ Format: two letters + optional arrow (`RF ↓`), monochrome. Cached per replica 
      collections or the catalogue changed, not after files arrived or an empty batch was confirmed. The catalogue's scan
      looks at the photos that changed (`Catalog::photos_touched_since`) and compares the albums itself, so albums
      changing with each batch of photo details doesn't make it look at every photo.
-4. Trigger cadence: ~2 s after local change, 20 s idle, or immediate via **Sync Now**.
+4. Trigger cadence: ~2 s after local change, 20 s idle (the device with the lower id; the other too once it has had no exchange started for 40 s), or immediate via **Sync Now**. A gap of over 10 s between ticks (the app was in the background, the machine asleep) makes every saved address and every device due at once.
+   - What `sync.status` says of each device (`links.<id>`): `running`, `last`, `error`, `interrupted`, `unheard` (tries in a row without an answer), and `sent`,
+     `received`, `files`, which go up while an exchange runs and are kept until a later one moves something.
+   - Once both have said hello in the same group, a session that doesn't answer in time (30 s) or a connection that
+     drops (`lcc_peer::Error::Io`) is an interruption (`interrupted`, no `error`): the next exchange carries on. Three in
+     a row in which nothing moved become the `error`. Anything else is an `error`.
+   - One exchange at a time is in charge of a device (`Hub::running`: its number), the newest started or answered. Only
+     that one writes the device's status and counts and frees it, under that lock, so one whose connection dropped can
+     end at any time without a say in how the next one goes. One started here that is past the hellos takes charge when
+     no other goes on.
+   - A timeout or a lost or unanswered connection before both hellos is no `error` for a device that was interrupted or
+     has synced since the app started (a note of files that didn't come is no error in the way of this): it is
+     `interrupted`, and after ten such tries in a row no longer (it is away; `last` says when it synced). If it still
+     shows as online then and the last try got no connection at all, `sync.status` gives why as its `error`: it is there
+     and can't be reached. (Connected and nothing said is an app in the background.) They don't count towards the three, nor start their count again. With nothing before it, it is an `error`. This app being
+     too busy to say its own hello is nothing at all.
+   - `last` is set only by an exchange with something to exchange (both in the same group); a hello that finds otherwise
+     clears it. Changing or leaving the catalogue's sync clears `links`.
+   - The next exchange clears `interrupted` and the old `error` once it is past the hellos, not when it starts; `error`
+     then names the files that failed to come, if any.
+   - `catalogue.details` (and `details` on each collection) is `{have, want}`: of the photos this device takes from
+     other devices' collections, how many it has the record of. Memberships are sent before records.
+   - A device that answers `NotHere` with `later: false` lacks the file. That is kept in memory (`Lib::lacking`, by
+     device, photo and depth) until the file comes ("later" doesn't end it); the file is still asked for again every
+     10 minutes. A photo every one of whose owners lacks it at the depth wanted now is counted as `gone` in that level
+     of `catalogue.progress` (and of each collection's), and in `catalogue.lacks.<device>.<depth>`. After a start the
+     first exchanges learn it again.
 5. Peer input is hostile: a message is an error, never a panic, when cut short, naming a depth other than `none`/`thumb`/`preview`/`full`, asking for more than `MAX_GETS` (64) files, or declaring a file larger than `proto::max_blob(depth)` (`MAX_THUMB` 32 MiB for a thumbnail, else `MAX_BLOB`); checked before any byte is read, and by the sender before sending.
 6. Checking what arrives: a preview by its header; an original against its key, or against `Blob.sha1` when the sender states one.
    - The sender hashes a JPEG original before it sends it (`wire::look`). A file that is no longer the one its key names, but is the one the catalog describes (its content hash), had metadata written into it: it goes with the SHA-1 it has now. One that neither describes was changed by another program and not reloaded since, or is damaged: it is answered "not here". Other formats are sent unread, for the receiver to check.
@@ -170,7 +197,7 @@ Format: two letters + optional arrow (`RF ↓`), monochrome. Cached per replica 
    - The `.part` file is tried before the file is asked for, and opened when the file's turn to be received comes, so no more than one is open per exchange however many are asked for ahead. One that can't be written here, or can't take its place once it came, is named and left for 10 minutes; the rest go on. Only a full drive ends the exchange.
    - One exchange at a time receives a photo's file. Another doesn't ask for it meanwhile; what it had asked for already, or what comes after the first put it in place, is read and dropped.
    - The protocol has no message for a file that stops being readable halfway, so that ends the exchange, as a lost connection does. The next one carries on from the `.part` file. The sender reads the first MiB from there before it announces the file, and answers "not here" if it can't.
-   - When an exchange ends in a file without a byte more of it than before, the asker leaves that file for 10 minutes too, and the next exchange starts with the others (an older sender announces a file it can't read).
+   - When an exchange ends in a file without a byte more of it than before, the asker leaves that file for 10 minutes too, and the next exchange starts with the others (an older sender announces a file it can't read). If it was the connection that dropped, the file is named as the device's error only when that happens to it a second time in a row (`Hub::broke_again`).
    - On Windows a photo's file in `Synced` gets a name Windows allows (`what?.jpg` becomes `what-.jpg`).
 8. Pace of the file transfers (all on the asking side; a sender only has to answer its messages in turn):
    - A turn is planned as up to 512 thumbnails, or 24 previews or originals (`catalog::wants`). After 3 s nothing more
@@ -263,7 +290,7 @@ Format: two letters + optional arrow (`RF ↓`), monochrome. Cached per replica 
 - The address goes through `parse_address`; the lookup (at most 3 s) and the connection (5 s) are on the pairing's thread. A pairing cancelled meanwhile stops before the other device is asked.
 - Nothing about who may pair changes: the other device must be looking for devices (its Sync tab is open), both people confirm the code, and nothing is stored before both did. With no advertised id to compare with, the device that answers is refused if it is this one, or if it is known here under another key.
 - The side that typed stores what was typed as the peer's `address`, in place of an older one. It also sends its listening port (`port` in the pairing request, only when dialling a typed address); the other side stores the connection's source IP with that port, if it has no address for the device yet. Nothing but the port is taken from the message, and a loopback or link-local source is not stored. Versions before the field ignore it and don't send it: then only the typing side has an address.
-- Both need one: a device starts exchanges only with devices it can reach. An exchange carries changes both ways whoever starts it, but the regular look-in every 20 s is the job of the device with the lower id, so with one address changes can wait until the device that has it sends something.
+- One is enough: a device starts exchanges only with devices it can reach, and an exchange carries changes both ways whoever starts it. The regular look-in every 20 s is the job of the device with the lower id; the other looks in too when that one hasn't called for 40 s, so it also does when that one has no way to reach it. Both starting at once is answered "busy" to the higher id.
 - `pairing.problem` in `sync.status` names a failure there is something to do about: `unreachable`, `notLooking`, `itself`.
 
 ## Saving the replica

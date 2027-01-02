@@ -152,6 +152,16 @@ pub(crate) fn back(app: &mut LccApp, ctx: &egui::Context) -> Option<&'static str
     if !matches!(app.ui.dialog, Some(Dialog::Settings { .. })) {
         return None;
     }
+    // a page inside the Sync tab leads back to the tab's first page before anything else (not while the list of
+    // sections stands in its place; a popup or a typed field takes Back first)
+    #[cfg(not(target_arch = "wasm32"))]
+    if (ctx.content_rect().width() >= ROOMY || !app.modern_sheets.settings.wide)
+        && !egui::Popup::is_any_open(ctx)
+        && crate::panels::peer_sync::back(app)
+    {
+        ctx.request_repaint();
+        return Some("syncPage");
+    }
     if ctx.content_rect().width() < ROOMY && !app.modern_sheets.settings.wide {
         app.modern_sheets.settings.wide = true;
         return Some("settingsList");
@@ -224,7 +234,11 @@ pub(crate) fn show(app: &mut LccApp, ctx: &egui::Context) {
         };
         ui.painter().text(pos2(b.right() + 12.0, header.center().y), Align2::LEFT_CENTER, title, t.semibold(17.0), t.text);
         let hint = if wide { lcc_brand::msgid("Back closes Settings") } else { lcc_brand::msgid("Back shows all sections") };
-        if header.width() > 520.0 {
+        #[cfg(not(target_arch = "wasm32"))]
+        let inside = crate::panels::peer_sync::can_go_back(app);
+        #[cfg(target_arch = "wasm32")]
+        let inside = false;
+        if header.width() > 520.0 && !inside {
             ui.painter().text(pos2(header.right() - 16.0, header.center().y), Align2::RIGHT_CENTER, crate::i18n::tr(hint), t.font(12.0), t.text_dim);
         }
         ui.painter().hline(bg.x_range(), header.bottom(), Stroke::new(1.0, t.divider));
@@ -294,6 +308,12 @@ fn window(app: &mut LccApp, ctx: &egui::Context, asked: &str, left: bool) {
     let mut tab = crate::panels::settings::window_tab(asked).to_string();
 
     let mut closing = crate::dialog_frame::esc_closes_in(false, app.text_focus, ctx, Id::new(LAYER));
+    // (Esc on a page inside the Sync tab goes back to the tab's first page; the Close button still closes)
+    #[cfg(not(target_arch = "wasm32"))]
+    if closing && crate::panels::peer_sync::back(app) {
+        closing = false;
+        ctx.request_repaint();
+    }
 
     egui::Area::new(Id::new("settings-dim")).order(egui::Order::Middle).fixed_pos(screen.min).interactable(false).show(ctx, |ui| {
         ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(140));
