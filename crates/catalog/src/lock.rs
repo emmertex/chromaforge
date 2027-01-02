@@ -120,10 +120,35 @@ impl LibraryLock {
     }
 }
 
+/// A shared hold on a library's lock, from [`hold_for_reading`].
+#[derive(Debug)]
+pub struct ReadHold {
+    dir: PathBuf,
+    file: File,
+}
+
+impl ReadHold {
+    /// Cloned fd for Unix `flock` fork-exec tests.
+    #[cfg(all(test, unix))]
+    pub(crate) fn descriptor_copy(&self) -> Option<File> {
+        self.file.try_clone().ok()
+    }
+}
+
+impl Drop for ReadHold {
+    /// Explicitly `unlock()`, as [`LibraryLock`] does (#680): a program being started at this moment holds a copy of the
+    /// descriptor until it runs, and closing ours alone would leave the library held until then.
+    fn drop(&mut self) {
+        if let Err(e) = self.file.unlock() {
+            log::warn!("library {}: can't release {LOCK}: {e}", self.dir.display());
+        }
+    }
+}
+
 /// A shared hold on a library's lock while it is read without being opened (an import from it): refused while a program
 /// has the library open, and keeping one from opening it until dropped. Writes nothing. A library with no lock file, or
 /// on a file system that cannot lock, is read unprotected, as it is opened.
-pub fn hold_for_reading(dir: &Path) -> Result<Option<File>, LockError> {
+pub fn hold_for_reading(dir: &Path) -> Result<Option<ReadHold>, LockError> {
     let unprotected = |why: io::Error| {
         log::warn!("library {}: can't lock {LOCK} ({why}); reading it without protection against a second program", dir.display());
         None
@@ -134,7 +159,7 @@ pub fn hold_for_reading(dir: &Path) -> Result<Option<File>, LockError> {
         Err(e) => return Ok(unprotected(e)),
     };
     match file.try_lock_shared() {
-        Ok(()) => Ok(Some(file)),
+        Ok(()) => Ok(Some(ReadHold { dir: dir.to_path_buf(), file })),
         Err(TryLockError::WouldBlock) => {
             let owner = crate::safe_file::read_no_follow_max(&dir.join(OWNER), MAX_OWNER_BYTES)
                 .ok()

@@ -136,6 +136,22 @@ fn the_library_is_free_once_dropped_even_if_a_child_holds_a_copy() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The same for the shared hold taken to read a library without opening it (`load_readonly`, an import from it).
+#[cfg(unix)]
+#[test]
+fn the_library_is_free_once_a_read_hold_is_dropped_even_if_a_child_holds_a_copy() {
+    let dir = temp_dir("read-copy");
+    drop(LibraryLock::acquire(&dir, lcc_brand::DISPLAY_NAME).unwrap());
+    let hold = crate::lock::hold_for_reading(&dir).unwrap().expect("a library with a lock file is held");
+    assert!(LibraryLock::acquire(&dir, "lcc-cli").is_err(), "no program opens it while it is read");
+    let copy = hold.descriptor_copy().unwrap();
+    drop(hold);
+    let after = LibraryLock::acquire(&dir, "lcc-cli").expect("the library is free once the hold is dropped");
+    assert!(after.held());
+    drop((after, copy));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #680 stress test: concurrent process spawning vs rapid lock/unlock cycles.
 #[cfg(unix)]
 #[test]
