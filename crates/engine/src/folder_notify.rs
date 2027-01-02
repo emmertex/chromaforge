@@ -176,7 +176,7 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
         if seen.is_empty() {
-            lcc_testkit::skip!(System, "no change notifications for the temp folder here");
+            return lcc_testkit::skip!(System, "no change notifications for the temp folder here");
         }
         assert_eq!(seen.len(), 1);
         assert!(seen[0].eq_ignore_ascii_case(&d) || std::path::Path::new(&seen[0]).ends_with(dir.file_name().unwrap()), "{seen:?}");
