@@ -75,10 +75,23 @@ pub(crate) fn label_names_set(rec: &ImportRecord) -> Vec<(ColorLabel, String)> {
     let marks = rec.before.values().flat_map(|b| &b.labels);
     marks
         .filter_map(|m| match m {
-            LabelMark::Name { label, set, .. } => Some((*label, set.clone())),
+            LabelMark::Name { label, set, .. } => Some((*label, set.clone().unwrap_or_else(|| format!("{label:?}")))),
             LabelMark::Folder { .. } | LabelMark::Album { .. } => None,
         })
         .collect()
+}
+
+/// The ops that give the library these `names` of its five colour labels; each that changes one is noted in `ops`.
+pub(super) fn name_labels(cat: &Catalog, names: &[Option<String>; 5], ops: &mut Ops) -> Vec<Op> {
+    let mut out = Vec::new();
+    for (label, set) in ColorLabel::ALL.into_iter().zip(names) {
+        let before = cat.custom_label_name(label).map(str::to_string);
+        if before != *set {
+            ops.labels.push(LabelMark::Name { label, before, set: set.clone() });
+            out.push(Op::SetLabelName { label, name: set.clone() });
+        }
+    }
+    out
 }
 
 /// The ops of `units` against the live catalog `cat`.
@@ -92,7 +105,7 @@ pub(super) fn unit_ops(cat: &Catalog, units: &[Unit]) -> Result<Ops, Unfit> {
                 let mut ops = Vec::new();
                 if !label_names.is_empty() && takes_label_names(cat) {
                     for (label, name) in label_names {
-                        out.labels.push(LabelMark::Name { label: *label, before: None, set: name.clone() });
+                        out.labels.push(LabelMark::Name { label: *label, before: None, set: Some(name.clone()) });
                         ops.push(Op::SetLabelName { label: *label, name: Some(name.clone()) });
                     }
                 }

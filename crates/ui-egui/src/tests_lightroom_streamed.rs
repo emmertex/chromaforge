@@ -17,7 +17,7 @@ use crate::{LccApp, Services};
 
 #[path = "../../engine/src/lightroom_fixture.rs"]
 #[allow(dead_code)]
-mod fixture;
+pub(crate) mod fixture;
 
 const T: Duration = Duration::from_secs(60);
 
@@ -595,6 +595,8 @@ fn a_command_that_waits_gets_the_question_and_the_end() {
 /// Another catalog can't be opened under an import, and the questions and results of one go with its catalog.
 #[test]
 fn a_switch_of_catalogs_waits_for_the_import_and_takes_its_dialogs_along() {
+    // (it waits for the reading of source colours, which gives way to any picture on screen in the process)
+    lcc_engine::sched::dont_wait_for_other_screens();
     let mut l = lib("switch");
     let lr = fixture::catalog(&l.root, "a", 8);
     let (first, second) = (l.root.join("lib"), l.root.join("second"));

@@ -690,7 +690,14 @@ pub fn stamp(len: u64) -> lcc_catalog::imports::SourceStamp {
 }
 
 pub fn begin_source(update_existing: bool) -> super::BeginSource {
-    super::BeginSource { source: "/lr/cat.lrcat".into(), stamp: stamp(1000), update_existing, started: "2026-12-22T10:00:00".into() }
+    super::BeginSource {
+        source: "/lr/cat.lrcat".into(),
+        stamp: stamp(1000),
+        update_existing,
+        started: "2026-12-22T10:00:00".into(),
+        labels: None,
+        label_names: None,
+    }
 }
 
 pub fn continue_source(update_existing: bool) -> super::ContinueSource {

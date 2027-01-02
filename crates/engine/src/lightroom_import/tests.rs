@@ -1,5 +1,7 @@
 //! The commands through [`Session::execute`], on real (synthetic) catalogs and libraries in folders.
 
+mod label_review;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 
@@ -531,7 +533,14 @@ fn how_far_it_is_counts_the_images_gone_past_also_when_it_goes_on() {
             let again = crate::import_run::ContinueSource { stamp: p.stamp, update_existing: false, confirmed_source_changed: false };
             l.s.continue_import(id, again, options).unwrap()
         } else {
-            let begin = crate::import_run::BeginSource { source, stamp: p.stamp, update_existing: false, started: p.started };
+            let begin = crate::import_run::BeginSource {
+                source,
+                stamp: p.stamp,
+                update_existing: false,
+                started: p.started,
+                labels: None,
+                label_names: None,
+            };
             l.s.begin_import(begin, options).unwrap()
         };
         run.set_chunk_rows(2);

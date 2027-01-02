@@ -158,3 +158,33 @@ fn a_record_that_is_left_out_neither_takes_the_names_with_it_nor_counts_for_them
     told(&mut s, &data, false);
     assert_eq!(names(&s), GERMAN);
 }
+
+/// Asked about and answered on the way: the most used are listed, the rest counted, and all of it comes in.
+#[test]
+fn very_many_and_very_long_names_are_cut_short_and_import_without_a_label() {
+    use crate::import_question::ImportQuestion;
+    use crate::lightroom_import::labels::{self, Library};
+    let (long, just) = ("ü".repeat(200_000), "x".repeat(labels::NAME_CHARS_MAX));
+    let mut all = vec![long.clone(), long.clone(), just.clone()];
+    all.extend((0..labels::NAMES_MAX + 200).map(|n| format!("name {n:04}")));
+    let data = with_labels(&all.iter().map(String::as_str).collect::<Vec<_>>());
+    let (_dir, mut s) = on_disk("names-many");
+    let mut units = source(&s, &data);
+    let library = Library::of(&s.catalog, None);
+    let Some(ImportQuestion::Labels { names, more_names, more_photos, .. }) = labels::question("a", units.found_labels(), &library) else {
+        panic!("no question")
+    };
+    assert_eq!((names.len(), more_names, more_photos), (labels::NAMES_MAX, 202, 203));
+    assert!(names.iter().all(|n| n.name != long));
+    // (one that was not listed can still be given a colour)
+    let said = json!({"path": "a", "labelColors": {just: "green", "name 0699": "red"}, "useLabelNames": false});
+    let said = crate::lightroom_import::Request::parse(&said).unwrap().labels;
+    let settled = labels::settle(&said, units.found_labels(), &library).unwrap();
+    assert!(settled.colors.0.len() <= labels::NAMES_MAX + 2, "{}", settled.colors.0.len());
+    units.settle_labels(settled.colors.clone());
+    let begin = crate::import_run::BeginSource { labels: Some(settled.colors), ..begin_source(false) };
+    let mut run = s.begin_import(begin, RunOptions::default()).unwrap();
+    assert_eq!(finish(&mut s, &mut run, &mut units).end, End::Complete);
+    let labels: Vec<_> = s.catalog.photos().filter_map(|p| p.label).collect();
+    assert_eq!((s.catalog.photos().count(), labels), (703, vec![Green, Red]));
+}

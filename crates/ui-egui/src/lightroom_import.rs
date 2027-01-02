@@ -236,7 +236,16 @@ pub(crate) fn busy(_: &LccApp) -> Result<(), String> {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn busy(app: &LccApp) -> Result<(), String> {
-    if app.lightroom.is_some() || app.tasks.is_running(crate::lightroom_publish::LABEL) {
+    if app.lightroom.is_some() {
+        return Err("a Lightroom catalog task is already running".into());
+    }
+    busy_besides_import(app)
+}
+
+/// Whether anything but a Lightroom import keeps one from starting.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn busy_besides_import(app: &LccApp) -> Result<(), String> {
+    if app.tasks.is_running(crate::lightroom_publish::LABEL) {
         return Err("a Lightroom catalog task is already running".into());
     }
     if app.import.is_some() || app.scan.is_some() {

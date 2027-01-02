@@ -18,6 +18,7 @@ pub(crate) fn chunk() -> Op {
                 source_stamp: SourceStamp { len: 1, head: Packed(vec![1]), wal: None },
                 update_existing: false,
                 started: "t".into(),
+                labels: None,
             }),
             kind: ImportKind::Import,
             cursor: Cursor::Masters { after: None },

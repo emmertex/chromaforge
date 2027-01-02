@@ -7,6 +7,7 @@
 //! **On the wire** (`errorData`) a print question is the review itself, as it always was, and an import question is told from
 //! it by the field `question`, which a review does not have. [`Question::from_wire`] is the one place that reads that.
 
+use lcc_catalog::ColorLabel;
 use lcc_catalog::imports::{FailKind, ImportId, ImportKind};
 use lcc_print::review::Review;
 use serde::{Deserialize, Serialize};
@@ -141,6 +142,17 @@ impl Space {
     }
 }
 
+/// A name of a colour label in the catalog that is imported.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FoundLabel {
+    /// In the spelling most photos have (case is not told apart).
+    pub name: String,
+    pub photos: u64,
+    /// What it means here. `None`: nothing, and its photos get no label.
+    pub color: Option<ColorLabel>,
+}
+
 /// What an import asks before it goes on. A closed list; each names the parameter that answers it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "question", rename_all = "camelCase", rename_all_fields = "camelCase")]
@@ -154,6 +166,20 @@ pub enum ImportQuestion {
     Discard { import: ImportId, source: String, counts: StartOverCounts },
     /// The import updates photos that are in the library, or may not fit on its drive. `confirmImport`.
     Import { source: String, update_existing: bool, source_photos: u64, library_photos: u64, space: Space },
+    /// Photos have colour labels by names that mean nothing here. Asked only with `reviewLabels`. `labelColors`, and with it what
+    /// becomes of the names.
+    Labels {
+        source: String,
+        /// The most used first.
+        names: Vec<FoundLabel>,
+        /// Names that are not listed, since there are too many or they are too long, and their photos.
+        more_names: u64,
+        more_photos: u64,
+        /// The library takes on the names unless it is told not to.
+        use_names: bool,
+        /// What to call a label set of them.
+        set_name: String,
+    },
     /// The library is on a drive that cannot lock it, so another computer may be using it. `confirmNotLive`.
     NotLive { library: String },
 }
@@ -288,6 +314,18 @@ impl ImportQuestion {
                 };
                 format!("{what}. Run it again with `confirmImport`: true to go on")
             }
+            Self::Labels { source, names, more_names, .. } => {
+                let unknown = || names.iter().filter(|n| n.color.is_none());
+                let named: Vec<String> =
+                    unknown().take(NAMED_IN_MESSAGE).map(|n| format!("\u{201c}{}\u{201d} ({} photos)", n.name, n.photos)).collect();
+                let more = (unknown().count().saturating_sub(named.len()) as u64).saturating_add(*more_names);
+                let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+                format!(
+                    "{source} has color labels by names that mean no color here: {}{more}. Run it again with `labelColors`: {{name: red | \
+                     yellow | green | blue | purple | null}}; a name that is left out gives its photos no label",
+                    named.join(", ")
+                )
+            }
             Self::NotLive { library } => format!(
                 "the drive of {library} can't lock the library, so the app can't tell whether it is open somewhere else. Make sure \
                  no other app or computer has it open, then run it again with `confirmNotLive`: true"
@@ -298,7 +336,7 @@ impl ImportQuestion {
     /// The parameter that says yes, to run the same command again with. `None`: it takes more than a yes.
     pub fn yes(&self) -> Option<&'static str> {
         match self {
-            Self::Unfinished { .. } => None,
+            Self::Unfinished { .. } | Self::Labels { .. } => None,
             Self::SourceChanged { .. } => Some("confirmSourceChanged"),
             Self::Discard { .. } => Some("confirmDiscard"),
             Self::Import { .. } => Some("confirmImport"),
@@ -352,14 +390,25 @@ mod tests {
                 space: Space::of(3, 2, None),
             },
             ImportQuestion::NotLive { library: "/net/lib".into() },
+            ImportQuestion::Labels {
+                source: "/lr/a.lrcat".into(),
+                names: vec![
+                    FoundLabel { name: "To print".into(), photos: 3, color: None },
+                    FoundLabel { name: "Rot".into(), photos: 1, color: Some(ColorLabel::Red) },
+                ],
+                more_names: 2,
+                more_photos: 2,
+                use_names: true,
+                set_name: "a".into(),
+            },
         ]
     }
 
     #[test]
     fn every_question_crosses_the_wire_and_names_its_answer() {
         let mut names = std::collections::BTreeSet::new();
-        for (q, answer) in questions().into_iter().zip(["onInterrupted", "confirmSourceChanged", "confirmDiscard", "confirmImport", "confirmNotLive"])
-        {
+        let answers = ["onInterrupted", "confirmSourceChanged", "confirmDiscard", "confirmImport", "confirmNotLive", "labelColors"];
+        for (q, answer) in questions().into_iter().zip(answers) {
             assert!(q.message().contains(answer), "{}", q.message());
             assert_eq!(q.yes(), Some(answer).filter(|a| a.starts_with("confirm")));
             let whole = Question::Import(Box::new(q));
@@ -367,7 +416,7 @@ mod tests {
             assert!(names.insert(wire["question"].as_str().unwrap().to_string()), "{wire}");
             assert_eq!(Question::from_wire(&wire), Some(whole));
         }
-        assert_eq!(names.into_iter().collect::<Vec<_>>(), ["discard", "import", "notLive", "sourceChanged", "unfinished"]);
+        assert_eq!(names.into_iter().collect::<Vec<_>>(), ["discard", "import", "labels", "notLive", "sourceChanged", "unfinished"]);
     }
 
     #[test]
@@ -458,6 +507,12 @@ mod tests {
             let i = UnfinishedImport { failure, ..unfinished(ImportKind::Import, UnfinishedState::Failed) };
             assert!(i.text().contains(words), "{failure:?}: {}", i.text());
         }
+    }
+
+    #[test]
+    fn the_question_about_labels_names_those_that_mean_nothing_and_counts_the_rest() {
+        let m = questions().pop().unwrap().message();
+        assert!(m.contains("\u{201c}To print\u{201d} (3 photos) and 2 more.") && !m.contains("Rot"), "{m}");
     }
 
     #[test]

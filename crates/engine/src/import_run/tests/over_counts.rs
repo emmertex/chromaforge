@@ -43,6 +43,7 @@ fn craft_big(s: &mut Session, photos: usize, albums: usize, members: usize) -> I
             source_stamp: stamp(1),
             update_existing: false,
             started: "2026-12-22T10:00:00".into(),
+            labels: None,
         }),
         kind: ImportKind::Import,
         cursor: Cursor::Masters { after: Some(1_000_000) },

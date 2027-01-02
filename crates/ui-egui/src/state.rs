@@ -2693,6 +2693,8 @@ pub enum Dialog {
         /// What the answer is added to, to run again. Empty: the question is of a library that was opened.
         command: String,
         params: serde_json::Value,
+        /// What has been chosen about the names of colour labels, when that is the question.
+        review: Option<Box<crate::lightroom_review::Review>>,
     },
     /// A catalog import that began and stopped, with the ways to go on.
     LightroomStopped {
@@ -3154,6 +3156,9 @@ pub enum Dialog {
         dont_ask: bool,
         /// `Session::library_generation` when the window opened.
         generation: u64,
+        /// What the command said about the names of colour labels.
+        #[serde(default)]
+        labels: serde_json::Map<String, serde_json::Value>,
     },
     /// Save the selected mask's sliders as a mask effect preset: which sliders (`FIELDS` names,
     /// the colour as `color_sat`), whether it carries Amount and the brush settings.

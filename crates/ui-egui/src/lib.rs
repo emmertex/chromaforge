@@ -114,6 +114,7 @@ pub mod lightroom_destination;
 pub mod lightroom_import;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod lightroom_publish;
+mod lightroom_review;
 #[cfg(not(target_arch = "wasm32"))]
 mod lightroom_streamed;
 pub mod links;
@@ -495,6 +496,8 @@ mod tests_libtools;
 mod tests_lightroom_destination;
 #[cfg(test)]
 mod tests_lightroom_publish;
+#[cfg(test)]
+mod tests_lightroom_review;
 #[cfg(test)]
 mod tests_lightroom_streamed;
 #[cfg(test)]
@@ -2390,7 +2393,7 @@ impl LccApp {
                     return Ok(serde_json::json!({"asked": true, "dialog": "printReview"}));
                 }
                 Some(Question::Import(question)) => {
-                    self.ui.dialog = Some(lightroom_ask::dialog(*question, false, id, params));
+                    self.ui.dialog = Some(lightroom_ask::dialog(self, *question, false, id, params));
                     return Ok(serde_json::json!({"asked": true, "dialog": "lightroomQuestion"}));
                 }
                 None => {}

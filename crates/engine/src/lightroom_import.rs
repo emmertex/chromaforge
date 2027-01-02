@@ -9,6 +9,8 @@
 #[cfg(not(target_arch = "wasm32"))]
 pub mod job;
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod labels;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod report;
 #[cfg(not(target_arch = "wasm32"))]
 mod run;
@@ -16,14 +18,18 @@ mod run;
 #[cfg(not(target_arch = "wasm32"))]
 mod tests;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use lcc_catalog::imports::{ImportId, ImportKind, Phase};
+use lcc_catalog::{ColorLabel, label_key};
 use serde_json::Value;
 
 use crate::cmd::bad;
 use crate::{Result, Session};
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use labels::LabelReview;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use run::refuse_while_unfinished;
 
@@ -71,6 +77,82 @@ pub struct Request {
     pub confirm_source_changed: bool,
     pub confirm_not_live: bool,
     pub confirm_import: bool,
+    pub labels: LabelChoices,
+}
+
+/// What a call says about the names of colour labels in the catalog ([`labels`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LabelChoices {
+    /// Ask about the names that mean nothing here, if there are any.
+    pub review: bool,
+    /// By [`label_key`]: the colour a name stands for (`None`: no label). Said at all, nothing is asked.
+    pub colors: Option<BTreeMap<String, Option<ColorLabel>>>,
+    /// Save the names as the label set of this name.
+    pub save_set: Option<String>,
+    /// In the place of a set that has the name.
+    pub replace_set: bool,
+    /// Give the library the names. `None`: when it has no photos and no names of its own.
+    pub use_names: Option<bool>,
+    /// The name to keep for a colour that several stand for, in the place of the most used one.
+    pub names: BTreeMap<ColorLabel, String>,
+}
+
+/// The parameters of [`LabelChoices`] that answer something (`reviewLabels` only lets the import ask).
+pub const LABEL_ANSWERS: [&str; 5] = ["labelColors", "saveLabelSet", "replaceLabelSet", "useLabelNames", "labelNames"];
+/// How many names a call can give a colour.
+const LABEL_COLORS_MAX: usize = 1000;
+
+impl LabelChoices {
+    /// Something is said about the names.
+    pub fn any(&self) -> bool {
+        self.colors.is_some() || self.save_set.is_some() || self.use_names.is_some() || !self.names.is_empty()
+    }
+
+    fn parse(p: &Value) -> Result<LabelChoices> {
+        let object =
+            |key: &str| given(p, key).map(|v| v.as_object().ok_or_else(|| bad(IMPORT, format!("`{key}` must be an object, got {}", v)))).transpose();
+        let color = |word: &str| {
+            ColorLabel::parse(word).ok_or_else(|| bad(IMPORT, format!("`{word}` is no colour label: red, yellow, green, blue or purple")))
+        };
+        let colors = match object("labelColors")? {
+            Some(colors) if colors.len() > LABEL_COLORS_MAX => {
+                return Err(bad(IMPORT, format!("`labelColors` can have at most {LABEL_COLORS_MAX} names, got {}", colors.len())));
+            }
+            Some(colors) => {
+                let mut out = BTreeMap::new();
+                for (name, v) in colors {
+                    let label = match v {
+                        Value::Null => None,
+                        Value::String(word) => Some(color(word)?),
+                        v => return Err(bad(IMPORT, format!("`labelColors` must have a colour or null for each name, got {v}"))),
+                    };
+                    if out.insert(label_key(name), label).is_some_and(|other| other != label) {
+                        return Err(bad(IMPORT, format!("`labelColors` has two colours for `{}`", name.trim())));
+                    }
+                }
+                Some(out)
+            }
+            None => None,
+        };
+        let mut names = BTreeMap::new();
+        for (word, v) in object("labelNames")?.into_iter().flatten() {
+            let name = v.as_str().map(str::trim).filter(|n| !n.is_empty());
+            let name = name.ok_or_else(|| bad(IMPORT, format!("`labelNames` must have a name for each colour, got {v}")))?;
+            names.insert(color(word)?, name.to_string());
+        }
+        let save_set = given(p, "saveLabelSet").map(|v| {
+            let name = v.as_str().map(str::trim).filter(|n| !n.is_empty());
+            name.map(str::to_string).ok_or_else(|| bad(IMPORT, format!("`saveLabelSet` must be a name for the label set, got {v}")))
+        });
+        Ok(LabelChoices {
+            review: flag(IMPORT, p, "reviewLabels")?.unwrap_or(false),
+            colors,
+            save_set: save_set.transpose()?,
+            replace_set: flag(IMPORT, p, "replaceLabelSet")?.unwrap_or(false),
+            use_names: flag(IMPORT, p, "useLabelNames")?,
+            names,
+        })
+    }
 }
 
 /// The parameters that only the streamed import has.
@@ -83,7 +165,7 @@ fn given<'a>(p: &'a Value, key: &str) -> Option<&'a Value> {
 
 /// A parameter in `p` that an import in one step does not have.
 fn streamed_only(p: &Value) -> Option<&'static str> {
-    STREAMED_ONLY.iter().find(|key| given(p, key).is_some()).copied()
+    STREAMED_ONLY.iter().chain(&LABEL_ANSWERS).find(|key| given(p, key).is_some()).copied()
 }
 
 fn flag(cmd: &str, p: &Value, key: &str) -> Result<Option<bool>> {
@@ -131,6 +213,7 @@ impl Request {
             confirm_source_changed: yes("confirmSourceChanged")?,
             confirm_not_live: yes("confirmNotLive")?,
             confirm_import: yes("confirmImport")?,
+            labels: LabelChoices::parse(p)?,
         })
     }
 }
@@ -155,6 +238,15 @@ pub enum Route {
     OneStep,
     /// [`job`].
     Streamed,
+}
+
+/// `params` of [`IMPORT`] without what they say about colour labels, to go on with an import that has its answers.
+pub fn without_label_answers(params: &Value) -> Value {
+    let mut params = params.clone();
+    if let Some(p) = params.as_object_mut() {
+        p.retain(|key, _| key != "reviewLabels" && !LABEL_ANSWERS.contains(&key.as_str()));
+    }
+    params
 }
 
 /// What the call says, and the importer it goes to. A call for the import in one step that says something only the streamed
@@ -209,7 +301,14 @@ pub mod test_support {
     pub fn leave_unfinished(s: &mut Session, path: &Path, update_existing: bool) -> Result<ImportId, String> {
         let prepared = Preparation::of(s, path).run(&AtomicBool::new(false), &AtomicUsize::new(0), &AtomicUsize::new(0));
         let mut prepared = prepared.map_err(|e| e.to_string())?;
-        let begin = BeginSource { source: path.to_string_lossy().into(), stamp: prepared.stamp, update_existing, started: prepared.started };
+        let begin = BeginSource {
+            source: path.to_string_lossy().into(),
+            stamp: prepared.stamp,
+            update_existing,
+            started: prepared.started,
+            labels: None,
+            label_names: None,
+        };
         let mut run = s.begin_import(begin, RunOptions::default()).map_err(|why| format!("{why:?}"))?;
         while s.catalog.import(run.import()).is_none() {
             match run.step(s, TurnHost::Frame, &mut prepared.stream) {
