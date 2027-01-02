@@ -724,6 +724,8 @@ mod tests_switch_library;
 #[cfg(test)]
 mod tests_sync;
 #[cfg(test)]
+mod tests_sync_library;
+#[cfg(test)]
 mod tests_sync_linger;
 #[cfg(test)]
 mod tests_sync_onboarding;
@@ -1415,6 +1417,8 @@ pub struct LccApp {
     /// not in `ui`, because `ui.set` rebuilds `ui` and would drop it.
     #[cfg(test)]
     pub(crate) missing_count_test_delay: Option<std::time::Duration>,
+    /// The missing badge's count of missing photos, and what it was counted at (gone generation, catalog revision).
+    pub(crate) missing_counted: std::cell::Cell<Option<((u64, u64), usize)>>,
     /// True while rendering a headless (CPU) screenshot: don't use GPU-only textures.
     headless_screenshotting: bool,
     /// The plug-ins as they were when [`window_memory`] last looked for removed ones.
@@ -1987,6 +1991,12 @@ impl LccApp {
         }
     }
 
+    /// Whether photo `id`'s cell says it has no picture and won't get one. Not while device sync has yet to bring the
+    /// first one: that cell is still loading.
+    pub(crate) fn thumb_failed(&self, id: lcc_catalog::PhotoId) -> bool {
+        self.renderer.thumb_failure(id).is_some() && !self.session.sync_picture_coming(id)
+    }
+
     /// Whether the Compact layout is drawn: chosen, and the Modern layout is off.
     pub(crate) fn compact(&self) -> bool {
         self.ui.settings.compact_layout && !self.ui.modern.enabled
@@ -2058,6 +2068,7 @@ impl LccApp {
             screenshot_token: 0,
             #[cfg(test)]
             missing_count_test_delay: None,
+            missing_counted: Default::default(),
             shadow: None,
             headless_screenshotting: false,
             plugins_seen: None,

@@ -255,7 +255,7 @@ pub(crate) fn cell_look(app: &mut LccApp, ui: &mut egui::Ui, photo: &Photo, resp
     if onscreen {
         note_cell(app, id);
     }
-    let failed = app.renderer.thumb_or_tiny(id).is_none() && app.renderer.thumb_failure(id).is_some();
+    let failed = app.renderer.thumb_or_tiny(id).is_none() && app.thumb_failed(id);
     let shown = if let Some(tex) = app.renderer.thumb_or_tiny(id) {
         let [tw, th] = tex.size;
         // Preserve the decoded preview's ratio when it differs from the catalog dimensions.
@@ -277,8 +277,8 @@ pub(crate) fn cell_look(app: &mut LccApp, ui: &mut egui::Ui, photo: &Photo, resp
 
     // the header: name and type, with the marks that say something is wrong or special
     // the original is offline: a mark in the header says so
-    let away: Option<Vec<String>> = matches!(&photo.source, lcc_catalog::Source::File { path } if app.session.media.availability.is_offline(path))
-        .then(|| vec![crate::i18n::tr("Original offline · no smart preview").to_string()]);
+    let away: Option<Vec<String>> =
+        app.session.original_offline(id).then(|| vec![crate::i18n::tr("Original offline · no smart preview").to_string()]);
     let mut header_done = false;
     let mut head: Option<(f32, f32)> = None;
     if named && expanded {

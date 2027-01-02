@@ -41,7 +41,8 @@ pub(crate) fn search_folders(app: &mut LccApp, id: PhotoId) -> Vec<String> {
     let mut homes: HashMap<String, usize> = HashMap::new();
     for n in around {
         let Some(Source::File { path }) = app.session.catalog.photo(n).map(|p| &p.source) else { continue };
-        if app.session.media.availability.is_offline(path) {
+        // (a photo whose original was never sent here says nothing about where files are)
+        if app.session.original_elsewhere(n) || app.session.media.availability.is_offline(path) {
             continue;
         }
         if let Some(dir) = Path::new(path).parent().filter(|d| d.is_dir()) {
@@ -80,7 +81,7 @@ pub(crate) fn run(app: &mut LccApp, p: &Value) -> Result<Value, String> {
         None => return Err(format!("no photo {}", id.0)),
     }
     let folders = search_folders(app, id);
-    let all = lcc_engine::cmd::missing::find_candidates(&app.session.catalog);
+    let all = lcc_engine::cmd::missing::sought(&app.session);
     app.ui.last_find_missing_result = None;
     let work = move || -> Result<(Option<lcc_engine::cmd::missing::FindPlan>, bool), String> {
         let mut unsure = false;
@@ -132,15 +133,38 @@ pub(crate) fn run(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     Ok(json!({"background": true}))
 }
 
+/// How many photos of the library were found missing. With a sync group some of the files found gone belong to photos
+/// whose original was never sent here, so the photos are counted: once per change, however many cells ask.
+fn missing_in_library(app: &LccApp) -> usize {
+    let availability = &app.session.media.availability;
+    if !app.session.sync_in_group() {
+        return availability.gone_len();
+    }
+    let at = (availability.gone_generation(), app.session.catalog.revision);
+    if let Some((was, n)) = app.missing_counted.get()
+        && was == at
+    {
+        return n;
+    }
+    let n = app
+        .session
+        .catalog
+        .photos()
+        .filter(|p| lcc_engine::cmd::missing::checked_path(p).is_some_and(|f| availability.is_gone(f)) && !app.session.original_elsewhere(p.id))
+        .count();
+    app.missing_counted.set(Some((at, n)));
+    n
+}
+
 /// What the missing-photo badge's hover says for photo `id`, line by line: what is wrong, where the photo was last
 /// seen (its stored path), and how many photos of the library are missing. `None` while the photo's file is there
 /// (or not known to be gone).
 pub(crate) fn badge_lines(app: &LccApp, id: PhotoId) -> Option<Vec<String>> {
     let Some(Source::File { path }) = app.session.catalog.photo(id).map(|p| &p.source) else { return None };
-    if !app.session.media.availability.is_offline(path) {
+    if !app.session.original_offline(id) {
         return None;
     }
-    let missing = app.session.media.availability.gone_len().max(1);
+    let missing = missing_in_library(app).max(1);
     Some(vec![
         crate::i18n::tr("File not found").to_string(),
         format!("{}: {path}", crate::i18n::tr("Last seen at")),
@@ -151,7 +175,11 @@ pub(crate) fn badge_lines(app: &LccApp, id: PhotoId) -> Option<Vec<String>> {
 /// The badge on a thumbnail whose original is missing: an exclamation mark in the picture's top-left corner, with
 /// [`badge_lines`] on hover. `pic` is the thumbnail's rectangle.
 pub(crate) fn badge(app: &LccApp, ui: &egui::Ui, id: PhotoId, pic: egui::Rect) {
-    let Some(lines) = badge_lines(app, id) else { return };
+    // (not `badge_lines`: its count of the library is made only for the tooltip on screen)
+    let Some(Source::File { path }) = app.session.catalog.photo(id).map(|p| &p.source) else { return };
+    if !app.session.original_offline(id) {
+        return;
+    }
     let size = 18.0_f32.min(pic.width() * 0.4).min(pic.height() * 0.4);
     if size < 8.0 {
         return;
@@ -163,8 +191,12 @@ pub(crate) fn badge(app: &LccApp, ui: &egui::Ui, id: PhotoId, pic: egui::Rect) {
     painter.text(r.center(), egui::Align2::CENTER_CENTER, "!", t.semibold(size * 0.75), egui::Color32::WHITE);
     crate::widgets::register(ui.ctx(), format!("badge:missing:{}", id.0), r);
     let resp = ui.interact(r, egui::Id::new(("missing-badge", id.0)), egui::Sense::hover());
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, lines.join(". ")));
+    resp.widget_info(|| {
+        let text = format!("{}. {}: {path}", crate::i18n::tr("File not found"), crate::i18n::tr("Last seen at"));
+        egui::WidgetInfo::labeled(egui::WidgetType::Label, true, text)
+    });
     resp.on_hover_ui(|ui| {
+        let lines = badge_lines(app, id).unwrap_or_default();
         ui.label(egui::RichText::new(lines.first().cloned().unwrap_or_default()).strong());
         for line in lines.iter().skip(1) {
             ui.label(line);

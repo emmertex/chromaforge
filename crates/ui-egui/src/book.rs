@@ -1591,7 +1591,7 @@ fn filmstrip_dense(ui: &mut egui::Ui, app: &mut LccApp, r: Rect, s: &'static cra
                     let _ = app.run("library.select", json!({"ids": [id.0]}));
                 }
                 let thumb = app.renderer.thumb(*id);
-                let failed = thumb.is_none() && app.renderer.thumb_failure(*id).is_some();
+                let failed = thumb.is_none() && app.thumb_failed(*id);
                 let Some(ph) = app.session.catalog.photo(*id) else { continue };
                 crate::access::named(&resp, egui::WidgetType::Button, &ph.file_name);
                 let stem = ph.file_name.rsplit_once('.').map_or(ph.file_name.as_str(), |(n, _)| n).to_owned();

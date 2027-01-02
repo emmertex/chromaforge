@@ -2305,8 +2305,15 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
         // the swipe's neighbours, beside the photo they slide with
         crate::modern_swipe::draw_neighbours(app, &p, canvas, swipe);
         shown = draw(Slot::Main, img_rect, canvas);
-        if shown == "none" {
+        if shown == "none" && app.session.sync_picture_coming(id) {
+            p.text(canvas.center(), Align2::CENTER_CENTER, crate::i18n::tr("Waiting for the other device…"), t.font(13.0), t.text_dim);
+        } else if shown == "none" {
             match app.renderer.failure_of(Slot::Main, id) {
+                // a video with no file here and no poster: said as it is, not as an error in the file
+                Some(_) if app.session.video_not_here(id) => {
+                    let text = crate::i18n::tr(app.session.video_absence(id));
+                    p.text(canvas.center(), Align2::CENTER_CENTER, text, t.font(13.0), t.text_dim);
+                }
                 Some(e) => {
                     p.text(
                         canvas.center() - vec2(0.0, 10.0),
@@ -2607,7 +2614,8 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
         && !matches!(shown, "render" | "none" | "hover")
         && (!app.renderer.is_pending(Slot::Main) || app.renderer.retrying(Slot::Main)))
     .then(|| app.renderer.failure_of(Slot::Main, id))
-    .flatten();
+    .flatten()
+    .filter(|_| !app.session.video_not_here(id));
     if rendering || failed.is_some() {
         // over the photo (the After in two views); in the crop tool's wide margin, under it
         let over = if crop_tool { canvas } else { img_rect.intersect(if split { main_area } else { canvas }) };
@@ -3657,7 +3665,12 @@ pub(crate) fn failed_pill(
     id: &str,
     error: &str,
 ) {
-    let offline = matches!(&photo.source, lcc_catalog::Source::File { path } if app.session.media.availability.is_offline(path));
+    // nothing of it has come from the other device yet: that is no failure
+    if app.session.sync_picture_coming(photo.id) {
+        loupe_pill(ui, canvas, over, navigator, id, crate::i18n::tr("Waiting for the other device…"), false);
+        return;
+    }
+    let offline = app.session.original_offline(photo.id);
     let text = crate::i18n::tr(if offline { "Original offline · no smart preview" } else { "This photo can't be opened" });
     let r = loupe_pill(ui, canvas, over, navigator, id, text, true);
     let resp = ui.interact(r, egui::Id::new(("render-failed", id)), Sense::hover()).on_hover_text(error);
@@ -8169,7 +8182,7 @@ fn filmstrip_strip(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
                 if local.intersects(vp) {
                     super::grid::note_cell(app, *id);
                 }
-                let failed = app.renderer.thumb(*id).is_none() && app.renderer.thumb_failure(*id).is_some();
+                let failed = app.renderer.thumb(*id).is_none() && app.thumb_failed(*id);
                 crate::widgets::announce(&resp, film_spoken(app.session.catalog.photo(*id).map_or("", |p| p.file_name.as_str()), failed));
                 if (map || reorder) && resp.drag_started() {
                     if !app.session.selection.contains(*id) {

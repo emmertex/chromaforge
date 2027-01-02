@@ -232,7 +232,7 @@ fn one(app: &mut LccApp, ui: &mut egui::Ui, d: &Draw<'_>, id: lcc_catalog::Photo
     if in_view {
         super::grid::note_cell(app, id);
     }
-    let failed = app.renderer.thumb(id).is_none() && app.renderer.thumb_failure(id).is_some();
+    let failed = app.renderer.thumb(id).is_none() && app.thumb_failed(id);
     crate::widgets::announce(&resp, detail::film_spoken(app.session.catalog.photo(id).map_or("", |p| p.file_name.as_str()), failed));
     if (map || reorder) && resp.drag_started() {
         if !app.session.selection.contains(id) {
@@ -260,12 +260,7 @@ fn one(app: &mut LccApp, ui: &mut egui::Ui, d: &Draw<'_>, id: lcc_catalog::Photo
     // what the photo says, from what the catalog already holds
     let marks = app.ui.settings.film_badges;
     // the original's drive or folder is away: the cell says so, and the tip says what to do
-    let away = app
-        .session
-        .catalog
-        .photo(id)
-        .is_some_and(|p| matches!(&p.source, lcc_catalog::Source::File { path } if app.session.media.availability.is_offline(path)))
-        .then(|| vec![crate::i18n::tr("Original offline · no smart preview").to_string()]);
+    let away = app.session.original_offline(id).then(|| vec![crate::i18n::tr("Original offline · no smart preview").to_string()]);
     // (a failure shows as one, not as the tiny copy of an earlier thumbnail)
     let thumb = if failed { None } else { app.renderer.thumb_or_tiny(id) };
     let stack_note = app.session.catalog.stack_of(id).map(|st| {

@@ -112,6 +112,28 @@ When the photo goes into a collection again (an undo, a re-add, an import and sh
 thumbnail is fetched again, and the values are sent to the device that put it back. "Not in a collection" leaves such a
 photo out, so it isn't offered back as this device's own. Not kept: what doesn't sync (history, automatic versions).
 
+## Importing the original
+
+A photo listed with only a thumbnail or preview carries its original's content hash. It *waits for its original* while
+this device is in the group, the replica holds less than `full` of it, and its file under `<library>/Synced/` is known
+not to be there (`Session::awaits_original`; not link-only photos, virtual copies or Local records), and then doesn't
+count as holding that content
+(nor in the import review's background check, `import::check`):
+
+- Add, Copy and Move read, copy or move the file as any new one. At commit the waiting photo is relinked to it
+  (`Op::Relink`, then the reload ops), keeping its rating, edits, metadata and collections; its virtual copies follow.
+  The report lists it under `originals`. An XMP sidecar or rating in the file is not put over the photo's values.
+- In Recently Deleted it is restored as well; with `onDeleted` `skip` or `fresh` the import does what it did.
+- The replica's `have` becomes `full`, so the original isn't asked for and can be served; undoing the import takes that
+  back.
+- A file held elsewhere that is out of reach (an unplugged drive) is not under `Synced/`: its copy is a duplicate.
+  So, where it isn't in Recently Deleted (that is matched and restored as any other), is the copy of an original that came and was lost since, of a photo whose group this device has left, and of one
+  whose file can't be looked at (no permission).
+- Where suspected duplicates are imported (`importDuplicates`), the file becomes a photo of its own, and the waiting one
+  goes on waiting (one in Recently Deleted is restored all the same).
+- An import waits for the replica to be read, as a sync command does. The review doesn't: until then it takes no photo
+  under `<library>/Synced/` whose file isn't there for a duplicate.
+
 ## Photo identity
 
 `device_sync::record::key_of` assigns keys:
@@ -202,6 +224,22 @@ Format: two letters + optional arrow (`RF ↓`), monochrome. Cached per replica 
   proxies. A file that is complete and of the current encoding (`smart::is_current`) is left as it is. A proxy
   asked for before it is built goes to the front of the queue and is answered "later"; one whose original
   can't be read is answered "not here" and tried again after 10 minutes.
+
+A photo of the group held at less than `full` whose file is still under `Synced/` has its original on another
+device (`Session::original_elsewhere`): its missing file is not marked, counted or searched for. While its
+thumbnail can still come (`sync_picture_coming`) its cell is loading, not unreadable.
+The rule needs the sync state loaded (the app loads it; a plain command-line `library.missing` still lists such
+photos), and after leaving the group they count as missing again.
+
+## Videos without their file
+
+A video's thumbnail and smart preview are made from its poster frame, read from the file (`MediaCache::video_ref`,
+never from a stand-in). Where the file is not there, `MediaCache::source_ref_plain` uses them as a still's: the smart
+preview, else the synced thumbnail, is the poster. Only a missing file is stood in for; a damaged one is not. A clip's
+keys keep the stand-in terms at the thumbnail level too (a still's grid thumbnail drops them), so the stand-in's picture
+is never kept as the clip's own and the cell asks again when the file arrives. Video commands that need the file answer
+`video::NOT_ON_DEVICE` for such a clip and `video::FILE_GONE` for any other (`Session::video_absence`), and a synced video with nothing arrived yet (`Session::video_awaiting_thumbnail`) shows the
+loading cue, not "!".
 
 ## Opening a thumbnail-only photo
 

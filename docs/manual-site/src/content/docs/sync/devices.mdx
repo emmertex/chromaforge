@@ -63,7 +63,11 @@ While syncing, the tab shows the mode, each device with its last exchange (and i
 
 Every other device picks what it takes, up to what the owner allows: **None**, **Thumbnails** (small previews, quick to sync, to browse and develop; edits go back), **Previews** (edits go back), **Full Quality** (originals; edits go back) or **Full Sync** (photos added here go to the others too). The device that holds the originals makes the thumbnails and previews in the background before they are asked for. On Linux and Android, this work respects any lower scheduling priority you already set for the app.
 
+A video that is not on this device (at **Thumbnails** or **Previews**) shows its synced thumbnail as its poster, in the grid and when opened; until the thumbnail arrives it waits like a photo that is still loading. It can't be played, stepped through, trimmed or captured from here ("This video isn't on this device"); take it at **Full Quality** or **Full Sync** to have the file.
+
 A photo that is only a thumbnail on this device shows a small note while it is open ("Thumbnail", "Fetching preview…" or "Offline: editing thumbnail"). Once it has been on screen for a moment (**Settings ▸ Sync ▸ Download full preview after**, 2 seconds unless you choose otherwise), or at once when you zoom in, a device that has it is asked for its preview, ahead of the other thumbnails, and the picture sharpens when the preview arrives, with your edits as they were. Photos you swipe past are not downloaded. If no device is reachable you can go on editing the thumbnail: edits are saved and sync back as usual, and the preview is asked for again when a device is. Previews fetched this way are kept up to **Previews kept on this device** (Automatic scales with this device's storage); beyond that, those you viewed longest ago are removed and the photo is a thumbnail again until you open it again. The photo on screen, photos with edits still to sync and previews a collection takes are never removed.
+
+If you have the original of a photo that is only a thumbnail or preview here (on a memory card, say), import it: the photo takes that file, and no second photo is added.
 
 A collection created while the whole catalog syncs is asked about at once: share it with one of the choices above, **Keep on This Device**, or **Decide Later** (also Esc, or Back on Android).
 
@@ -104,6 +108,9 @@ Hover a pill for the same in words.
 - A JPEG original you wrote metadata into (**Metadata ▸ Image File Metadata**) stays the same photo on every device. A device that takes originals and doesn't have it yet gets the file as it is now; one that has it keeps its own file, and the ratings, titles and keywords arrive in its catalog.
 - Every file is checked when it arrives. One that comes damaged is thrown away, and one that can't be read on the other device or written on this one is left out. The others still come, and it is asked for again after about ten minutes. Until then a file that came damaged or can't be written is named as the device's error.
 - A JPEG that another program changed after the import is not sent until the app has reloaded it.
+
+## Photos still on their way
+A photo can be listed before its picture has arrived: its cell shows three dots, and the picture takes their place when it comes. While this device is part of the sync, a photo whose original was never sent to it isn't counted as a missing photo.
 
 ## Not built yet
 - Virtual copies, versions and history, and the keyword tree don't travel.

@@ -977,6 +977,11 @@ pub enum SourceRef {
         path: String,
         time: Option<f64>,
         max_edge: usize,
+        /// As [`SourceRef::File::fallback`], but only for a clip that is not there: one that is there and can't be read
+        /// fails as it is.
+        fallback: Option<Proxy>,
+        /// As [`SourceRef::File::fallback_fit`].
+        fallback_fit: bool,
     },
 }
 
@@ -1057,7 +1062,20 @@ impl SourceRef {
                     (read, _) => read,
                 };
             }
-            SourceRef::Video { path, time, max_edge } => Arc::new(video_poster(path, *time, *max_edge)?),
+            SourceRef::Video { path, time, max_edge, fallback, fallback_fit } => match video_poster(path, *time, *max_edge) {
+                Ok(poster) => Arc::new(poster),
+                Err(e) => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if let Some(proxy) = fallback
+                        && !std::path::Path::new(path).exists()
+                    {
+                        return load_stand_in(proxy, fallback_fit.then_some(*max_edge), e);
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    let _ = (fallback, fallback_fit);
+                    return Err(e);
+                }
+            },
             #[cfg(not(target_arch = "wasm32"))]
             SourceRef::Smart { proxy, max_edge } => return crate::smart::load_fit(&proxy.path, *max_edge, proxy.stand_in),
             #[cfg(target_arch = "wasm32")]
@@ -1146,23 +1164,30 @@ impl SourceRef {
         match (r, fallback) {
             #[cfg(not(target_arch = "wasm32"))]
             (Err(e), Some((proxy, fit))) if denoise.is_none_or(|(spec, _)| spec.make.is_none()) => {
-                let sp = crate::smart::resolve(&proxy.path);
-                // no smart preview: a thumbnail device sync brought, beside it, stands in the same way (and is the
-                // thumbnail whatever folder the smart preview was looked for in: it is found in the library's own)
-                let (sp, stand_in) = if crate::smart::is_valid(&sp) {
-                    (sp, proxy.stand_in)
-                } else {
-                    match crate::smart::thumb_beside(&sp).filter(|t| crate::smart::is_valid(t)) {
-                        Some(t) => (t, StandIn::SyncThumb),
-                        None => return Err(e),
-                    }
-                };
                 // (on a phone at the size the original was to be decoded at: a grid thumbnail's, not the proxy's own)
-                crate::smart::load_fit(&sp, fit.then_some(max_edge), stand_in).map_err(|e2| format!("{e}; smart preview: {e2}"))
+                load_stand_in(proxy, fit.then_some(max_edge), e)
             }
             (r, _) => r,
         }
     }
+}
+
+/// `proxy`, decoded at most `max_edge` long, in place of a file that could not be read (`e`, which is the answer when
+/// nothing stands in).
+#[cfg(not(target_arch = "wasm32"))]
+fn load_stand_in(proxy: &Proxy, max_edge: Option<usize>, e: String) -> Result<DecodedSource, String> {
+    let sp = crate::smart::resolve(&proxy.path);
+    // no smart preview: a thumbnail device sync brought, beside it, stands in the same way (and is the
+    // thumbnail whatever folder the smart preview was looked for in: it is found in the library's own)
+    let (sp, stand_in) = if crate::smart::is_valid(&sp) {
+        (sp, proxy.stand_in)
+    } else {
+        match crate::smart::thumb_beside(&sp).filter(|t| crate::smart::is_valid(t)) {
+            Some(t) => (t, StandIn::SyncThumb),
+            None => return Err(e),
+        }
+    };
+    crate::smart::load_fit(&sp, max_edge, stand_in).map_err(|e2| format!("{e}; smart preview: {e2}"))
 }
 
 /// What a [`SourceRef::File`] decode's pixels depend on, as a key for [`crate::decode_share`]
@@ -1816,9 +1841,7 @@ impl MediaCache {
     /// synchronous availability asks the file system), and the memo's, in memory.
     pub(crate) fn prediction(&self, p: &Photo) -> Prediction {
         #[cfg(not(target_arch = "wasm32"))]
-        if p.kind != MediaKind::Video
-            && let Source::File { path } = &p.source
-        {
+        if let Source::File { path } = &p.source {
             let original = self.availability.peek(path);
             let by_files = self.stand_in_by_files(p, path, original);
             let basis = Basis { source: photo_source_key(p), arrival: self.arrival(p.id), original };
@@ -1888,21 +1911,20 @@ impl MediaCache {
         if p.kind == MediaKind::Video
             && let Source::File { path } = &p.source
         {
-            let max_edge = level.max_edge().min(p.width.max(p.height).max(1) as usize);
-            // the poster time in effect (chosen or default, inside the trim, from the stored duration),
-            // the same one the video commands report
-            // (a clip catalogued with no length (older catalogs) and no chosen frame: the decoder's own default, from the
-            // length it reads from the file. That is the frame [`pixels_key`] stands for with its bare key: a stored
-            // zero would decode frame 0 under a key that cached the 10 % one)
-            let time = p.video.as_ref().and_then(|v| {
-                let unmeasured = !(v.duration.is_finite() && v.duration > 0.0);
-                if unmeasured && v.poster_time.is_none() {
-                    None
-                } else {
-                    Some(lcc_video::poster_time(v.duration, v.trim_in, v.trim_out, v.poster_time))
+            // a clip that is not there shows its smart preview or synced thumbnail as its poster, as a still does
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(sp) = self.offline_fallback(p, path) {
+                if self.availability.is_offline(path) && self.availability.exists(&sp.path.to_string_lossy()) == Some(true) {
+                    return SourceRef::Smart { proxy: sp, max_edge: self.phone_thumbs.then_some(level.max_edge()) };
                 }
-            });
-            return SourceRef::Video { path: path.clone(), time, max_edge };
+                let mut r = Self::video_ref(p, path, level);
+                if let SourceRef::Video { fallback, fallback_fit, .. } = &mut r {
+                    *fallback = Some(sp);
+                    *fallback_fit = self.phone_thumbs;
+                }
+                return r;
+            }
+            return Self::video_ref(p, path, level);
         }
         // a thumbnail of a photo whose preview or full source is decoded (the one in the loupe) is
         // cut from it; not with a denoised picture, which the thumbnail would lose
@@ -1939,6 +1961,22 @@ impl MediaCache {
             return r;
         }
         self.origin_ref(p, max_edge)
+    }
+
+    /// Clip `p`'s poster frame from its file (`path`) alone, with nothing to stand in for it: what a proxy of the clip
+    /// is built from (never from another proxy).
+    pub(crate) fn video_ref(p: &Photo, path: &str, level: SourceLevel) -> SourceRef {
+        let max_edge = level.max_edge().min(p.width.max(p.height).max(1) as usize);
+        // the poster time in effect (chosen or default, inside the trim, from the stored duration),
+        // the same one the video commands report
+        // (a clip catalogued with no length (older catalogs) and no chosen frame: the decoder's own default, from the
+        // length it reads from the file. That is the frame [`pixels_key`] stands for with its bare key: a stored
+        // zero would decode frame 0 under a key that cached the 10 % one)
+        let time = p.video.as_ref().and_then(|v| {
+            let unmeasured = !(v.duration.is_finite() && v.duration > 0.0);
+            if unmeasured && v.poster_time.is_none() { None } else { Some(lcc_video::poster_time(v.duration, v.trim_in, v.trim_out, v.poster_time)) }
+        });
+        SourceRef::Video { path: path.to_string(), time, max_edge, fallback: None, fallback_fit: false }
     }
 
     /// Where photo `p`'s stand-in for an original that is not there is looked for: its smart preview, or the thumbnail
@@ -3899,11 +3937,22 @@ fn thumb_prefix(content_key: &str, settings_hash: u64, bucket: usize, version: u
 
 /// The maker of a grid thumbnail's key: `terms` taken at source `level` ([`KeyTerms::at`]), for `bucket` and the renderer
 /// `version`. The one place a thumbnail's key is put together ([`Session::thumb_job`], [`KeptThumb`]'s lookups).
-fn thumb_kept(content_key: &str, settings_hash: u64, bucket: usize, version: u64, sensor: u64, terms: KeyTerms, level: SourceLevel) -> KeptKey {
+#[allow(clippy::too_many_arguments)]
+fn thumb_kept(
+    content_key: &str,
+    settings_hash: u64,
+    bucket: usize,
+    version: u64,
+    sensor: u64,
+    terms: KeyTerms,
+    level: SourceLevel,
+    clip: bool,
+) -> KeptKey {
     KeptKey {
         prefix: thumb_prefix(content_key, settings_hash, bucket, version, crate::camera_profiles::cache_key(), sensor),
         terms,
-        level: Some(level),
+        // (a clip keeps every term: its stand-in's at the thumbnail level too)
+        level: (!clip).then_some(level),
         end: KeptEnd::Thumb(level),
     }
 }
@@ -4056,6 +4105,8 @@ pub struct KeptThumb {
     /// makes every thumbnail key of this photo from, the job's own included ([`KeptKey`], the one maker).
     terms: KeyTerms,
     level: SourceLevel,
+    /// The photo is a video ([`thumb_kept`]).
+    clip: bool,
     /// A thumbnail of this look stored at a larger size serves this job, fitted down ([`Self::larger_keys`]): a
     /// phone's ([`MediaCache::phone_thumbs`]). A computer renders each size.
     serve_larger: bool,
@@ -4123,7 +4174,7 @@ impl KeptThumb {
 
     /// The maker of this photo's thumbnail key at `bucket`, as the renderer of `version` made it ([`thumb_kept`]).
     fn kept_at(&self, bucket: usize, version: u64) -> KeptKey {
-        thumb_kept(&self.content_key, self.settings_hash, bucket, version, self.sensor, self.terms, self.level)
+        thumb_kept(&self.content_key, self.settings_hash, bucket, version, self.sensor, self.terms, self.level, self.clip)
     }
 
     /// The keys a thumbnail of this photo at `bucket` made by the renderer of `version` may be under, the most likely
@@ -4456,12 +4507,15 @@ impl crate::Session {
         // (a view's slot follows every term its kept picture is keyed by ([`Session::view_terms`]): what stands in for the
         // photo is one of them, and a loupe small enough to read the thumbnail level is drawn from the better file once
         // it is there. A grid thumbnail's does not: its picture is kept under the terms of its level)
-        let slot_terms = if thumb_bucket.is_some() { terms.at(level) } else { terms };
-        let terms = terms.at(level);
+        // (a clip's poster is kept apart from the picture of its stand-in at every level, and asked for again when its
+        // file arrives: a grid thumbnail's would otherwise be kept as the clip's own)
+        let clip = p.kind == MediaKind::Video;
+        let slot_terms = if thumb_bucket.is_some() && !clip { terms.at(level) } else { terms };
+        let terms = if clip { terms } else { terms.at(level) };
         let key = memory_key(settings_hash, max_w, max_h, apply_crop, level, id, content, slot_terms);
         let version = self.media.thumb_version;
         let sensor = sensor_key(&p);
-        let cache_kept = thumb_bucket.map(|b| thumb_kept(&content_key, settings_hash, b, version, sensor, terms, level));
+        let cache_kept = thumb_bucket.map(|b| thumb_kept(&content_key, settings_hash, b, version, sensor, terms, level, clip));
         let cache = cache_kept.map(|k| JobCache::new(self.media.rendered.clone(), k).with_learning(learning));
         // a thumbnail of the photo's own settings is its latest grid picture too, and the one its cell
         // keeps showing while the original is missing
@@ -4477,6 +4531,7 @@ impl crate::Session {
             sensor,
             terms,
             level,
+            clip,
             serve_larger: self.media.phone_thumbs,
             import_look: crate::import::has_import_look(&p),
             edited: p.edited.clone(),
@@ -4596,8 +4651,9 @@ impl crate::Session {
         let level = SourceLevel::Thumb;
         let source = self.media.source_ref(&p, level);
         let (terms, learning) = self.media.key_terms_and_learning(&p, settings);
-        let terms = terms.at(level);
-        let ck = Self::variant_kept(&p, settings, edge, terms, Some(level));
+        let at = (p.kind != MediaKind::Video).then_some(level);
+        let terms = at.map_or(terms, |l| terms.at(l));
+        let ck = Self::variant_kept(&p, settings, edge, terms, at);
         Some(RenderJob {
             drawn_view_cache: false,
             on_screen: false,
@@ -8312,6 +8368,7 @@ mod tests {
             sensor: 3,
             terms: KeyTerms { denoise: 9, ..Default::default() },
             level: SourceLevel::Thumb,
+            clip: false,
             serve_larger: false,
             import_look: false,
             edited: None,

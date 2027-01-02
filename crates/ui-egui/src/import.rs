@@ -536,6 +536,8 @@ pub struct ImportTask {
     pub rename_next: Option<u32>,
     /// Brought back from Recently Deleted (`onDeleted: restore`).
     pub restored: usize,
+    /// Photos that waited for their original and took an imported file as it.
+    pub originals: usize,
     pub duplicates: usize,
     /// The library photos the skipped duplicates match (shown when nothing new was added).
     existing: Vec<u64>,
@@ -1585,6 +1587,7 @@ fn commit_batch(app: &mut LccApp, task: &mut ImportTask, prepared: lcc_engine::i
                 task.rename_next = task.rename_next.max(Some(next));
             }
             task.restored += len("restored");
+            task.originals += len("originals");
             task.duplicates += len("duplicates");
             task.existing.extend(v.field("duplicates").as_array().into_iter().flatten().filter_map(|d| d.field("existing").as_u64()));
             if task.reviewed {
@@ -1608,9 +1611,12 @@ fn commit_batch(app: &mut LccApp, task: &mut ImportTask, prepared: lcc_engine::i
             for k in v.field("kept").as_array().into_iter().flatten() {
                 log::warn!("import: kept {}: {}", k["path"].as_str().unwrap_or(""), k["reason"].as_str().unwrap_or(""));
             }
-            task.ids.extend(["imported", "restored"].iter().flat_map(|k| v.field(k).as_array().into_iter().flatten().filter_map(Value::as_u64)));
+            task.ids.extend(
+                ["imported", "restored", "originals"].iter().flat_map(|k| v.field(k).as_array().into_iter().flatten().filter_map(Value::as_u64)),
+            );
             if task.first.is_none() {
-                task.first = ["imported", "restored"].iter().find_map(|k| v.field(k).as_array().and_then(|a| a.first()).and_then(Value::as_u64));
+                task.first =
+                    ["imported", "restored", "originals"].iter().find_map(|k| v.field(k).as_array().and_then(|a| a.first()).and_then(Value::as_u64));
             }
         }
         Err(e) => {
@@ -1722,7 +1728,9 @@ fn finish(app: &mut LccApp, ctx: &egui::Context, task: ImportTask) {
     }
     let steps = app.session.undo.len().saturating_sub(task.undo0);
     let plural = |n: usize| if n == 1 { "" } else { "s" };
-    let label = if task.imported == 0 && task.restored > 0 {
+    let label = if task.imported == 0 && task.originals > 0 {
+        crate::i18n::tr_format!("Add {} Original{}", task.originals, plural(task.originals))
+    } else if task.imported == 0 && task.restored > 0 {
         crate::i18n::tr_format!("Restore {} Photo{}", task.restored, plural(task.restored))
     } else if task.restored > 0 {
         crate::i18n::tr_format!("Add {} Photo{}, restore {}", task.imported, plural(task.imported), task.restored)
@@ -1796,6 +1804,7 @@ fn finish(app: &mut LccApp, ctx: &egui::Context, task: ImportTask) {
     // easy to miss, and the side panel that lists it starts collapsed)
     if task.imported == 0
         && task.restored == 0
+        && task.originals == 0
         && task.failed == 0
         && interrupted.is_empty()
         && task.warnings.is_empty()
@@ -1806,6 +1815,8 @@ fn finish(app: &mut LccApp, ctx: &egui::Context, task: ImportTask) {
     }
     let mut msg = if task.cancelled {
         crate::i18n::tr_format!("Import cancelled · {} photo{} added", task.imported, plural(task.imported))
+    } else if task.imported == 0 && task.originals > 0 {
+        crate::i18n::tr_format!("Added the original to {} photo{}", task.originals, plural(task.originals))
     } else if task.imported == 0 && task.restored > 0 {
         crate::i18n::tr_format!("Restored {} photo{} from Recently Deleted", task.restored, plural(task.restored))
     } else {
@@ -1813,6 +1824,9 @@ fn finish(app: &mut LccApp, ctx: &egui::Context, task: ImportTask) {
     };
     if task.restored > 0 && (task.imported > 0 || task.cancelled) {
         msg.push_str(&crate::i18n::tr_format!(" · {} restored from Recently Deleted", task.restored));
+    }
+    if task.originals > 0 && (task.imported > 0 || task.cancelled) {
+        msg.push_str(&crate::i18n::tr_format!(" · {} original{} added to photos already here", task.originals, plural(task.originals)));
     }
     if task.params.field("mode") == "move" {
         msg.push_str(&crate::i18n::tr_format!(" · {} moved", task.moved));

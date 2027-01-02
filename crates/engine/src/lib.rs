@@ -1461,6 +1461,34 @@ impl Session {
         false
     }
 
+    /// The web build has no device sync, so no photo's original is on another device and no picture is on its way.
+    #[cfg(target_arch = "wasm32")]
+    pub fn original_elsewhere(&self, _: PhotoId) -> bool {
+        false
+    }
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn awaits_original(&self, _: PhotoId) -> bool {
+        false
+    }
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn sync_read_for_import(&mut self) {}
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn waiting_for_original(&self) -> import::Waiting {
+        Default::default()
+    }
+    #[cfg(target_arch = "wasm32")]
+    pub fn sync_picture_coming(&self, _: PhotoId) -> bool {
+        false
+    }
+    #[cfg(target_arch = "wasm32")]
+    pub fn sync_in_group(&self) -> bool {
+        false
+    }
+    #[cfg(target_arch = "wasm32")]
+    pub fn original_offline(&self, id: PhotoId) -> bool {
+        matches!(self.catalog.photo(id).map(|p| &p.source), Some(lcc_catalog::Source::File { path }) if self.media.availability.is_offline(path))
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn closed_for_restore(&self, id: &str) -> EngineError {
         // (closed by an internal error, not by a restore: its own words, and a typed error)
@@ -3119,8 +3147,7 @@ impl Session {
             }
             if self.source == LibrarySource::Missing {
                 // only the photos the query kept (library photos, not Local browse records) are checked
-                let (cat, avail) = (&self.catalog, &self.media.availability);
-                visible.retain(|id| cmd::missing::is_missing(cat, avail, *id));
+                visible.retain(|id| cmd::missing::is_missing(self, *id));
             }
             if self.filter.semantic.is_some() && !self.filter.only.is_empty() && (union || self.source != LibrarySource::RecentlyAdded) {
                 // Under the default sort (CaptureDate) a semantic search shows the closest matches first
@@ -3209,9 +3236,8 @@ impl Session {
         let base = Filter { person: None, people: Vec::new(), ..self.filter.clone() };
         let mut f = self.shown_filter(&base);
         if self.source == LibrarySource::Missing && self.union().is_none() {
-            let (cat, avail) = (&self.catalog, &self.media.availability);
-            let mut ids = cat.query(&f, &lcc_catalog::Sort::default());
-            ids.retain(|id| cmd::missing::is_missing(cat, avail, *id));
+            let mut ids = self.catalog.query(&f, &lcc_catalog::Sort::default());
+            ids.retain(|id| cmd::missing::is_missing(self, *id));
             f.only_none = ids.is_empty();
             f.only = ids;
         }
@@ -4164,6 +4190,9 @@ mod tests_video_outputs;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests_video_posters;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests_video_stand_in;
 #[cfg(test)]
 mod tests_view_undo;
 #[cfg(test)]

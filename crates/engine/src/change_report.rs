@@ -5,8 +5,8 @@
 //! [`Session::execute`] fills [`Session::last_change`] after a command that changed something:
 //! the ops it logged (ratings, flags, labels, develop settings, metadata…) say which photos and
 //! what kind of change, and a live edit inside an interaction (a slider being dragged, a dial
-//! turning) counts its photos too. Background work (the `*.pump` commands, imports) never
-//! reports: the overlay is for what the user just did.
+//! turning) counts its photos too. Background work (the `*.pump` commands, imports, device
+//! sync's tick) never reports: the overlay is for what the user just did.
 
 use std::collections::BTreeSet;
 
@@ -51,11 +51,14 @@ pub struct ChangeReport {
     pub live: bool,
 }
 
-/// Commands that run by themselves (background workers, imports) and never report.
+/// Commands that run by themselves (background workers, imports, device sync's tick) and never report.
 pub fn is_background(command: &str) -> bool {
     command.ends_with(".pump")
         || command.ends_with("Pump")
-        || matches!(command, "library.import" | "library.autoImportScan" | "photo.reload" | "develop.beginInteraction" | "develop.cancelInteraction")
+        || matches!(
+            command,
+            "library.import" | "library.autoImportScan" | "photo.reload" | "develop.beginInteraction" | "develop.cancelInteraction" | "sync.tick"
+        )
 }
 
 /// The photos an op changes in a way the user sees (not history bookkeeping or background

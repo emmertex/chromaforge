@@ -18,6 +18,11 @@ pub use player::Player;
 
 pub const UNAVAILABLE: &str = "video playback isn't available in this build";
 
+/// What playback, trim, the poster frame and Capture Frame answer for a synced clip whose file was never sent here.
+pub const NOT_ON_DEVICE: &str = "This video isn't on this device";
+/// And for a clip of this device's own whose file is gone or on a drive that is away.
+pub const FILE_GONE: &str = "File not found";
+
 /// Linear-light sRGB-primaries RGB frame.
 pub type FrameImage = lcc_raster::Rgb32f;
 

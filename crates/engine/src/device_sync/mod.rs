@@ -43,6 +43,8 @@ mod tests_log;
 #[cfg(test)]
 mod tests_opening;
 #[cfg(test)]
+mod tests_original;
+#[cfg(test)]
 mod tests_own_values;
 #[cfg(test)]
 mod tests_pace;
@@ -321,6 +323,9 @@ pub(crate) struct Lib {
     /// fetched ahead of the rest ([`Session::sync_open`]). Memory only; a photo leaves it once the
     /// preview (or better) is held.
     pub opened: Vec<String>,
+    /// Photos sync listed here that an import gave their original → what was held before, for an undo of the import.
+    /// Memory only, as the undo steps are.
+    pub imported: HashMap<PhotoId, Depth>,
     /// The devices of the group that were reachable at the last tick.
     pub online: Vec<String>,
     /// Files a device said it doesn't have (not asked again for a while).
@@ -440,6 +445,7 @@ impl Lib {
             base: HashMap::new(),
             wanting: BTreeSet::new(),
             opened: Vec::new(),
+            imported: HashMap::new(),
             online: Vec::new(),
             missing: HashMap::new(),
             dirty: false,
@@ -621,6 +627,89 @@ impl Session {
         let lib = self.device_sync.lib.as_ref()?;
         let key = lib.ids.get(&id)?;
         lib.replica.photos.get(key).map(|e| e.have)
+    }
+
+    /// Whether photo `id` is one device sync listed here whose original this device was never sent: a photo of the
+    /// group this device is in, held at less than [`Depth::Full`], whose file is still where sync lists photos
+    /// (`<library>/Synced/`). Its file not being there is no file gone missing: it is not marked, counted or searched
+    /// for. A photo whose file was put somewhere else (located, restored, an Immich original fetched) has one to lose.
+    /// Cheap (map lookups): every grid cell asks.
+    pub fn original_elsewhere(&self, id: PhotoId) -> bool {
+        self.listed_without_original(id).is_some() || self.sync_not_read_yet(id)
+    }
+
+    /// Whether what sync knows of photo `id`, listed where sync lists photos, is still being read ([`opening`]):
+    /// nothing is said to be missing or unreadable before that is known.
+    fn sync_not_read_yet(&self, id: PhotoId) -> bool {
+        self.device_sync.opening.as_ref().is_some_and(|o| self.catalog.photo(id).is_some_and(|p| listed_by_sync(p, &o.dir)))
+    }
+
+    /// Whether nothing of photo `id` ([`Session::original_elsewhere`]) has come yet and something still will: this
+    /// device takes at least its thumbnail, and another device of the group that shares it hasn't said it lacks it.
+    /// Its cell with no picture is then still loading, not unreadable.
+    pub fn sync_picture_coming(&self, id: PhotoId) -> bool {
+        if self.sync_not_read_yet(id) {
+            return true;
+        }
+        let Some((lib, key, Depth::None)) = self.listed_without_original(id) else { return false };
+        let replica = &lib.replica;
+        let Some(group) = &replica.group else { return false };
+        lib.depth_wanted(key) >= Depth::Thumb
+            && replica.collections_of(key).filter(|c| !c.is_immich() && !c.gone()).any(|c| {
+                group.members().any(|(peer, _)| {
+                    *peer != replica.device && c.take_of(peer) != Take::None && !lib.missing.contains_key(&(peer.clone(), key.clone()))
+                })
+            })
+    }
+
+    /// Whether photo `id`'s original should be here and was found not to be: what "File not found" marks say.
+    /// (The availability's cached answer, checked off the UI thread.)
+    pub fn original_offline(&self, id: PhotoId) -> bool {
+        !self.original_elsewhere(id)
+            && matches!(self.catalog.photo(id).map(|p| &p.source), Some(lcc_catalog::Source::File { path }) if self.media.availability.is_offline(path))
+    }
+
+    /// The replica, key and depth held of a photo that is [`Session::original_elsewhere`].
+    fn listed_without_original(&self, id: PhotoId) -> Option<(&Lib, &String, Depth)> {
+        let lib = self.device_sync.lib.as_ref()?;
+        let replica = &lib.replica;
+        replica.group.as_ref().filter(|g| g.has(&replica.device))?;
+        let photo = self.catalog.photo(id)?;
+        if !listed_by_sync(photo, &lib.dir) {
+            return None;
+        }
+        // (a virtual copy has its original's key)
+        let key = lib.ids.get(&photo.copy_of.unwrap_or(id))?;
+        let have = replica.photos.get(key)?.have;
+        (have < Depth::Full).then_some((lib, key, have))
+    }
+
+    /// Whether photo `id` waits for its original, so importing that gives the photo its file: [`Session::original_elsewhere`]
+    /// as far as sync has been read (nothing is given a file on a guess), and the file is known not to be there.
+    pub(crate) fn awaits_original(&self, id: PhotoId) -> bool {
+        self.listed_without_original(id).is_some() && self.catalog.photo(id).is_some_and(|p| crate::import::may_take_original(p))
+    }
+
+    /// The photos that are [`Session::original_elsewhere`], for an import's threads: these look for the files themselves
+    /// ([`crate::import::may_take_original`]). Goes through the photos sync knows only, once it has been read.
+    pub(crate) fn waiting_for_original(&self) -> crate::import::Waiting {
+        let waits = |id: &PhotoId| self.original_elsewhere(*id);
+        let ids: HashSet<PhotoId> = if self.device_sync.opening.is_some() {
+            self.catalog.photos().map(|p| p.id).filter(waits).collect()
+        } else {
+            self.device_sync.lib.iter().flat_map(|l| l.ids.keys().copied()).filter(waits).collect()
+        };
+        ids.into()
+    }
+
+    /// Before files are imported: what sync knows of the catalogue's photos is read, as for a command of sync's own.
+    pub(crate) fn sync_read_for_import(&mut self) {
+        ensure_lib(self);
+    }
+
+    /// Whether this catalogue syncs with a group: only then can a photo's original be elsewhere.
+    pub fn sync_in_group(&self) -> bool {
+        self.device_sync.lib.as_ref().is_some_and(|l| l.replica.group.as_ref().is_some_and(|g| g.has(&l.replica.device)))
     }
 
     /// Whether photo `id` holds only a thumbnail from another device ([`Session::sync_holds`]).
@@ -1080,6 +1169,11 @@ pub(crate) fn rename(s: &mut Session, name: &str) -> Result<Value> {
 }
 
 // ── the open catalogue ─────────────────────────────────────────────────────────────────────
+
+/// Whether the file of `p` is where `catalog::synced_path` lists photos, in the library at `dir`.
+fn listed_by_sync(p: &lcc_catalog::Photo, dir: &Path) -> bool {
+    matches!(&p.source, lcc_catalog::Source::File { path } if Path::new(path).strip_prefix(dir).is_ok_and(|p| p.starts_with("Synced")))
+}
 
 /// The open catalogue, if it is a folder on disk.
 fn library_dir(s: &Session) -> Option<PathBuf> {

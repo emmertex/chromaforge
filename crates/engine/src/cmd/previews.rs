@@ -1228,7 +1228,12 @@ fn smart(s: &mut Session, p: &Value) -> Result<Value> {
             continue;
         }
         let path = crate::smart::sharded_file_path(&dir, &ph);
-        let source = (!discard).then(|| s.media.source_ref(&ph, crate::media::SourceLevel::Preview));
+        let level = crate::media::SourceLevel::Preview;
+        let source = (!discard).then(|| match &ph.source {
+            // (a video's from its file alone: the thumbnail standing in for it would pass for its smart preview)
+            lcc_catalog::Source::File { path } if ph.kind == lcc_catalog::MediaKind::Video => crate::media::MediaCache::video_ref(&ph, path, level),
+            _ => s.media.source_ref(&ph, level),
+        });
         jobs.push((id, path, source, proxy_look(&ph), proxy_headroom(&ph)));
     }
     let custom = s.smart_previews_dir.is_some();

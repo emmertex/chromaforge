@@ -6715,6 +6715,7 @@
   "This version has no AI features to download.": "Tato verze nemá žádné funkce AI ke stažení.",
   "This version is already on Immich. Immich can't replace a file, so the new save is uploaded as a new asset on top of the stack.": "Tato verze už v Immich je. Immich neumí nahradit soubor, takže nové uložení se nahraje jako nová položka navrch sady.",
   "This version writes lossless WebP only: lossy WebP is in the desktop app": "Tato verze zapisuje jen bezeztrátový WebP: ztrátový WebP je v desktopové aplikaci",
+  "This video isn't on this device": "Toto video není v tomto zařízení",
   "This window can't clear a scope like this one": "Toto okno nemůže vymazat takový rozsah",
   "This {app} can't install it: open {app}.lplug4 from the {app} download to install it in Logi Options+.": "Tato instalace {app} jej nemůže nainstalovat: otevřete {app}.lplug4 ze staženého balíku {app} a nainstalujte jej do Logi Options+.",
   "Three with Caption": "Tři s popiskem",

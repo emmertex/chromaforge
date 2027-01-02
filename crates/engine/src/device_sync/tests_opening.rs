@@ -68,16 +68,23 @@ fn a_photo_changed_while_the_app_was_closed_is_found_by_the_reading() {
 }
 
 #[test]
-fn the_status_says_that_the_replica_is_read() {
-    let dir = lcc_testkit::TempDir::new("lcc-engine-opening-status");
-    let (mut a, ap, mut b, bp, _ia, _key, _ib) = shared_n(&dir, "thumbnails", 3);
+fn nothing_is_said_to_be_missing_while_the_replica_is_read() {
+    let dir = lcc_testkit::TempDir::new("lcc-engine-opening-missing");
+    let (mut a, ap, mut b, bp, _ia, _key, ib) = shared_n(&dir, "thumbnails", 3);
     swap(&mut a, &ap, &mut b, &bp);
+    assert!(b.original_elsewhere(ib));
     reopen(&mut b);
+    assert!(b.original_elsewhere(ib) && b.sync_picture_coming(ib));
     let status = b.execute("sync.status", &json!({})).unwrap();
     assert_eq!(status["catalogue"]["opening"], true, "{status}");
     opened(&mut b);
+    assert!(b.original_elsewhere(ib));
     let status = b.execute("sync.status", &json!({})).unwrap();
     assert!(status["catalogue"].get("opening").is_none() && !status["catalogue"]["group"].is_null(), "{status}");
+    // a photo of the device's own is no photo of sync's, being read or not
+    let own = a.device_sync.lib.as_ref().unwrap().ids.keys().next().copied().unwrap();
+    reopen(&mut a);
+    assert!(!a.original_elsewhere(own) && !a.sync_picture_coming(own));
 }
 
 #[test]

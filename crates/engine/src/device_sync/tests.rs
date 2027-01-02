@@ -1908,6 +1908,28 @@ fn a_torn_catalogs_replica_is_neither_saved_nor_kept() {
     assert_eq!(saved(), before, "nor when another library is opened after it");
 }
 
+/// What the sync's own tick takes from another device is not something the user just did: it makes no change report
+/// (the on-screen overlay would pop up for every batch).
+#[test]
+fn a_tick_that_applies_another_devices_batch_reports_no_change() {
+    let dir = lcc_testkit::TempDir::new("lcc-engine-sync-osd");
+    let (mut a, ap, mut b, _bp, ia, _key, ib) = shared_at(&dir, "thumbnails");
+    b.device_sync.port = Some(35_000 + (std::process::id() % 2000) as u16);
+    b.execute("sync.find", &json!({"on": true})).unwrap();
+    a.execute("photo.rate", &json!({"ids": [ia], "rating": 3})).unwrap();
+    let mut la = a.device_sync.lib.take().unwrap();
+    assert!(super::catalog::scan(&a, &mut la));
+    super::touched(&mut la);
+    let (batch, _) = super::catalog::prepare(&a, &la, &b.device_sync.lib.as_ref().unwrap().replica.device);
+    let (reply, taken) = std::sync::mpsc::channel();
+    b.device_sync.hub.as_ref().unwrap().ask(super::Job::Apply { peer: ap, batch: Box::new(batch), reply });
+    b.last_change = None;
+    b.execute("sync.tick", &json!({})).unwrap();
+    assert_eq!(taken.try_recv(), Ok(Ok(())));
+    assert_eq!(b.catalog.photo(ib).unwrap().rating, 3, "the tick applied it");
+    assert_eq!(b.last_change, None);
+}
+
 /// While the replica of a large library is read (`super::opening`) the tick takes nothing in and starts nothing; when
 /// the reading breaks off it is done again.
 #[test]

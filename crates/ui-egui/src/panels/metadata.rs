@@ -817,9 +817,10 @@ fn extras(app: &mut LccApp, ui: &mut egui::Ui, p: &Photo) {
     if let Some(score) = p.analysis.and_then(|a| a.ai_aesthetic) {
         ui.label(egui::RichText::new(crate::i18n::tr_format!("AI aesthetic {:.1} / 10", score)).color(t.text_dim));
     }
-    if let lcc_catalog::Source::File { path } = &p.source {
+    if let lcc_catalog::Source::File { .. } = &p.source {
         let avail = &app.session.media.availability;
-        let online = !avail.is_offline(path);
+        // (an original that was never sent here is not offline)
+        let online = !app.session.original_offline(p.id);
         let smart = app.session.media.smart_dir.as_ref().is_some_and(|d| {
             let shard = lcc_engine::smart::sharded_file_path(d, p);
             let legacy = d.join(lcc_engine::smart::file_name(p));
@@ -862,6 +863,10 @@ struct RecipeCache {
 
 fn load_recipe(app: &mut LccApp, id: PhotoId) -> RecipeCache {
     let empty = RecipeCache { id: id.0, text: String::new(), lines: Vec::new() };
+    // a clip that is elsewhere has nothing to read: asking would leave its missing path in the status line
+    if app.session.video_not_here(id) {
+        return empty;
+    }
     let Ok(v) = app.run("photo.fujiRecipe", json!({"id": id.0})) else { return empty };
     if v.get("present").and_then(|p| p.as_bool()) != Some(true) {
         return empty;

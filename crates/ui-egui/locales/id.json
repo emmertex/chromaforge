@@ -6715,6 +6715,7 @@
   "This version has no AI features to download.": "Versi ini tidak memiliki fitur AI untuk diunduh.",
   "This version is already on Immich. Immich can't replace a file, so the new save is uploaded as a new asset on top of the stack.": "Versi ini sudah ada di Immich. Immich tidak dapat mengganti file, sehingga simpanan baru diunggah sebagai aset baru di atas tumpukan.",
   "This version writes lossless WebP only: lossy WebP is in the desktop app": "Versi ini hanya menulis WebP lossless: WebP lossy ada di aplikasi desktop",
+  "This video isn't on this device": "Video ini tidak ada di perangkat ini",
   "This window can't clear a scope like this one": "Jendela ini tidak dapat menghapus cakupan seperti ini",
   "This {app} can't install it: open {app}.lplug4 from the {app} download to install it in Logi Options+.": "{app} ini tidak dapat menginstalnya: buka {app}.lplug4 dari unduhan {app} untuk menginstalnya di Logi Options+.",
   "Three with Caption": "Tiga dengan keterangan",

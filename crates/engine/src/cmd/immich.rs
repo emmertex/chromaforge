@@ -1245,7 +1245,7 @@ pub(crate) fn merge_into_link_only(s: &mut Session, ids: &[PhotoId]) -> Vec<(Pho
 }
 
 /// A link-only photo's original arrived: point the photo at it.
-fn adopt_original(s: &mut Session, id: PhotoId, account: &str, path: &Path) -> Result<()> {
+pub(crate) fn adopt_original(s: &mut Session, id: PhotoId, account: &str, path: &Path) -> Result<()> {
     let abs = path.to_string_lossy().to_string();
     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| abs.clone());
     let format = path.extension().map(|e| e.to_string_lossy().to_uppercase());

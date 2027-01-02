@@ -41,14 +41,32 @@ pub fn missing(s: &Session) -> Vec<(PhotoId, String)> {
     if cfg!(target_arch = "wasm32") {
         return Vec::new();
     }
-    missing_with(&s.catalog, |f| Path::new(f).exists())
+    let mut out = missing_with(&s.catalog, |f| Path::new(f).exists());
+    out.retain(|(id, _)| !s.original_elsewhere(*id));
+    out
+}
+
+/// The files the Missing Photos count checks: [`candidates`] without the photos whose original was never sent here
+/// ([`Session::original_elsewhere`]).
+pub fn counted_files(s: &Session) -> Vec<String> {
+    s.catalog.photos().filter(|p| !s.original_elsewhere(p.id)).filter_map(|p| checked_path(p).map(str::to_string)).collect()
+}
+
+/// The photos a search for missing files is about: [`find_candidates`] without those whose original was never sent
+/// here.
+pub fn sought(s: &Session) -> Vec<FindCandidate> {
+    let mut out = find_candidates(&s.catalog);
+    out.retain(|c| !s.original_elsewhere(c.id));
+    out
 }
 
 /// Whether photo `id` is in scope and its file is gone (the Missing Photos view checks only
 /// the photos its query already narrowed to). In the app `avail` answers from its cache (files
 /// not checked yet count as present until the background check finds them gone).
-pub fn is_missing(cat: &Catalog, avail: &crate::availability::Availability, id: PhotoId) -> bool {
-    !cfg!(target_arch = "wasm32") && cat.photo(id).and_then(|p| checked_path(p)).is_some_and(|f| avail.is_offline(f))
+pub fn is_missing(s: &Session, id: PhotoId) -> bool {
+    !cfg!(target_arch = "wasm32")
+        && !s.original_elsewhere(id)
+        && s.catalog.photo(id).and_then(|p| checked_path(p)).is_some_and(|f| s.media.availability.is_offline(f))
 }
 
 pub(crate) fn relink_op(id: PhotoId, path: &str) -> Op {
@@ -531,7 +549,7 @@ fn find_missing(s: &mut Session, p: &Value) -> Result<Value> {
         return commit_find(s, FindPlan::from_json(p));
     }
     let folder = str_param(p, "folder").ok_or_else(|| bad(C, "missing `folder`"))?;
-    let plan = plan_find_missing(&find_candidates(&s.catalog), folder).map_err(|e| bad(C, e))?;
+    let plan = plan_find_missing(&sought(s), folder).map_err(|e| bad(C, e))?;
     commit_find(s, plan)
 }
 

@@ -38,6 +38,14 @@ struct Ctx {
 
 fn ctx(s: &mut Session, c: &str) -> Result<Ctx> {
     let id = s.active().ok_or_else(|| bad(c, "no photo selected"))?;
+    // (reading the clip's facts and pausing need no file)
+    #[cfg(not(target_arch = "wasm32"))]
+    if !matches!(c, "video.get" | "video.pause")
+        && adapter::is_video(s, id)
+        && adapter::clip_path(s, id).is_ok_and(|p| matches!(p.try_exists(), Ok(false)))
+    {
+        return Err(EngineError::Other(s.video_absence(id).into()));
+    }
     let meta = adapter::meta(s, id)?;
     let bounds = player::bounds(&meta);
     let fps = player::fps(&meta);

@@ -13,6 +13,34 @@ pub fn is_video(s: &Session, id: PhotoId) -> bool {
     s.catalog.photo(id).is_some_and(|p| p.kind == MediaKind::Video)
 }
 
+impl Session {
+    /// Whether photo `id` is a video whose file is known not to be on this device: its drive is away, or device sync
+    /// brought less than the original. Cheap (cached answers): for every frame.
+    pub fn video_not_here(&self, id: PhotoId) -> bool {
+        let Some(p) = self.catalog.photo(id).filter(|p| p.kind == MediaKind::Video) else { return false };
+        let Source::File { path } = &p.source else { return false };
+        self.video_awaiting_thumbnail(id) || self.media.availability.is_offline(path)
+    }
+
+    /// What to say of a video that is not here ([`Session::video_not_here`]): one device sync never brought is on
+    /// another device, any other one's file is gone or its drive is away.
+    pub fn video_absence(&self, id: PhotoId) -> &'static str {
+        if self.original_elsewhere(id) { super::NOT_ON_DEVICE } else { super::FILE_GONE }
+    }
+
+    /// Whether photo `id` is a synced video of which nothing has arrived yet, not even its thumbnail.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn video_awaiting_thumbnail(&self, id: PhotoId) -> bool {
+        is_video(self, id) && self.sync_holds(id) == Some(lcc_sync::pill::Depth::None)
+    }
+
+    /// (The web app has no device sync.)
+    #[cfg(target_arch = "wasm32")]
+    pub fn video_awaiting_thumbnail(&self, _: PhotoId) -> bool {
+        false
+    }
+}
+
 pub fn backend(s: &Session) -> Result<std::sync::Arc<dyn VideoBackend>> {
     s.video.backend.clone().ok_or_else(|| EngineError::Other(UNAVAILABLE.into()))
 }
