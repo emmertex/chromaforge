@@ -84,6 +84,7 @@ pub mod right;
 pub mod rules_editor;
 pub mod rules_move;
 pub mod second;
+pub mod second_palette;
 pub mod settings;
 pub mod settings_cards;
 pub mod settings_develop;

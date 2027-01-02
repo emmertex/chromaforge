@@ -666,6 +666,8 @@ mod tests_scroll;
 #[cfg(test)]
 mod tests_second_menu;
 #[cfg(test)]
+mod tests_second_palette;
+#[cfg(test)]
 mod tests_second_swap;
 #[cfg(test)]
 mod tests_section_keys;
@@ -992,6 +994,8 @@ pub struct Services {
     /// Changes the window's screen mode in place (macOS). `None`: the screen modes and Full Screen Preview use the
     /// system's full screen.
     pub window_modes: Option<Box<dyn screen_modes::WindowModes>>,
+    /// Keeps the Secondary Display's window a palette of the main one (macOS). `None`: it is a plain window.
+    pub second_palette: Option<Box<dyn panels::second_palette::Palette>>,
     /// Save dialog for an exported `.lcpreset` file.
     pub save_preset_file: Option<SaveFile>,
     /// Open dialog for a keyword list file (`.txt`, Photo Supreme's `.utf8`; File ▸ Import Keywords…).
@@ -4251,6 +4255,7 @@ impl LccApp {
         } else {
             self.follow_window_fullscreen(ctx);
         }
+        panels::second_palette::follow(self, ctx);
     }
 
     /// A host whose screen modes are the system's full screen: the window follows what they and the preview ask for.
@@ -4450,6 +4455,7 @@ impl LccApp {
         // (on what egui gets: the Modern layout's scroller holds presses back)
         self.touch_cancel.end(raw);
         view_state::mirror_input(self, raw);
+        panels::second_palette::filter(self, raw);
         // (after the mirroring: it asks what is under the pointer, where egui will see it)
         self.popup_shield.filter(raw);
     }

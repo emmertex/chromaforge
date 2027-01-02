@@ -2345,6 +2345,9 @@ pub struct UiState {
     pub fullscreen: bool,
     /// Window ▸ Show Secondary Display.
     pub second_window: bool,
+    /// The Secondary Display fills its display (macOS; kept, and without effect, elsewhere). In files it is its record's
+    /// screen mode ([`crate::window_config`]).
+    pub second_full_screen: bool,
     /// The Classic module on screen, the one before it (⌘⌥↑), and every other module's saved
     /// panel layout (see [`crate::module`]).
     pub module: crate::module::ModuleId,
@@ -3626,6 +3629,7 @@ impl Default for UiState {
             slides: Default::default(),
             web: Default::default(),
             second_window: false,
+            second_full_screen: false,
             module: Default::default(),
             previous_module: None,
             layouts: Default::default(),

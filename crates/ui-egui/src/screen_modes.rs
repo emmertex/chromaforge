@@ -27,6 +27,9 @@ pub enum Plan {
     Preview,
     /// A preview over `Full`: keeps hidden what `Full` hid, wherever the window is.
     PreviewOverFull,
+    /// The Secondary Display filling its own display, below that display's menu bar; the menu bar and Dock are left as
+    /// they are on every display. Never the main window's.
+    Display,
 }
 
 impl Plan {
@@ -35,7 +38,7 @@ impl Plan {
     }
 
     pub fn hides_dock(self) -> bool {
-        self != Plan::Normal
+        !matches!(self, Plan::Normal | Plan::Display)
     }
 }
 

@@ -1118,6 +1118,10 @@ fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::path::Path>
         window_modes: window_modes::Window::main().map(|w| Box::new(w) as Box<dyn lcc_ui_egui::screen_modes::WindowModes>),
         #[cfg(not(target_os = "macos"))]
         window_modes: None,
+        #[cfg(target_os = "macos")]
+        second_palette: window_modes::SecondWindow::of_main().map(|w| Box::new(w) as Box<dyn lcc_ui_egui::panels::second_palette::Palette>),
+        #[cfg(not(target_os = "macos"))]
+        second_palette: None,
         pick_display_profile: picker!(|| {
             let mut d = file_dialog()
                 .set_title(lcc_ui_egui::i18n::tr("Choose Monitor Profile"))

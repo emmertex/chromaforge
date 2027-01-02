@@ -2358,6 +2358,14 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/panels/second_palette.rs::follow::toast_error::<crate::i18n::tr(SAME_DISPLAY).to_string()>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/second_palette.rs::follow::toast_error::{}: {e}",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/panels/settings.rs::general_tab::toast_error::{}: {e}",
    "class": "failure"
   },

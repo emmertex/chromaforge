@@ -207,6 +207,11 @@ pub fn inspect(app: &LccApp, ctx: &egui::Context) -> Value {
     if let (Some(v), Some(host)) = (v.as_object_mut(), &app.services.window_modes) {
         v.insert("hostWindow".into(), host.state());
     }
+    if let (Some(v), Some(host)) = (v.as_object_mut(), &app.services.second_palette)
+        && app.ui.second_window
+    {
+        v.insert("hostSecondWindow".into(), host.state());
+    }
     if let Some(perf) = v.get_mut("perf").and_then(Value::as_object_mut) {
         perf.insert("thumbFirst".into(), serde_json::to_value(app.thumb_first.summary()).unwrap_or_default());
     }

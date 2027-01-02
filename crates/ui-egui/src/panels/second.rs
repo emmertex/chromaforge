@@ -95,8 +95,10 @@ pub struct Host {
     builder: Option<egui::ViewportBuilder>,
     /// Has drawn a frame (built hidden, shown after, so it never flashes empty).
     painted: bool,
+    /// Filled its display while still hidden: its next frame has the old size, so it is shown with the one after.
+    resized: bool,
     /// Then asked to show.
-    shown: bool,
+    pub(crate) shown: bool,
     /// Had keyboard focus at its last frame.
     focused: bool,
     /// Reopened by a restore (launch, catalog switch), not the person: once shown, focus returns to the Primary.
@@ -106,10 +108,39 @@ pub struct Host {
     pub(crate) move_to: Option<crate::window_place::WindowPlace>,
     /// Clock time until which its frame is not taken (just moved).
     hold_until: Option<f64>,
+    /// Its frame is not taken for a moment (just out of full screen), from its next frame on.
+    unseen: bool,
+    unseen_until: Option<f64>,
     /// The grid drawn at its last frame: None while it shows anything but the Grid (the keys read it).
     grid: Option<GridShape>,
     /// A menu was open in this window when this frame began: a click then only closes it.
     menu_was_open: bool,
+    /// As the main window's palette (macOS).
+    pub(crate) palette: super::second_palette::State,
+}
+
+impl Host {
+    /// There is a window, on screen or about to be, and on no way to another place.
+    pub(super) fn placed(&self) -> bool {
+        self.painted && self.move_to.is_none() && self.hold_until.is_none()
+    }
+
+    /// It was put in or out of full screen: where it is seen next is not where the person left it.
+    pub(super) fn reframed(&mut self) {
+        self.watch = second_watch();
+        self.unseen = true;
+        self.resized = !self.shown;
+    }
+
+    /// Asked each frame until the window is shown: whether this is the frame to show it with. Shown sooner, one
+    /// that fills its display would come up small first.
+    pub(crate) fn shows_now(&mut self) -> bool {
+        if !std::mem::replace(&mut self.painted, true) || std::mem::take(&mut self.resized) {
+            return false;
+        }
+        self.shown = true;
+        true
+    }
 }
 
 /// The Secondary Display's grid as drawn: `tiles` photos (the first of the main window's list) in rows of `cols`.
@@ -124,14 +155,18 @@ impl Default for Host {
         Host {
             builder: None,
             painted: false,
+            resized: false,
             shown: false,
             focused: false,
             restored: false,
             watch: second_watch(),
             move_to: None,
             hold_until: None,
+            unseen: false,
+            unseen_until: None,
             grid: None,
             menu_was_open: false,
+            palette: Default::default(),
         }
     }
 }
@@ -156,6 +191,11 @@ pub fn focused(app: &LccApp) -> bool {
 /// Time a window sent to another catalog's place gets to arrive.
 const MOVE_SETTLE_SECONDS: f64 = 1.0;
 
+/// The window's title, in the interface's language.
+pub(super) fn title() -> String {
+    crate::i18n::tr("{app}: Secondary Display").to_string()
+}
+
 pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     if !app.ui.second_window {
         // closed: next one is built from the remembered place
@@ -178,7 +218,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         }
     });
     // only the title follows the interface while open (language's; a changed title moves nothing)
-    builder.title = Some(crate::i18n::tr("{app}: Secondary Display").to_string());
+    builder.title = Some(title());
     let builder = builder.clone();
     ctx.show_viewport_immediate(vid, builder, |ctx, class| {
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(Color32::BLACK)).show(ctx, |ui| body(app, ui));
@@ -198,18 +238,16 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
 fn follow(app: &mut LccApp, ctx: &egui::Context) {
     let host = &mut app.second_host;
     host.focused = ctx.input(|i| i.viewport().focused) == Some(true);
-    if !std::mem::replace(&mut host.painted, true) {
-        // first frame is drawn hidden: shown with the next; frame taken from then on
+    if !host.shown {
+        // first frame is drawn hidden: shown with a later one; frame taken from then on
+        if host.shows_now() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        }
         ctx.request_repaint();
         return;
     }
-    if !std::mem::replace(&mut host.shown, true) {
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-        ctx.request_repaint();
-        return;
-    }
-    if std::mem::take(&mut host.restored) {
-        // shown in the frame before; takes focus as a new window does
+    if std::mem::take(&mut host.restored) && app.services.second_palette.is_none() {
+        // shown in the frame before; takes focus as a new window does (a palette gives it back by itself)
         ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
     }
     let zoom = ctx.zoom_factor();
@@ -226,11 +264,30 @@ fn follow(app: &mut LccApp, ctx: &egui::Context) {
         return;
     }
     host.hold_until = None;
-    let remembered = app.ui.second_display.and_then(|p| p.checked_at_least(crate::window_place::SECOND_MIN_SIZE));
-    app.ui.second_display = host.watch.note(remembered, &seen, now);
-    if let Some(wait) = host.watch.waits(now) {
+    if let Some(wait) = remember(app, &seen, now) {
         ctx.request_repaint_after(wait);
     }
+}
+
+/// The window's frame, as `seen`, is taken for the settings once it has rested: never the one that fills a display. Returns
+/// when to look again.
+fn remember(app: &mut LccApp, seen: &crate::window_place::Seen, now: f64) -> Option<std::time::Duration> {
+    let host = &mut app.second_host;
+    if host.palette.seen.filled {
+        return None;
+    }
+    if std::mem::take(&mut host.unseen) {
+        host.unseen_until = Some(now + MOVE_SETTLE_SECONDS);
+    }
+    if let Some(until) = host.unseen_until {
+        if now < until {
+            return Some(std::time::Duration::from_millis(100));
+        }
+        host.unseen_until = None;
+    }
+    let remembered = app.ui.second_display.and_then(|p| p.checked_at_least(crate::window_place::SECOND_MIN_SIZE));
+    app.ui.second_display = host.watch.note(remembered, seen, now);
+    host.watch.waits(now)
 }
 
 /// The mode switcher's entries: (command, label, mode).
@@ -246,6 +303,9 @@ const MODES: &[(&str, &str, SecondMode)] = &[
 
 pub(crate) fn body(app: &mut LccApp, ui: &mut egui::Ui) {
     // this window's input skips the main window's click-away shield (`popup_guard::Shield`)
+    if std::mem::take(&mut app.second_host.palette.close_menus) {
+        egui::Popup::close_all(ui.ctx());
+    }
     app.second_host.menu_was_open = egui::Popup::is_any_open(ui.ctx());
     let full = ui.available_rect_before_wrap();
     ui.allocate_rect(full, Sense::hover());
@@ -262,6 +322,7 @@ pub(crate) fn body(app: &mut LccApp, ui: &mut egui::Ui) {
     }
     register(ui.ctx(), "view:secondWindow", area);
     view(app, ui, area);
+    app.second_host.palette.menu_open = egui::Popup::is_any_open(ui.ctx());
 }
 
 /// A click that works what is under it: not one that only closes a menu.
@@ -670,6 +731,34 @@ mod tests {
         app.ui.compare = Some((b.0, c.0));
         assert_eq!(shown(&mut app, &ctx, 0.0).photos, vec![b, c]);
         assert_eq!(app.ui.compare, Some((b.0, c.0)));
+    }
+
+    #[test]
+    fn the_frame_that_fills_a_display_is_never_remembered() {
+        use crate::window_place::Seen;
+        let mut app = app();
+        let window = Seen { size: Some([700.0, 500.0]), screen: Some([1920.0, 1080.0]), position: Some([40.0, 60.0]), ..Default::default() };
+        let filled = Seen { size: Some([1920.0, 1080.0]), position: Some([0.0, 0.0]), ..window };
+        let rest = |app: &mut LccApp, seen: &Seen, from: f64| {
+            for i in 0..40 {
+                remember(app, seen, from + f64::from(i) * 0.1);
+            }
+            app.ui.second_display.map(|p| p.size)
+        };
+        assert_eq!(rest(&mut app, &window, 0.0), Some([700.0, 500.0]));
+        app.second_host.palette.seen.filled = true;
+        app.second_host.reframed();
+        assert_eq!(rest(&mut app, &filled, 10.0), Some([700.0, 500.0]));
+        // out of it, still seen at the old frame for a moment
+        app.second_host.palette.seen.filled = false;
+        app.second_host.reframed();
+        for _ in 0..5 {
+            remember(&mut app, &filled, 100.0);
+        }
+        remember(&mut app, &filled, 100.9);
+        assert_eq!(app.ui.second_display.map(|p| p.size), Some([700.0, 500.0]));
+        let moved = Seen { size: Some([800.0, 600.0]), ..window };
+        assert_eq!(rest(&mut app, &moved, 101.1), Some([800.0, 600.0]), "a window again, it is followed again");
     }
 
     /// A GPU-resident render holds a 1 x 1 stand-in texture and carries its real size apart: fitted by that size, so
