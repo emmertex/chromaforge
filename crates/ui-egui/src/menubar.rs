@@ -1276,7 +1276,8 @@ impl Build<'_> {
                     {
                         continue;
                     }
-                    children.extend(self.command(id, params, l));
+                    let own = if path == "Secondary Display" { crate::panels::second_palette::menu_label(self.app, id) } else { None };
+                    children.extend(self.command(id, params, own.or(l)));
                 }
             }
         }
@@ -1441,7 +1442,8 @@ pub fn is_image_file_job(id: &str) -> bool {
 /// Whether a refusal of `id` is shown when it was run from the menu bar, a shortcut or the system's own menu, which
 /// drop the error of most commands.
 pub fn tells_refusal(id: &str) -> bool {
-    is_print_job(id) || is_image_file_job(id)
+    // (the Secondary Display can't be full screen on the main window's display)
+    is_print_job(id) || is_image_file_job(id) || id == "second.fullScreen"
 }
 
 pub fn run_item(app: &mut LccApp, id: &str, params: Value) -> Result<Value, String> {

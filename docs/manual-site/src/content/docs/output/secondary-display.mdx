@@ -9,7 +9,7 @@ import Shot from '../../../components/Shot.astro';
 import NeedsImage from '../../../components/NeedsImage.astro';
 import { Aside } from '@astrojs/starlight/components';
 
-- **Window ▸ Secondary Display ▸ Show Secondary Display** (`Cmd/Ctrl+F11`) opens the Secondary Display, a window with its own render. Drag it to the other display. Where there are no native windows (web), it is a floating panel.
+- **Window ▸ Secondary Display ▸ Show Secondary Display** (on macOS **Show**; `Cmd/Ctrl+F11`) opens the Secondary Display, a window with its own render. Drag it to the other display. Where there are no native windows (web), it is a floating panel.
 - **Window ▸ Secondary Display** (the submenu) picks what it shows; the bar at the top of the window switches too.
 
 | Mode | Shows | Classic keymap |
@@ -38,12 +38,14 @@ The Secondary Display belongs to the main window, as in Lightroom Classic:
 - It stays above the main window, also when both are on one display, and hides when another app is in front.
 - The main window keeps the keyboard: a click in the Secondary Display acts at once, whatever **Click through** says in Settings ▸ Interface, and your shortcuts go on working in the main window. `Esc` closes a menu open in the Secondary Display; other keys go to the main window, so choose from that menu with the pointer.
 - Minimizing the main window hides it. Closing the main window opens Open Catalog and hides it too; **Esc** there brings both back.
-- The command `second.fullScreen` lets it fill its display, below the menu bar. The menu bar and Dock stay as they are on every display. It works only on another display than the main window's, and is remembered with the window. The green button in its title bar zooms it.
+- **Window ▸ Secondary Display ▸ Full Screen** (`Cmd+Shift+F11`, the command `second.fullScreen`) opens it filling its display, below the menu bar; the same again gives it back as a window. The menu bar and Dock stay as they are on every display. It works only on another display than the main window's, and is remembered with the window. The green button in its title bar zooms it.
+
+The submenu has Lightroom Classic's names: **Show**, **Full Screen**, **Grid**, **Loupe – Normal**, **Loupe – Live**, **Loupe – Locked**, **Compare**, **Survey** and **Slideshow**, plus **Filmstrip**. These are not there: its small preview window (the Secondary Display is run from the main window), Show Filter View (it has no filters of its own) and the zoom items (its loupe always shows the whole photo). In **Window ▸ Screen Mode**, Full Screen and Hide Panels is not there: `Cmd+Shift+F` is Advanced Search, and `Shift+Tab` hides the panels.
 
 With several Spaces, two things look odd, as they do in Lightroom Classic: the Secondary Display can flicker once after you switch Spaces, and it can show in a Space the main window isn't in, when you put the main window in another one.
 
 <NeedsImage what="The Secondary Display on another display next to the main window" />
 
 <Aside type="note" title="Modern layout">
-  **☰ ▸ Window ▸ Secondary Display ▸ Show Secondary Display**.
+  **☰ ▸ Window ▸ Secondary Display ▸ Show Secondary Display** (on macOS **Show**).
 </Aside>

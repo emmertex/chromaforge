@@ -1392,7 +1392,8 @@ pub const SHELL_COMMANDS: &[crate::menus::UiCommand] = &[
     ("second.survey", "Secondary Survey", None, "Window>Secondary Display"),
     ("second.slideshow", "Secondary Slideshow", None, "Window>Secondary Display"),
     ("second.filmstrip", "Secondary Filmstrip", None, "Window>Secondary Display"),
-    ("second.fullScreen", "Secondary Full Screen", None, ""),
+    // (only macOS has it; a key in every key set, as Show Secondary Display's)
+    ("second.fullScreen", "Secondary Full Screen", if cfg!(target_os = "macos") { Some("Cmd+Shift+F11") } else { None }, "Window>Secondary Display"),
     ("photo.flagToggle", "Toggle Flagged Status", None, "Photo>Set Flag"),
     ("slideshow.get", "Slideshow Settings", None, ""),
     ("slideshow.set", "Set Slideshow Settings", None, ""),
@@ -1505,6 +1506,7 @@ pub fn enabled(app: &LccApp, id: &str) -> Option<bool> {
         }
         "module.previous" => app.ui.previous_module.is_some(),
         "panel.solo" | "panel.expandAll" | "panel.collapseAll" => !columns_here(app).is_empty(),
+        "second.fullScreen" => crate::panels::second_palette::on(app),
         _ => true,
     })
 }

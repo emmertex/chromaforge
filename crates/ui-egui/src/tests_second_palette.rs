@@ -278,3 +278,101 @@ fn a_menu_on_the_secondary_display_closes_from_the_main_window() {
         assert!(!egui::Popup::is_any_open(&h.view.ctx), "{event:?} closes it");
     }
 }
+
+/// Window ▸ Secondary Display as the menu bar has it: (command, label, key).
+fn submenu(app: &LccApp) -> Vec<(String, String, Option<String>)> {
+    use crate::menubar::MenuNode;
+    let bar = crate::menubar::menu_bar(app);
+    let window = &bar.iter().find(|(title, _)| title == "Window").expect("a Window menu").1;
+    let rows = window.iter().find_map(|n| match n {
+        MenuNode::Submenu { label, children } if label == "Secondary Display" => Some(children),
+        _ => None,
+    });
+    let row = |n: &MenuNode| match n {
+        MenuNode::Item { id, label, shortcut, .. } => Some((id.clone(), label.clone(), shortcut.clone())),
+        _ => None,
+    };
+    rows.expect("a Secondary Display submenu").iter().filter_map(row).collect()
+}
+
+/// As Lightroom Classic names them where the Secondary Display is a palette; elsewhere the menu is as it was before.
+#[test]
+fn its_menu_has_lightroom_classics_names_where_it_is_a_palette() {
+    let names = |app: &LccApp| submenu(app).into_iter().map(|(_, label, _)| label).collect::<Vec<_>>();
+    let (h, _host) = open(false);
+    let palette = ["Show", "Full Screen", "Grid", "Loupe – Normal", "Loupe – Live", "Loupe – Locked", "Compare", "Survey", "Slideshow"];
+    assert_eq!(names(&h.app), [&palette[..], &["Filmstrip"]].concat());
+    let plain = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    let before = [
+        "Show Secondary Display",
+        "Secondary Grid",
+        "Secondary Loupe",
+        "Secondary Loupe – Live",
+        "Secondary Loupe – Locked",
+        "Secondary Compare",
+        "Secondary Survey",
+        "Secondary Slideshow",
+        "Secondary Filmstrip",
+    ];
+    assert_eq!(names(&plain), before);
+    // (a script's list of commands: there, but not to be had)
+    assert!(crate::menus::ui_enabled(&h.app, "second.fullScreen") && !crate::menus::ui_enabled(&plain, "second.fullScreen"));
+}
+
+/// Each key of the submenu does its own command and nothing else, in either key set: no other command, fixed key or
+/// module's key is on it.
+#[test]
+fn each_of_its_keys_is_its_own_in_both_key_sets() {
+    use crate::shortcuts::{ALIASES, KeymapSet, bindable, classic_extra_keys, default_in, module_keys_of, parse, same_key};
+    let (h, _host) = open(false);
+    let ids: Vec<String> = submenu(&h.app).into_iter().map(|(id, ..)| id).collect();
+    let key = |sc: &str| parse(sc).map(same_key);
+    for set in [KeymapSet::Classic, KeymapSet::Alternative] {
+        let of = |id: &str| bindable().iter().find(|b| b.id == id).and_then(|b| default_in(set, b));
+        assert_eq!(of("view.secondWindow"), Some("Cmd+F11"));
+        assert_eq!(of("second.fullScreen"), cfg!(target_os = "macos").then_some("Cmd+Shift+F11"), "only macOS has it");
+        if set == KeymapSet::Classic {
+            let own = ["second.grid", "second.loupe", "second.compare", "second.survey"].map(of);
+            assert_eq!(own, [Some("Shift+G"), Some("Shift+E"), Some("Shift+C"), Some("Shift+N")]);
+        }
+        for id in &ids {
+            let Some(sc) = of(id) else { continue };
+            let k = key(sc);
+            assert!(k.is_some(), "{sc} parses");
+            let mut others: Vec<&str> = bindable().iter().filter(|b| b.id != id && default_in(set, b).and_then(key) == k).map(|b| b.id).collect();
+            if id == "second.fullScreen" {
+                // (the older ones take theirs from a fixed key on purpose: Shift+E in the Classic set)
+                others.extend(ALIASES.iter().filter(|(sc, ..)| key(sc) == k).map(|(_, id, _)| *id));
+            }
+            if set == KeymapSet::Classic {
+                let modules = crate::module::ModuleId::ALL.iter().flat_map(|m| module_keys_of(*m));
+                others.extend(modules.chain(classic_extra_keys()).filter(|(sc, ..)| key(sc) == k).map(|(_, id, _)| *id));
+            }
+            assert_eq!(others, Vec::<&str>::new(), "{set:?}: {sc} is also {id}'s");
+        }
+    }
+}
+
+/// The full screen's key, from the main window: on another display it fills it, and a refusal is said (macOS).
+#[test]
+fn its_full_screen_key_works_in_both_key_sets_and_says_a_refusal() {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let press = |h: &mut Headless| {
+        h.request("ui.key", json!({"key": "F11", "cmd": true, "shift": true}), T);
+        h.step();
+    };
+    for set in ["classic", "alternative"] {
+        let (mut h, host) = open(false);
+        assert_eq!(h.request("engine.execute", json!({"command": "app.keymapSet", "params": {"set": set}}), T)["ok"], true);
+        press(&mut h);
+        assert_eq!(host.lock().unwrap().fills, [true], "{set}");
+        press(&mut h);
+        assert_eq!(host.lock().unwrap().fills, [true, false], "{set}: again, and it is a window");
+    }
+    let (mut h, host) = open(true);
+    press(&mut h);
+    assert_eq!(host.lock().unwrap().fills, NONE);
+    assert!(h.app.ui.toasts_shown().iter().any(|t| t.text.contains("another display")), "it says why not");
+}

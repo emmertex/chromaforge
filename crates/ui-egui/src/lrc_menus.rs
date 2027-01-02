@@ -745,6 +745,7 @@ const SUB: &[(&str, &str, &[&str])] = &[
         "Secondary Display",
         &[
             "view.secondWindow",
+            "second.fullScreen",
             "---",
             "second.grid",
             "second.loupe",
