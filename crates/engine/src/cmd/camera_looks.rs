@@ -253,7 +253,7 @@ mod tests {
         s.execute("develop.set", &json!({"ids": [ids[1]], "control": "light.exposure", "value": -1.5})).unwrap();
         s.execute("library.select", &json!({"ids": [ids[0]], "active": ids[0]})).unwrap();
         s.execute("develop.profile", &json!({"id": "lc.mono"})).unwrap();
-        let out = s.execute("profile.fitCameraLook", &json!({"pairs": [[ids[0], ids[1]]], "name": "Test cam"})).unwrap();
+        let out = s.execute("profile.fitCameraLook", &json!({"pairs": [[ids[0], ids[1]]], "name": "Test cam, edited pair"})).unwrap();
         let id = out["id"].as_str().unwrap().to_string();
         // the fit itself changed neither photo
         assert_eq!(s.catalog.photo(ra).unwrap().develop.profile.id, "lc.mono");
