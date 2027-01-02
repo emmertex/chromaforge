@@ -944,7 +944,8 @@ fn provider_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, p: &Value) 
         if r.clicked() {
             let _ = crate::links::open(app, p.field("policy").field("url").as_str().unwrap_or_default());
         }
-        if p.field("consented") == true && text_button(ui, &format!("genfillWithdraw-{id}"), crate::i18n::tr("Withdraw Consent"), false).clicked() {
+        // (also one given to an earlier description of what is sent: it is still on record)
+        if p.field("accepted") == true && text_button(ui, &format!("genfillWithdraw-{id}"), crate::i18n::tr("Withdraw Consent"), false).clicked() {
             let _ = app.run("genfill.consent", json!({"provider": id, "accept": false}));
             app.ui.genfill.providers = None;
         }

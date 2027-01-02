@@ -338,3 +338,27 @@ fn a_choice_of_several_removals_with_fal_is_said_to_make_one() {
     }
     assert_eq!(r.posts(), 1);
 }
+
+/// Send, what it agrees to and what it costs are in view without scrolling in a short window.
+#[test]
+fn send_is_in_view_in_a_short_window() {
+    for height in [560.0, 720.0] {
+        let mut r = rig_sized("genfill-short", 1, 1400.0);
+        r.let_it_arm();
+        r.click("button:genfillRemove");
+        assert!(r.dialog_open(), "{:?}", r.h.app.ui.dialog);
+        r.h.size = egui::vec2(900.0, height);
+        for _ in 0..4 {
+            r.h.step();
+        }
+        r.let_it_arm();
+        assert!(r.h.painted_text().iter().any(|t| t.contains("can send all of the visible photo")), "{height}");
+        let rect = |id: &str| r.h.app.widgets.iter().find(|(w, _)| w == id).map(|(_, rect)| *rect).unwrap();
+        let (price, send) = (rect("genfill:sendPrice"), rect("button:genfillSend"));
+        assert!(price.max.y <= send.min.y && send.max.y <= height, "{height}: {price:?} {send:?}");
+        r.h.click_as_user("button:genfillSend");
+        r.settle();
+        assert!(!r.dialog_open(), "{height}");
+        assert_eq!(r.posts(), 1, "{height}");
+    }
+}

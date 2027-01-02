@@ -92,7 +92,7 @@ size and SHA-256 in `lcc_segment::models::FLUX2_KLEIN`); needs the `onnxruntime`
 
 ### Setup, Keys & Consent
 - **Keys:** Pasted in Settings ▸ Generative Fill or via `CHROMAFORGE_GENFILL_<PROVIDER>_KEY`. Saved in `<settings>/genfill-keys.json` (0600 on macOS/Linux; never in catalog, XMP, exports, logs, or command responses; `genfill.providers` shows source + last 4 chars; `genfill.setKey` & `spot.generate` unjournaled; key stripped from provider errors). The file is replaced whole under a lock (`genfill-keys.lock`), so two saves keep both keys and a failed save keeps the old file. A keys file that can't be read, or a saved or environment value that is no key, is reported (`genfill.providers` `keyProblem`, Settings) and nothing is sent: no other key or service stands in, and the file is not written over. Native Keychain/Credential Manager (`crates/sysmem`) is a follow-up.
-- **Consent:** pressing **Send** in the first Send dialog for a service records consent for it (withdrawable in Settings).
+- **Consent:** pressing **Send** in the first Send dialog for a service records consent for it (withdrawable in Settings, also when it was given to an earlier description).
   The record says which description of what is sent was accepted (`CONSENT_TEXT`); raise it when that description is
   corrected or more is sent, and the next send asks again. Fetching a result already paid for needs no consent.
 - **UI:** Panel lists configured providers (**Set Up a Service…** if none), **Variations** (1–4, default 1, persisted), request/cost estimate (fal.ai removal makes one result whatever is chosen, and the panel says so), **Show What Will Be Sent**, and failed-generation **Retry** (the areas that failed or were not sent, while their photo is the active one, less any given a fill since) / **Dismiss**. A chosen service that is no longer set up is said; no other stands in for it.
@@ -133,7 +133,7 @@ Area crops, their preview and Fill Edges go through one builder, from the file's
 - **Price:** `lcc_genfill::cloud::price` computes it from each service's formula for the size sent, for every area Generate will send; shown as *About* or *Up to* (an upper bound), rounded up to the cent, with the date the pricing pages were read (`PRICES_CHECKED`). With `CHROMAFORGE_GENFILL_OPENAI_MODEL` set the price is unknown and shown so.
 - **Failures** are told apart by HTTP status and the service's typed code (OpenAI `error.code`, fal `detail[].type`), never by the wording: refused key (401), no access, often a model the account may not use (403), payment or quota (402, OpenAI quota codes, fal 403), rate limit (429), content refused. Only OpenAI's `model_not_found` moves on to the next model.
 - **What fal is asked,** on every request: `X-Fal-Store-IO: 0` (no request history), `X-Fal-Object-Lifecycle-Preference` (what it hosts goes after 24 hours; its default is the account's setting, "forever" and public if unset), and `x-app-fal-disable-fallback` (no other model stands in). Fill results come back inline (`sync_mode`); object removal (Remove, and Fill Edges) has no such input, so its result is a hosted file. From fal's documentation (1 January 2027); not tried against the paid service.
-- **Black Forest Labs "Task not found":** waited for during a task's first 30 seconds, in case it is only starting; after that the task is gone (`bfl_collect`) and a send under way posts nothing more. The service describes the status as a task that does not exist or has expired, not how soon after sending it may say so, so the 30 seconds are the app's choice.
+- **Black Forest Labs "Task not found":** waited for during a task's first 30 seconds, in case it is only starting. After that, three such replies in a row end the wait, and a send under way posts nothing more; the record stays `accepted`, so the result can still be fetched, since one server may not have heard of a task another is making. Only a task an hour old or more is marked `gone` (`bfl_collect`). The service describes the status as a task that does not exist or has expired, not how soon after sending it may say so, so the limits are the app's choice.
 - **Pictures** come back as PNG or JPEG; either is read.
 - **Short replies:** fewer images than asked is said, and nothing is sent again (it would be billed again). No more are decoded than asked for, and none over 4096 px a side.
 
@@ -154,7 +154,7 @@ In the photo's folder, `genfill/<photo id>/requests/`: `<generation>.plan.json` 
 | `accepted` | Black Forest Labs and fal: where the result is; it can be fetched for as long as the service keeps it |
 | `received` | the pictures are on disk and can be applied |
 | `failed` | no result, and it was or may have been billed (a request certainly not billed leaves no record) |
-| `gone` | the service no longer has it (it says so, or a Black Forest Labs task older than 30 seconds is not found) |
+| `gone` | the service no longer has it (it says so, or a Black Forest Labs task an hour old or more is not found) |
 
 - A record goes when its pictures are on the photo, when a request approved to replace one with nothing to fetch has left, or when the person throws it away. Nothing is removed for its age, and opening a library writes and fetches nothing.
 - **Fetch** and **Apply** send none of the photo. They need the key that made the request (its last four characters), and only when the file is still the one it was cut from. Pressing Remove or Generate fetches by itself only while the painted area is on the same pixels of the file; after a lens or geometry change that moves it, use **Fetch** in the panel.
@@ -179,7 +179,7 @@ In the photo's folder, `genfill/<photo id>/requests/`: `<generation>.plan.json` 
 ### Testing & Mock Server
 - **Mock in the app:** a send to the mock needs your press too; tests use the harness's person input or `send_by_user`.
 - **Live check (paid):** `GENFILL_REAL=1 cargo run --release -p lcc-engine --example genfill_check` (verified 2026-10-16 with OpenAI `gpt-image-1.5` on wedding photos: 1270 px crop at 81% in 46 s).
-- **Local mock:** `chromaforge-cli genfill-mock --port 18510` + `CHROMAFORGE_GENFILL_MOCK=http://127.0.0.1:18510` (loopback-only; uses local content-aware fill; refuses a request with a field, model or path the services' documentation does not have). A value the app can't use stops generation with a message; only an unset or blank one means the real service.
+- **Local mock:** `chromaforge-cli genfill-mock --port 18510` + `CHROMAFORGE_GENFILL_MOCK=http://127.0.0.1:18510` (loopback-only; uses local content-aware fill; refuses a request with a field, model or path the services' documentation does not have; with `CHROMAFORGE_GENFILL_OPENAI_MODEL`, start the mock with the same value). A value the app can't use stops generation with a message; only an unset or blank one means the real service.
 
 ## Commands
 

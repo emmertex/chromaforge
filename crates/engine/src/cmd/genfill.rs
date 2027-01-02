@@ -111,6 +111,7 @@ pub fn provider_json(s: &Session, pr: lcc_genfill::cloud::Provider) -> Value {
         "keyEnv": lcc_genfill::cloud::keys::env_var(pr),
         "keyUrl": i.key_url,
         "consented": s.genfill.consented(i.id),
+        "accepted": s.genfill.accepted(i.id),
         "fillModel": i.fill_model,
         "removeModel": i.remove_model,
         "editModel": i.edit_model,
@@ -201,7 +202,7 @@ pub fn plan_json(
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(query "genfill.providers", "Generative Fill Providers", [], None, "{} → {providers: [{id, name, default, local (runs on this computer: no key or cost; configured once model flux2-klein is installed and enabled), model, configured, keySource: none|settings|env, keyHint (last 4 characters), keyProblem (why a key that is set up can't be used), keyProblemKind: null|env|saved|file, keyProblemName, keyEnv, keyUrl, consented, maxSide, usdPerImage (for a 1 MP area), usdPerImageUpTo, pricesChecked, policy: {summary, url, trainsByDefault (true|false, null where the service does not say), checked, provenance}, caveat}], mock: bool, mockError, running}: never the keys", |_| Ok(()), |s, _| {
+        cmd!(query "genfill.providers", "Generative Fill Providers", [], None, "{} → {providers: [{id, name, default, local (runs on this computer: no key or cost; configured once model flux2-klein is installed and enabled), model, configured, keySource: none|settings|env, keyHint (last 4 characters), keyProblem (why a key that is set up can't be used), keyProblemKind: null|env|saved|file, keyProblemName, keyEnv, keyUrl, consented (to what is sent as now described), accepted (an acceptance is on record, which can be withdrawn), maxSide, usdPerImage (for a 1 MP area), usdPerImageUpTo, pricesChecked, policy: {summary, url, trainsByDefault (true|false, null where the service does not say), checked, provenance}, caveat}], mock: bool, mockError, running}: never the keys", |_| Ok(()), |s, _| {
             #[cfg(not(target_arch = "wasm32"))]
             {
                 let list: Vec<Value> = lcc_genfill::cloud::ALL.iter().map(|p| provider_json(s, *p)).collect();

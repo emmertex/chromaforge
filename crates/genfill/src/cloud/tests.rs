@@ -104,9 +104,20 @@ fn a_jpeg_answer_is_read_like_a_png_one() {
 }
 
 #[test]
-fn a_task_not_found_is_given_the_first_thirty_seconds_only() {
-    for (age, gone) in [(0, false), (29_999, false), (30_000, true), (30_001, true), (600_000, true)] {
-        assert_eq!(bfl_task_is_gone(Duration::from_millis(age)), gone, "{age} ms");
+fn a_task_not_found_is_waited_for_then_kept_then_given_up() {
+    use NotFound::{Gone, StopWaiting, Wait};
+    for (age, in_a_row, want) in [
+        (0, 0, Wait),
+        (29_999, BFL_NOT_FOUND_REPLIES, Wait),
+        (30_000, BFL_NOT_FOUND_REPLIES - 1, Wait),
+        (30_000, BFL_NOT_FOUND_REPLIES, StopWaiting),
+        (30_000, BFL_NOT_FOUND_REPLIES + 1, StopWaiting),
+        (3_599_999, BFL_NOT_FOUND_REPLIES, StopWaiting),
+        (3_600_000, BFL_NOT_FOUND_REPLIES - 1, Wait),
+        (3_600_000, BFL_NOT_FOUND_REPLIES, Gone),
+        (3_600_001, BFL_NOT_FOUND_REPLIES, Gone),
+    ] {
+        assert_eq!(bfl_not_found(Duration::from_millis(age), in_a_row), want, "{age} ms, {in_a_row}");
     }
     let mock = MockServer::start(0, Some(KEY), mean_filler()).unwrap();
     let at = Endpoint::mock(&mock.base).unwrap();
@@ -117,6 +128,7 @@ fn a_task_not_found_is_given_the_first_thirty_seconds_only() {
     generate(Provider::Bfl, KEY, &at, &request(64, 64, "", 1), &c).unwrap_err();
     told.take();
     let (slot, addresses) = told.addresses.lock().unwrap().pop().unwrap();
+    let reads = || mock.seen().iter().filter(|s| s.path.starts_with("/v1/get_result")).count();
     // from here on the service does not know the task
     mock.end_next("Task not found");
     // a young request: waited for, and nothing says it is over
@@ -125,9 +137,21 @@ fn a_task_not_found_is_given_the_first_thirty_seconds_only() {
     let out = fetch_result(Provider::Bfl, KEY, &at, slot, &young, &impatient);
     assert!(matches!(&out.error, Some(GenError::Network(m)) if m.contains("too long")), "{:?}", out.error);
     assert!(told.take().is_empty());
-    // an old one: gone, said at once, and with an error that ends a send (`Failed` would let it go on)
-    let old = Accepted { age: Duration::from_secs(30), ..young };
-    let out = fetch_result(Provider::Bfl, KEY, &at, slot, &old, &impatient);
+    // an older one: several replies end the wait, and the record is left as it is, to be fetched again; the error ends
+    // a send (`Failed` would let it go on)
+    let older = Accepted { age: Duration::from_secs(30), ..young };
+    let before = reads();
+    let out = fetch_result(Provider::Bfl, KEY, &at, slot, &older, &c);
+    assert!(
+        matches!(&out.error, Some(GenError::Provider(m)) if m.contains("stays on record") && m.contains("may have been billed")),
+        "{:?}",
+        out.error
+    );
+    assert_eq!(reads() - before, BFL_NOT_FOUND_REPLIES as usize);
+    assert!(told.take().is_empty(), "nothing is written on the record");
+    // long past: given up
+    let old = Accepted { age: Duration::from_secs(60 * 60), ..young };
+    let out = fetch_result(Provider::Bfl, KEY, &at, slot, &old, &c);
     assert!(
         matches!(&out.error, Some(GenError::Provider(m)) if m.contains("no longer has this request") && m.contains("may still have been billed")),
         "{:?}",
@@ -176,6 +200,10 @@ fn the_mock_refuses_what_the_documentation_does_not_have() {
     };
     assert_eq!(form("gpt-image-2", "strength"), 400, "no such field");
     assert_eq!(form("gpt-image-9", "n"), 404, "no such model");
+    // the model the person told the app to try is one the mock takes
+    use super::mock::openai_has;
+    assert!(openai_has("gpt-image-9", Some("gpt-image-9")) && openai_has("gpt-image-2", Some("gpt-image-9")));
+    assert!(!openai_has("gpt-image-9", None) && !openai_has("gpt-image-9", Some("gpt-image-8")));
 }
 
 #[test]

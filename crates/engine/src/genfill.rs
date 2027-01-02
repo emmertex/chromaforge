@@ -249,6 +249,11 @@ impl GenfillState {
         read_consent(p, MAX_CONSENT_BYTES).unwrap_or_default()
     }
 
+    /// Whether an acceptance is on record, current or given to an earlier description: what can be withdrawn.
+    pub fn accepted(&self, provider: &str) -> bool {
+        self.consent_file().accepted.contains_key(provider)
+    }
+
     /// Whether the user accepted the service terms, as now described, or explicitly enabled local generation.
     pub fn consented(&self, provider: &str) -> bool {
         let f = self.consent_file();
@@ -1438,6 +1443,7 @@ mod migrate_tests {
         // from before consents were numbered
         write(String::new());
         assert!(!g.consented("openai"));
+        assert!(g.accepted("openai") && !g.accepted("bfl"), "an earlier acceptance can still be withdrawn");
         assert!(g.consented("local"), "turning on the model on this computer sends nothing");
         for (v, current) in [(CONSENT_TEXT - 1, false), (CONSENT_TEXT, true), (CONSENT_TEXT + 1, true)] {
             write(format!(r#","text":{{"openai":{v}}}"#));
@@ -1452,6 +1458,6 @@ mod migrate_tests {
         assert!(g.consented("openai"));
         g.set_consent("openai", false, "2027-01-02").unwrap();
         let left = std::fs::read_to_string(&file).unwrap();
-        assert!(!g.consented("openai") && !left.contains("openai"), "{left}");
+        assert!(!g.consented("openai") && !g.accepted("openai") && !left.contains("openai"), "{left}");
     }
 }

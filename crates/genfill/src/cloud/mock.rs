@@ -55,6 +55,11 @@ const OPENAI_EDIT: Shape = Shape {
     needs: &["model", "prompt"],
 };
 const OPENAI_EDIT_MODELS: [&str; 3] = ["gpt-image-2.6-sunburst", "gpt-image-2.5-sunburst", "gpt-image-2"];
+/// Whether the mock has OpenAI model `model`: a documented one, or `own`, the model its own environment names for the
+/// app to try (`<PREFIX>_GENFILL_OPENAI_MODEL`).
+pub(super) fn openai_has(model: &str, own: Option<&str>) -> bool {
+    OPENAI_EDIT_MODELS.contains(&model) || own == Some(model)
+}
 const BFL_ERASE: Shape = Shape {
     takes: &["dilate_pixels", "image", "mask", "output_format", "safety_tolerance", "seed", "user", "webhook_secret", "webhook_url"],
     needs: &["image", "mask"],
@@ -433,10 +438,11 @@ fn handle(mut s: TcpStream, st: &State) {
             };
             seen.image = Some((w, h));
             seen.sum = Some(pixel_sum(&rgb, &m));
+            let own = super::openai_model_override();
             let refused = seen
                 .model
                 .clone()
-                .filter(|m| !OPENAI_EDIT_MODELS.contains(&m.as_str()) || st.rejected.lock().unwrap_or_else(PoisonError::into_inner).contains(m));
+                .filter(|m| !openai_has(m, own.as_deref()) || st.rejected.lock().unwrap_or_else(PoisonError::into_inner).contains(m));
             record(seen);
             if let Some(m) = refused {
                 return reply_json(

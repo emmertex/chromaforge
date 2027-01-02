@@ -646,6 +646,24 @@ fn a_stored_stability_key_and_consent_are_ignored() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// An acceptance from before consents were numbered is asked again, and can still be seen and withdrawn.
+#[test]
+fn an_earlier_acceptance_is_listed_until_it_is_withdrawn() {
+    let dir = temp("earlier-consent");
+    std::fs::write(dir.join("genfill-consent.json"), r#"{"accepted":{"openai":"2026-10-15"}}"#).unwrap();
+    let (mut s, _mock) = session(&dir, blue());
+    s.genfill.consent_path = Some(dir.join("genfill-consent.json"));
+    let openai = |s: &mut Session| {
+        let list = s.execute("genfill.providers", &json!({})).unwrap();
+        let p = list["providers"].as_array().unwrap().iter().find(|p| p["id"] == "openai").unwrap().clone();
+        (p["consented"].as_bool(), p["accepted"].as_bool())
+    };
+    assert_eq!(openai(&mut s), (Some(false), Some(true)));
+    s.execute("genfill.consent", &json!({"provider": "openai", "accept": false})).unwrap();
+    assert_eq!(openai(&mut s), (Some(false), Some(false)));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// An edit generated with the retired service opens and renders as before: its name is only a label on the patch.
 #[test]
 fn an_edit_made_with_stability_looks_the_same() {

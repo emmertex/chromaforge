@@ -1298,13 +1298,36 @@ fn bfl(key: &str, at: &Endpoint, r: &Request, i: u32, ctl: &Control, started: In
     bfl_collect(key, at, i, polling, Duration::ZERO, ctl, started)
 }
 
-/// How long after a task was sent BFL may still answer "Task not found" for one it is only starting on. Later, the
-/// task is gone (its results last 10 minutes; how long it keeps the task itself it does not say).
+/// How long after a task was sent BFL may still answer "Task not found" for one it is only starting on. Later, such
+/// replies end the wait (its results last 10 minutes; how long it keeps the task itself it does not say).
 const BFL_NOT_FOUND_GRACE: Duration = Duration::from_secs(30);
+/// The "Task not found" replies in a row, past that, that end the wait: one alone may come from a server that has not
+/// heard of the task.
+const BFL_NOT_FOUND_REPLIES: u32 = 3;
+/// How long after it was sent a task that is not found is given up for good. Until then its record stays, to be fetched
+/// again: a result given up while the service has it is paid for and lost, and asking again costs nothing.
+const BFL_FORGOTTEN_AFTER: Duration = Duration::from_secs(60 * 60);
 
-/// Whether "Task not found" is the last word on a task sent `age` ago.
-fn bfl_task_is_gone(age: Duration) -> bool {
-    age >= BFL_NOT_FOUND_GRACE
+/// What a "Task not found" reply comes to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NotFound {
+    /// Poll again.
+    Wait,
+    /// Stop waiting; the record stays to be fetched.
+    StopWaiting,
+    /// The record has nothing left to fetch.
+    Gone,
+}
+
+/// `age`: how long ago the task was sent. `in_a_row`: the such replies in a row past the grace, this one included.
+fn bfl_not_found(age: Duration, in_a_row: u32) -> NotFound {
+    if age < BFL_NOT_FOUND_GRACE || in_a_row < BFL_NOT_FOUND_REPLIES {
+        NotFound::Wait
+    } else if age < BFL_FORGOTTEN_AFTER {
+        NotFound::StopWaiting
+    } else {
+        NotFound::Gone
+    }
 }
 
 /// Wait for and download what BFL accepted at `polling`, `age` ago.
@@ -1316,19 +1339,37 @@ fn bfl_collect(key: &str, at: &Endpoint, i: u32, polling: &str, age: Duration, c
         ctl.journal(|j| j.failed(i, &redacted(e.clone(), key), Billed::No));
         e
     };
-    let (res, reply) =
-        poll(Provider::Bfl, i, key, &polling, &headers, ctl, started, |v| match v.get("status").and_then(Value::as_str).unwrap_or_default() {
-            "Ready" => Ok(true),
-            "Task not found" if bfl_task_is_gone(age.saturating_add(called.elapsed())) => {
-                ctl.journal(|j| j.gone(i));
-                // (not `Failed`: that lets a send go on to its next area, and a service losing requests would lose those too)
-                Err(GenError::Provider("the service no longer has this request (it may have expired); it may still have been billed".into()))
+    // "Task not found" replies in a row, past the grace
+    let not_found = std::cell::Cell::new(0u32);
+    let (res, reply) = poll(Provider::Bfl, i, key, &polling, &headers, ctl, started, |v| {
+        let status = v.get("status").and_then(Value::as_str).unwrap_or_default();
+        if status == "Task not found" {
+            let age = age.saturating_add(called.elapsed());
+            if age >= BFL_NOT_FOUND_GRACE {
+                not_found.set(not_found.get().saturating_add(1));
             }
-            "Pending" | "Reasoning" | "Generating" | "Queued" | "Task not found" => Ok(false),
+            // (neither error is `Failed`: that lets a send go on to its next area, and a service losing requests would
+            // lose those too)
+            return match bfl_not_found(age, not_found.get()) {
+                NotFound::Wait => Ok(false),
+                NotFound::StopWaiting => Err(GenError::Provider(
+                    "the service says it does not have this request; it stays on record to be fetched, and may have been billed".into(),
+                )),
+                NotFound::Gone => {
+                    ctl.journal(|j| j.gone(i));
+                    Err(GenError::Provider("the service no longer has this request (it may have expired); it may still have been billed".into()))
+                }
+            };
+        }
+        not_found.set(0);
+        match status {
+            "Ready" => Ok(true),
+            "Pending" | "Reasoning" | "Generating" | "Queued" => Ok(false),
             s if s.contains("Moderated") => Err(over(GenError::Refused(s.to_string()))),
             s @ ("Error" | "Failed") => Err(over(GenError::Failed(format!("status {s}")))),
             s => Err(GenError::Provider(format!("status {s}"))),
-        })?;
+        }
+    })?;
     ctl.journal(|j| j.replied(i, &reply));
     let sample = res.pointer("/result/sample").and_then(Value::as_str).ok_or_else(|| GenError::Provider("no result image".into()))?;
     let bytes = fetch_bytes(Provider::Bfl, at, sample, ctl)?;
