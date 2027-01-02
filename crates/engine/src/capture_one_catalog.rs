@@ -1634,6 +1634,36 @@ mod tests {
         assert_eq!((a.develop.light.shadows, a.develop.light.brightness), (0.0, 30.0));
     }
 
+    /// A curve file that has gone (removed, or the library is on another computer) is not a curve the person reset.
+    #[test]
+    fn update_existing_keeps_a_film_curve_that_is_no_longer_installed() {
+        let _library = crate::base_curves::LIBRARY_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::base_curves::install_once();
+        let (curve, hash) = synthetic_curve();
+        lcc_develop::base_curve::install_library(vec![("base:Example-Gone".to_string(), curve, hash)]);
+        let dir = lcc_testkit::TempDir::new("c1-gone-curve");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("Test.cocatalogdb");
+        let catalog = |settings| {
+            curve_catalog(
+                vec![layer(1, 18, 7, settings)],
+                &["a.NEF"],
+                json!({"Z_PK": 1, "ZWINROOT": "Q:\\", "ZMACROOT": "/Volumes/Gone", "ZRELATIVEPATH": "Photos"}),
+            )
+        };
+        std::fs::write(&db, catalog(json!({"ZBRIGHTNESS": 15, "ZFILMCURVE": "Example-Gone.fcrv"}))).unwrap();
+        let mut s = crate::Session::new();
+        let only = |s: &crate::Session| s.catalog.photos().next().unwrap().clone();
+        crate::lightroom_catalog::import(&mut s, &db, false).unwrap();
+        assert_eq!((only(&s).develop.profile.base_curve.as_str(), only(&s).develop.light.brightness), ("base:Example-Gone", 30.0));
+        lcc_develop::base_curve::install_library(vec![]);
+        std::fs::write(&db, catalog(json!({"ZFILMCURVE": "Example-Gone.fcrv"}))).unwrap();
+        crate::lightroom_catalog::import(&mut s, &db, true).unwrap();
+        let a = only(&s);
+        // (the setting reset in Capture One goes back; the curve stays)
+        assert_eq!((a.develop.profile.base_curve.as_str(), a.develop.light.brightness), ("base:Example-Gone", 0.0));
+    }
+
     /// An edit made on another device arrives without History, so in a library that syncs nothing is taken back.
     #[test]
     fn update_existing_takes_nothing_back_in_a_library_that_syncs() {

@@ -865,7 +865,11 @@ fn capture_one_settings(
         // with settings never had.
         let untouched = reset_to_baseline(&p.develop, &look) == *p.develop;
         let curve_look = curve.is_some() && lcc_develop::DevelopSettings { profile: look.profile.clone(), ..camera.clone() } == look;
-        let back = reset_to_baseline(&p.develop, if untouched || curve_look { &look } else { &camera });
+        let mut back = reset_to_baseline(&p.develop, if untouched || curve_look { &look } else { &camera });
+        // (a curve the catalog still names and this computer hasn't got was not reset: the photo keeps the one it has)
+        if curve.is_none() && c1.film_curve.is_some() && !p.develop.profile.base_curve.is_empty() {
+            back.profile = p.develop.profile.clone();
+        }
         if back != *p.develop {
             if p.history.is_empty() && !ctx.synced {
                 reset = true;
