@@ -476,6 +476,9 @@ fn has_fill(s: &lcc_develop::DevelopSettings) -> bool {
     s.spots.iter().any(|sp| matches!(sp.mode, lcc_develop::SpotMode::Fill))
 }
 
+/// Thumbnails the import review keeps (about 100 MB at 192 px).
+pub const IMPORT_TEXTURES: usize = 600;
+
 pub struct Renderer {
     #[cfg(test)]
     pub(crate) thumb_jobs_built: usize,
@@ -1168,6 +1171,23 @@ impl Renderer {
     /// The display profile textures are made for (`None`: sRGB).
     pub fn display(&self) -> Option<&Arc<lcc_engine::display::Display>> {
         self.display.as_ref()
+    }
+
+    /// Put an sRGB picture through the display profile, in place (nothing to do without one).
+    pub(crate) fn to_display(&self, img: &mut lcc_raster::Rgba8) -> Result<(), String> {
+        match &self.display {
+            Some(d) => d.profile.from_srgb(img),
+            None => Ok(()),
+        }
+    }
+
+    /// The texture pixels of an sRGB preview drawn outside the renderer's own slots, shown through the display profile.
+    /// A profile that can't be applied is logged and the picture is shown as it is.
+    pub(crate) fn display_pixels(&self, mut img: lcc_raster::Rgba8) -> egui::ColorImage {
+        if let Err(e) = self.to_display(&mut img) {
+            log::warn!("display profile: {e}");
+        }
+        egui::ColorImage::from_rgba_unmultiplied([img.width, img.height], &img.as_bytes())
     }
 
     /// Show previews through `display` from now on (`app.displayProfile`): when it changes, every
@@ -2813,6 +2833,27 @@ impl Renderer {
         self.requests.retain(|s, _| !matches!(s, Slot::Import(_)));
         self.textures.retain(|s, _| !matches!(s, Slot::Import(_)));
         self.quick_tried.retain(|s, _| !matches!(s, Slot::Import(_)));
+    }
+
+    /// The import review shows the cells `visible`: queued thumbnails scrolled past are dropped,
+    /// and of the made ones at most [`IMPORT_TEXTURES`] are kept, the nearest to those on screen.
+    pub fn keep_imports(&mut self, visible: &std::collections::BTreeSet<u32>) {
+        let off: Vec<Slot> = self.pending.keys().filter(|s| matches!(s, Slot::Import(i) if !visible.contains(i))).copied().collect();
+        for slot in off {
+            if self.drop_queued(slot) {
+                self.quick_tried.remove(&slot);
+            }
+        }
+        let mut held: Vec<u32> = self.textures.keys().filter_map(|s| if let Slot::Import(i) = s { Some(*i) } else { None }).collect();
+        if held.len() <= IMPORT_TEXTURES {
+            return;
+        }
+        let middle = visible.iter().nth(visible.len() / 2).copied().unwrap_or_default();
+        held.sort_unstable_by_key(|i| i.abs_diff(middle));
+        for i in held.into_iter().skip(IMPORT_TEXTURES) {
+            self.release(Slot::Import(i));
+            self.quick_tried.remove(&Slot::Import(i));
+        }
     }
 
     /// Drop the Find Duplicates window's thumbnails (the window closed).

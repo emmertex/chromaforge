@@ -419,3 +419,53 @@ fn the_ispe_crop_precedes_the_transforms() {
         assert_eq!(px, [luma(31, x) * 257; 3], "({x}, 0)");
     }
 }
+
+/// Builds small 4:2:2 or 4:4:4 files whose chroma changes between neighbouring samples, and checks
+/// the decoded RGB at both bit depths.
+fn check_chroma(chroma: u8, expected: heic_rs::hevc::ChromaFormat) {
+    let (sx, sy) = if chroma == 2 { (2, 1) } else { (1, 1) };
+    for bit_depth in [8u8, 10] {
+        let scale = 1u16 << (bit_depth - 8);
+        let sample = |x: u32, y: u32| {
+            let cx = x / sx;
+            let cy = y / sy;
+            [(120 + (x % 3) as u16 * 5) * scale, (96 + ((cx + 2 * cy) % 4) as u16 * 16) * scale, (100 + ((2 * cx + cy) % 5) as u16 * 12) * scale]
+        };
+        // A 64 x 32 grid exercises the boundary between two tiles as well as the inside of each.
+        for (w, h) in [(32u32, 32u32), (64, 32)] {
+            let spec = Spec { bit_depth, props: vec![FULL_601], ..Spec::new(w, h, &sample) };
+            let bytes = crate::testdata::build_chroma(&spec, chroma);
+            assert_eq!(heic_rs::probe(&bytes).unwrap().chroma, expected);
+            let info = probe(&bytes).unwrap();
+            assert_eq!((info.width, info.height, info.bit_depth), (w, h, bit_depth));
+            let d = decode(&bytes, &Options::default()).unwrap();
+            assert_eq!((d.width, d.height, d.bit_depth, d.has_alpha), (w, h, bit_depth, false));
+            let mut worst = 0.0f32;
+            for y in 0..h {
+                for x in 0..w {
+                    let [l, cb, cr] = sample(x, y).map(|v| f32::from(v / scale));
+                    let (u, v) = (cb - 128.0, cr - 128.0);
+                    let want = [l + 1.402 * v, l - 0.344_136 * u - 0.714_136 * v, l + 1.772 * u].map(|c| c.clamp(0.0, 255.0));
+                    let i = ((y * w + x) * 3) as usize;
+                    for (got, want) in d.data[i..i + 3].iter().zip(want) {
+                        worst = worst.max((f32::from(*got) / 257.0 - want).abs());
+                    }
+                }
+            }
+            assert!(worst <= 1.0, "{w} x {h}, {bit_depth} bits: difference {worst}");
+
+            // Cutting the coded picture short is an error, never a panic.
+            assert!(decode(&bytes[..bytes.len() / 2], &Options::default()).is_err());
+        }
+    }
+}
+
+#[test]
+fn chroma_422_decodes() {
+    check_chroma(2, heic_rs::hevc::ChromaFormat::Yuv422);
+}
+
+#[test]
+fn chroma_444_decodes() {
+    check_chroma(3, heic_rs::hevc::ChromaFormat::Yuv444);
+}

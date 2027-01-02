@@ -561,6 +561,9 @@ pub fn contents_page() -> String {
                     let only = f.content_named.map(|extension| format!("its `.{extension}` files"));
                     if let Some(only) = only.as_deref() {
                         extra.push(only);
+                    } else if f.name == GENFILL_DIR {
+                        // the folder holds more than fills, and what it holds of a request is private
+                        extra.push("the whole folder, with the records of paid requests and their prompts and replies");
                     } else if f.tree {
                         extra.push("the whole folder");
                     }
@@ -756,6 +759,7 @@ mod tests {
     fn the_contents_page_is_generated_from_the_tables() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/backup-contents.md");
         let page = contents_page();
+        assert!(page.contains("prompts and replies"), "the page says that a backup holds the prompts of paid requests");
         if std::env::var_os("BK_UPDATE_DOCS").is_some() {
             std::fs::write(&path, &page).unwrap();
         }

@@ -75,8 +75,8 @@ impl Pace {
 /// The focus point in the file at `path`, read from its header only.
 pub fn read_focus(path: &str) -> std::result::Result<HeaderRead, String> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
-    let len = file.metadata().map_err(|e| format!("{path}: {e}"))?.len();
+    // (a FIFO or a device in place of a photo is refused, not waited on)
+    let (mut file, len) = lcc_readcap::open_read(std::path::Path::new(path), lcc_readcap::Follow::Links).map_err(|e| format!("{path}: {e}"))?;
     lcc_meta::focus::read_header(len, &mut |off, buf| {
         file.seek(SeekFrom::Start(off))?;
         file.read_exact(buf)

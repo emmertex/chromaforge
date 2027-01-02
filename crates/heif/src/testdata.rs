@@ -183,10 +183,10 @@ fn nal(kind: u8, rbsp: &[u8]) -> Vec<u8> {
     out
 }
 
-fn profile_idc(bit_depth: u8, mono: bool) -> u32 {
-    match (bit_depth, mono) {
-        (_, true) => 4, // range extensions
-        (8, false) => 1,
+fn profile_idc(bit_depth: u8, chroma: u8) -> u32 {
+    match (bit_depth, chroma) {
+        (_, 0 | 2 | 3) => 4, // range extensions
+        (8, _) => 1,
         _ => 2,
     }
 }
@@ -203,8 +203,8 @@ fn ptl(w: &mut Bits, idc: u32) {
     w.put(93, 8); // level 3.1
 }
 
-fn parameter_sets(bit_depth: u8, mono: bool) -> [Vec<u8>; 3] {
-    let idc = profile_idc(bit_depth, mono);
+fn parameter_sets(bit_depth: u8, chroma: u8) -> [Vec<u8>; 3] {
+    let idc = profile_idc(bit_depth, chroma);
     let bd = u32::from(bit_depth);
     let mut v = Bits::default();
     v.put(0, 4);
@@ -230,7 +230,10 @@ fn parameter_sets(bit_depth: u8, mono: bool) -> [Vec<u8>; 3] {
     s.put(1, 1);
     ptl(&mut s, idc);
     s.ue(0);
-    s.ue(if mono { 0 } else { 1 });
+    s.ue(u32::from(chroma));
+    if chroma == 3 {
+        s.put(0, 1); // separate_colour_plane_flag
+    }
     s.ue(TILE);
     s.ue(TILE);
     s.put(0, 1); // conformance_window_flag
@@ -299,7 +302,7 @@ struct Coded {
     data: Vec<u8>,
 }
 
-fn picture(bit_depth: u8, mono: bool, sample: &dyn Fn(u32, u32) -> [u16; 3]) -> Coded {
+fn picture(bit_depth: u8, chroma: u8, sample: &dyn Fn(u32, u32) -> [u16; 3]) -> Coded {
     let bd = u32::from(bit_depth);
     let mut w = Bits::default();
     w.put(1, 1); // first_slice_segment_in_pic_flag
@@ -317,11 +320,17 @@ fn picture(bit_depth: u8, mono: bool, sample: &dyn Fn(u32, u32) -> [u16; 3]) -> 
             w.put(u32::from(sample(x, y)[0]), bd);
         }
     }
-    if !mono {
+    if chroma != 0 {
+        // 4:2:0 halves both axes, 4:2:2 only the horizontal one, 4:4:4 neither.
+        let (sx, sy) = match chroma {
+            1 => (2, 2),
+            2 => (2, 1),
+            _ => (1, 1),
+        };
         for k in 1..3 {
-            for y in 0..TILE / 2 {
-                for x in 0..TILE / 2 {
-                    w.put(u32::from(sample(2 * x, 2 * y)[k]), bd);
+            for y in 0..TILE / sy {
+                for x in 0..TILE / sx {
+                    w.put(u32::from(sample(sx * x, sy * y)[k]), bd);
                 }
             }
         }
@@ -331,28 +340,10 @@ fn picture(bit_depth: u8, mono: bool, sample: &dyn Fn(u32, u32) -> [u16; 3]) -> 
     w.align_zero();
     let slice = nal(19, &w.bytes);
 
-    let sets = parameter_sets(bit_depth, mono);
-    let mut h = vec![1u8, profile_idc(bit_depth, mono) as u8];
-    h.extend_from_slice(&(1u32 << (31 - profile_idc(bit_depth, mono))).to_be_bytes());
-    h.extend_from_slice(&[
-        0x90,
-        0,
-        0,
-        0,
-        0,
-        0,
-        93,
-        0xf0,
-        0,
-        0xfc,
-        0xfc | u8::from(!mono),
-        0xf8 | (bit_depth - 8),
-        0xf8 | (bit_depth - 8),
-        0,
-        0,
-        0x0f,
-        3,
-    ]);
+    let sets = parameter_sets(bit_depth, chroma);
+    let mut h = vec![1u8, profile_idc(bit_depth, chroma) as u8];
+    h.extend_from_slice(&(1u32 << (31 - profile_idc(bit_depth, chroma))).to_be_bytes());
+    h.extend_from_slice(&[0x90, 0, 0, 0, 0, 0, 93, 0xf0, 0, 0xfc, 0xfc | chroma, 0xf8 | (bit_depth - 8), 0xf8 | (bit_depth - 8), 0, 0, 0x0f, 3]);
     for (kind, set) in [32u8, 33, 34].into_iter().zip(&sets) {
         h.push(0x80 | kind);
         h.extend_from_slice(&1u16.to_be_bytes());
@@ -408,6 +399,10 @@ impl File {
 
     /// A coded image of `w` × `h` (a grid when larger than a tile); returns its item id.
     fn image(&mut self, w: u32, h: u32, bit_depth: u8, mono: bool, sample: &dyn Fn(u32, u32) -> [u16; 3]) -> u16 {
+        self.image_chroma(w, h, bit_depth, u8::from(!mono), sample)
+    }
+
+    fn image_chroma(&mut self, w: u32, h: u32, bit_depth: u8, chroma: u8, sample: &dyn Fn(u32, u32) -> [u16; 3]) -> u16 {
         let (cols, rows) = (w.div_ceil(TILE), h.div_ceil(TILE));
         let ispe = |w: u32, h: u32| {
             let mut p = w.to_be_bytes().to_vec();
@@ -419,7 +414,7 @@ impl File {
         let mut tiles = Vec::new();
         for r in 0..rows {
             for c in 0..cols {
-                let coded = picture(bit_depth, mono, &|x, y| sample((c * TILE + x).min(w - 1), (r * TILE + y).min(h - 1)));
+                let coded = picture(bit_depth, chroma, &|x, y| sample((c * TILE + x).min(w - 1), (r * TILE + y).min(h - 1)));
                 let hv = *hvcc_prop.get_or_insert_with(|| self.prop(bx(b"hvcC", &coded.hvcc)));
                 tiles.push(self.add(b"hvc1", coded.data, vec![(hv, true), (tile_ispe, false)]));
             }
@@ -496,8 +491,18 @@ impl File {
 
 /// Writes the HEIF file `spec` describes.
 pub fn build(spec: &Spec<'_>) -> Vec<u8> {
+    build_with(spec, 1)
+}
+
+/// Like [`build`], with the primary picture and thumbnail in HEVC chroma format `chroma` (2 or 3).
+#[cfg(test)]
+pub(crate) fn build_chroma(spec: &Spec<'_>, chroma: u8) -> Vec<u8> {
+    build_with(spec, chroma)
+}
+
+fn build_with(spec: &Spec<'_>, chroma: u8) -> Vec<u8> {
     let mut f = File::default();
-    let primary = f.image(spec.width, spec.height, spec.bit_depth, false, spec.sample);
+    let primary = f.image_chroma(spec.width, spec.height, spec.bit_depth, chroma, spec.sample);
     let mut assoc = Vec::new();
     for p in &spec.props {
         let b = match p {
@@ -559,7 +564,7 @@ pub fn build(spec: &Spec<'_>) -> Vec<u8> {
     }
     if let Some(sample) = spec.thumbnail {
         // Half the size, with the primary image's colour and orientation (not its crop).
-        let id = f.image(spec.width / 2, spec.height / 2, spec.bit_depth, false, sample);
+        let id = f.image_chroma(spec.width / 2, spec.height / 2, spec.bit_depth, chroma, sample);
         if let Some(it) = f.items.iter_mut().find(|i| i.id == id) {
             it.props.extend(assoc.iter().filter(|a| !a.2).map(|&(i, e, _)| (i, e)));
         }

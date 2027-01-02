@@ -7,10 +7,12 @@
 //! never mistaken for one that was taken out here.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use lcc_catalog::{Album, AlbumId, Op, Photo, PhotoId, Source};
+use lcc_sync::Merge;
+use lcc_sync::clock::{Lww, device_tag};
 use lcc_sync::model::{Collection, CollectionKind, Grant, Mode, Take};
 use lcc_sync::pill::Depth;
 use lcc_sync::proto::{Batch, MAX_ITEMS};
@@ -24,8 +26,11 @@ use crate::Session;
 const UNFILED_EVERY: Duration = Duration::from_secs(5);
 /// A batch stays under this size (frames carry up to 64 MiB).
 const MAX_BATCH_BYTES: usize = 24 << 20;
-/// Files asked of a device at a time.
-const WANTS: usize = 24;
+/// Thumbnails asked of a device in one turn (the turn ends sooner when they take long, [`super::wire`]); before the
+/// next turn both sides tell each other what changed.
+const WANTS: usize = 512;
+/// Larger files (smart previews, originals) asked in one turn.
+const BIG_WANTS: usize = 24;
 /// How long a device that said it lacks a file isn't asked for it again.
 pub(super) const ASK_AGAIN: Duration = Duration::from_secs(600);
 
@@ -42,13 +47,21 @@ fn plain(a: &Album) -> bool {
 /// to its SHA-1 key (catalogues synced before photos were keyed by SHA-1, and photos hashed while
 /// the catalogue was closed).
 pub(super) fn index(s: &Session, lib: &mut Lib) {
+    index_photos(&s.catalog, lib);
+}
+
+pub(super) fn index_photos(cat: &lcc_catalog::Catalog, lib: &mut Lib) {
+    #[cfg(test)]
+    {
+        lib.walks.index += 1;
+    }
     lib.album_sig.clear();
     lib.keys.clear();
     lib.ids.clear();
     lib.alias.clear();
     lib.hints.clear();
-    for p in s.catalog.photos() {
-        if let Some(k) = record::key_of(p, &s.catalog)
+    for p in cat.photos() {
+        if let Some(k) = record::key_of(p, cat)
             && !lib.keys.contains_key(&k)
         {
             if let Some(old) = record::content_key(p).filter(|c| *c != k) {
@@ -63,12 +76,12 @@ pub(super) fn index(s: &Session, lib: &mut Lib) {
             lib.ids.insert(p.id, k);
         }
     }
-    wanting(lib);
+    lib.wanting = wanted_now(lib);
 }
 
-fn reindex(s: &Session, lib: &mut Lib, id: PhotoId) {
-    let p = s.catalog.photo(id);
-    let key = p.and_then(|p| record::key_of(p, &s.catalog));
+fn reindex(cat: &lcc_catalog::Catalog, lib: &mut Lib, id: PhotoId) {
+    let p = cat.photo(id);
+    let key = p.and_then(|p| record::key_of(p, cat));
     let old = lib.ids.get(&id).cloned();
     if old == key {
         return;
@@ -134,7 +147,7 @@ fn incoming_key(s: &mut Session, lib: &mut Lib, key: &str, info: &Value) -> Stri
             }
             let without_file = lib.replica.photos.get(h).is_some_and(|e| e.ghost.is_none() && e.have < Depth::Full);
             if without_file && s.apply_system(Op::SetSha1 { id, sha1: Some(sha1.clone()) }).is_ok() {
-                reindex(s, lib, id);
+                reindex(&s.catalog, lib, id);
                 crate::cmd::convert::queue_link_check(s, &[id]);
                 return lib.ids.get(&id).cloned().unwrap_or(k);
             }
@@ -172,21 +185,29 @@ pub(super) fn keep_was(s: &Session, lib: &mut Lib, key: &str, info: &Value) {
     };
     // (the name of another photo here stays that photo's)
     let Some(was) = was.filter(|w| !lib.keys.contains_key(*w) && !lib.replica.photos.contains_key(*w)).map(str::to_string) else { return };
-    let Some(e) = lib.replica.photos.get_mut(key) else { return };
-    e.was = Some(was.clone());
+    if !lib.replica.photos.contains_key(key) {
+        return;
+    }
+    lib.replica.set_was(key, &was);
     lib.alias.entry(was).or_insert_with(|| key.to_string());
 }
 
-/// The photos this device should hold more of than it does.
-fn wanting(lib: &mut Lib) {
-    let (r, opened) = (&lib.replica, &lib.opened);
+/// The photos this device should hold more of than it does. Gone through collection by collection, not photo by
+/// photo: asking each of a large library's photos which collections hold it costs many times as much.
+fn wanted_now(lib: &Lib) -> BTreeSet<String> {
+    let r = &lib.replica;
+    let short = |key: &str, wanted: Depth| lib.keys.contains_key(key) && r.photos.get(key).is_some_and(|e| e.ghost.is_none() && e.have < wanted);
+    let mut out = BTreeSet::new();
+    for (id, e) in &r.collections {
+        let wanted = e.c.depth_for(&r.device);
+        if wanted == Depth::None {
+            continue;
+        }
+        out.extend(r.members_of(id).filter(|k| short(k, wanted)).cloned());
+    }
     // (an opened photo is wanted at a preview at least: `Lib::depth_wanted`)
-    let wanted = |k: &String| {
-        let d = r.depth_wanted(k);
-        if opened.contains(k) { d.max(Depth::Preview) } else { d }
-    };
-    lib.wanting =
-        r.photos.iter().filter(|(k, e)| e.ghost.is_none() && lib.keys.contains_key(*k) && e.have < wanted(k)).map(|(k, _)| k.clone()).collect();
+    out.extend(lib.opened.iter().filter(|k| short(k, Depth::Preview)).cloned());
+    out
 }
 
 fn in_group(lib: &Lib) -> Option<Mode> {
@@ -213,11 +234,11 @@ pub(super) fn undecided(s: &Session, lib: &Lib) -> Vec<Value> {
 }
 
 /// Makes the catalogue's collection `album` a shared one (not allowed to anyone yet).
-pub(super) fn register(s: &Session, lib: &mut Lib, album: AlbumId) -> Result<String, String> {
+pub(super) fn register(cat: &lcc_catalog::Catalog, lib: &mut Lib, album: AlbumId) -> Result<String, String> {
     if let Some(id) = lib.replica.collection_of_album(album.0) {
         return Ok(id.to_string());
     }
-    let a = s.catalog.album(album).ok_or("no such collection")?;
+    let a = cat.album(album).ok_or("no such collection")?;
     if !plain(a) {
         return Err("smart collections and the Quick Collection don't sync".into());
     }
@@ -239,26 +260,202 @@ pub(super) fn register_all(s: &Session, lib: &mut Lib) {
     for a in albums {
         lib.replica.asked.insert(a.id.0);
         if mode == Mode::Catalogue {
-            let _ = register(s, lib, a.id);
+            let _ = register(&s.catalog, lib, a.id);
         }
     }
 }
 
-fn scan_photo(s: &Session, lib: &mut Lib, key: &str, now: u64) -> bool {
-    let Some(p) = lib.keys.get(key).and_then(|id| s.catalog.photo(*id)) else { return false };
-    let known = lib.replica.photos.get(key);
-    if known.is_some_and(|e| e.ghost.is_some()) {
+/// Whether the collections `key` is in are all other devices': (none of this device's own holds it and one of theirs
+/// does, one of those is taken here). An Immich album is no device's.
+fn others_only(lib: &Lib, key: &str) -> (bool, bool) {
+    let me = lib.replica.device.as_str();
+    let (mut own, mut others, mut taken) = (false, false, false);
+    for c in lib.replica.collections_of(key) {
+        if c.owner == me || c.is_immich() {
+            own = true;
+        } else {
+            others = true;
+            taken |= !c.gone() && c.take_of(me) != Take::None;
+        }
+    }
+    (others && !own, taken && !own)
+}
+
+/// Whether another device put `key` into a collection (a membership's stamp says which device made it).
+fn brought(lib: &Lib, key: &str) -> bool {
+    let me = device_tag(&lib.replica.device);
+    lib.replica.members.values().any(|m| m.get(key).is_some_and(|e| e.on.v && e.on.s.d != me))
+}
+
+/// Whether the file of `p` is this device's own, not one sync brought (under `<library>/Synced/`).
+fn own_copy(lib: &Lib, p: &Photo) -> bool {
+    !matches!(&p.source, Source::File { path } if Path::new(path).starts_with(lib.dir.join("Synced")))
+}
+
+/// The fields of a photo held here, as the replica is told of them. A copy of this device's own that isn't deleted says
+/// so from its first entry, so that no deletion made before reaches it; one sync brought doesn't: a deletion must.
+fn held_digests(lib: &Lib, p: &Photo, cat: &lcc_catalog::Catalog) -> Vec<(&'static str, u64, bool)> {
+    let mut fields = record::digests(p, cat);
+    if own_copy(lib, p) {
+        for f in fields.iter_mut().filter(|f| f.0 == "deleted") {
+            f.2 = false;
+        }
+    }
+    fields
+}
+
+/// Brings a photo held here into the replica. One that another device brings (into whosever collection, or `told`:
+/// sending its details) meets that device's for the first time ([`meet`]). `false`: the catalogue couldn't take it, and
+/// it is to be tried again.
+fn enter(s: &mut Session, lib: &mut Lib, key: &str, told: bool, now: u64) -> bool {
+    let Some(id) = lib.keys.get(key).copied() else { return true };
+    // (first: a removal undone here has its entry, and is no stray)
+    bring_back(lib, key, id);
+    if lib.replica.photos.contains_key(key) || (!told && stray(&s.catalog, lib, key)) {
+        return true;
+    }
+    let (others, taken) = others_only(lib, key);
+    if taken || (!others && (told || brought(lib, key))) {
+        return meet(s, lib, id, key);
+    }
+    // (in another device's collection that isn't taken here: nothing to enter until it is)
+    lib.dirty |= scan_photo(&s.catalog, lib, key, now);
+    true
+}
+
+/// The first meeting of a photo held here with another device's (`docs/sync.md` ▸ A photo both devices had): what is
+/// set here is entered so that it counts only where the other device has nothing. A photo of this device's own that is
+/// deleted is listed again, so that no deletion goes to the other device.
+fn meet(s: &mut Session, lib: &mut Lib, id: PhotoId, key: &str) -> bool {
+    if s.catalog.photo(id).is_some_and(|p| p.deleted && own_copy(lib, p)) && s.apply_system(Op::SetDeleted { id, deleted: false }).is_err() {
+        return false;
+    }
+    let Some(p) = s.catalog.photo(id) else { return true };
+    let have = if crate::remote::is_link_only(p) { Depth::Preview } else { Depth::Full };
+    let fields = held_digests(lib, p, &s.catalog);
+    lib.replica.first_meeting(key, &fields, have);
+    lib.dirty = true;
+    true
+}
+
+/// Takes the fields another device sent of photo `id` ([`lcc_sync::Replica::merge_field`]).
+#[allow(clippy::too_many_arguments)]
+fn take_fields<'a>(
+    s: &mut Session,
+    lib: &mut Lib,
+    key: &str,
+    id: PhotoId,
+    fields: impl Iterator<Item = (&'a String, &'a Lww<Value>)>,
+    from: &str,
+    from_name: &str,
+    now: u64,
+) {
+    for (name, lww) in fields.take(32) {
+        if !record::FIELDS.contains(&name.as_str()) {
+            continue;
+        }
+        let Some((mine, own)) = s.catalog.photo(id).and_then(|p| Some((record::value(p, &s.catalog, name)?.0, own_copy(lib, p)))) else {
+            continue;
+        };
+        let (value, new) = match lib.replica.merge_field(key, name, lww, Some(&mine), own, from) {
+            Merge::Keep => continue,
+            Merge::Take(v) => (v, false),
+            Merge::New(v) => (v, true),
+        };
+        if name == "develop"
+            && (lib.replica.first_word_at_stake(key, name, lww.s) || lib.replica.owes(from, key))
+            && lcc_sync::digest(&mine) != lcc_sync::digest(&value)
+        {
+            record::keep_version(s, id, from_name);
+        }
+        if let Err(e) = record::apply(s, id, name, &value) {
+            // this field stays as it is here (and is not confirmed as taken over)
+            log::warn!("sync: {e}");
+            continue;
+        }
+        let d = s.catalog.photo(id).map_or(0, |p| record::digest(p, &s.catalog, name));
+        if new {
+            lib.replica.new_field(key, name, d, lww.s, now);
+        } else {
+            lib.replica.accept_field(key, name, d, lww.s, from, now);
+        }
+    }
+}
+
+/// Whether `key` is a photo a received batch brought that the replica doesn't know: listed under `Synced/`, without a
+/// file. (A batch of over 4 MB is several records in the catalogue's log, and a kill can leave only some.) It is left
+/// alone until the sender's next batch names it: as a photo of this device's own, its values would beat the sender's.
+fn stray(cat: &lcc_catalog::Catalog, lib: &Lib, key: &str) -> bool {
+    !lib.replica.photos.contains_key(key)
+        && lib.keys.get(key).and_then(|id| cat.photo(*id)).is_some_and(|p| match &p.source {
+            Source::File { path } => std::path::Path::new(path).starts_with(lib.dir.join("Synced")) && !std::path::Path::new(path).exists(),
+            _ => false,
+        })
+}
+
+/// The removal of photo `id` was undone: its replica entry is put back as it was.
+fn bring_back(lib: &mut Lib, key: &str, id: PhotoId) -> bool {
+    if lib.removed.get(&id).is_none_or(|(k, _)| k != key) {
+        return false;
+    }
+    let Some((_, entry)) = lib.removed.remove(&id) else { return false };
+    lib.replica.restore_photo(key, entry);
+    lib.dirty = true;
+    true
+}
+
+/// Forgets the replica's entries of photos that are no longer in the catalogue, so that a photo imported again is
+/// newly met and its blank values don't replace another device's (`docs/sync.md` ▸ A photo removed and imported
+/// again). `gone`: the photos removed since the last look, each with its key; their entries are kept in memory, for
+/// an undo. A removal this session didn't see is found by the key alone.
+fn forget_removed(cat: &lcc_catalog::Catalog, lib: &mut Lib, gone: Vec<(PhotoId, String)>) {
+    for (id, key) in gone {
+        if lib.replica.photos.get(&key).is_some_and(|e| e.ghost.is_none())
+            && cat.photo(id).is_none()
+            && let Some(entry) = lib.replica.forget_photo(&key)
+        {
+            lib.removed.insert(id, (key, entry));
+            lib.dirty = true;
+        }
+    }
+    let lost: Vec<String> =
+        lib.replica.photos.iter().filter(|(k, e)| e.ghost.is_none() && !lib.keys.contains_key(*k)).map(|(k, _)| k.clone()).collect();
+    for key in lost {
+        lib.replica.forget_photo(&key);
+        lib.dirty = true;
+    }
+}
+
+fn scan_photo(cat: &lcc_catalog::Catalog, lib: &mut Lib, key: &str, now: u64) -> bool {
+    let Some(&id) = lib.keys.get(key) else { return false };
+    if lib.replica.photos.get(key).is_some_and(|e| e.ghost.is_some()) {
         // told of before it was imported here: `reconcile` joins the two
+        return false;
+    }
+    let back = bring_back(lib, key, id);
+    if stray(cat, lib, key) {
+        return back;
+    }
+    let Some(p) = cat.photo(id) else { return back };
+    let known = lib.replica.photos.get(key);
+    if known.is_none() && others_only(lib, key).0 {
+        // the first meeting is `enter`'s, which may have to change the catalogue
         return false;
     }
     // a photo imported here holds its original (a link-only one, Immich's preview)
     let link_only = crate::remote::is_link_only(p);
     let have = if link_only { Depth::Preview } else { known.map_or(Depth::Full, |e| e.have) };
-    lib.replica.local_photo(key, &record::digests(p, &s.catalog), have, now)
+    let fields = held_digests(lib, p, cat);
+    if known.is_none() && lib.replica.was_listed(key) {
+        // here before, removed and imported again: what it holds counts as at a first meeting
+        lib.replica.first_meeting(key, &fields, have);
+        return true;
+    }
+    lib.replica.local_photo(key, &fields, have, now) || back
 }
 
 /// Compares one shared collection's photos with how they were, and tells the replica.
-fn scan_members(s: &Session, lib: &mut Lib, id: &str, cur: BTreeSet<String>, now: u64) -> bool {
+fn scan_members(cat: &lcc_catalog::Catalog, lib: &mut Lib, id: &str, cur: BTreeSet<String>, now: u64) -> bool {
     let me = lib.replica.device.clone();
     let may_add = lib.replica.collection(id).is_some_and(|c| c.may_add(&me));
     let mut changed = false;
@@ -273,12 +470,23 @@ fn scan_members(s: &Session, lib: &mut Lib, id: &str, cur: BTreeSet<String>, now
         };
         let immich = lib.replica.collection(id).is_some_and(|c| c.is_immich());
         for k in adds {
-            changed |= scan_photo(s, lib, &k, now);
+            if let Some(id) = lib.keys.get(&k).copied() {
+                changed |= bring_back(lib, &k, id);
+            }
+            if stray(cat, lib, &k) {
+                continue;
+            }
+            changed |= scan_photo(cat, lib, &k, now);
             changed |= lib.replica.set_member(id, &k, true, now);
             if immich {
                 // to the server: uploaded unless Immich has it, then put into the album
                 lib.immich_out.push((id.to_string(), k, true));
             }
+        }
+        // (a photo that left a collection may now be in none: looked at in this same look, so that a move is not told
+        // as a removal)
+        if !removes.is_empty() {
+            lib.unfiled_at = None;
         }
         for k in removes {
             changed |= lib.replica.set_member(id, &k, false, now);
@@ -299,14 +507,14 @@ fn signature(a: &Album) -> (usize, u64) {
     (a.photos.len(), a.photos.iter().fold(0u64, |h, p| h.wrapping_mul(31).wrapping_add(p.0)))
 }
 
-fn scan_albums(s: &Session, lib: &mut Lib, mode: Mode, now: u64) -> bool {
+fn scan_albums(cat: &lcc_catalog::Catalog, lib: &mut Lib, mode: Mode, now: u64) -> bool {
     let me = lib.replica.device.clone();
     let mut changed = false;
     if mode == Mode::Catalogue {
-        let mut fresh: Vec<&Album> = s.catalog.albums().filter(|a| plain(a) && lib.replica.collection_of_album(a.id.0).is_none()).collect();
+        let mut fresh: Vec<&Album> = cat.albums().filter(|a| plain(a) && lib.replica.collection_of_album(a.id.0).is_none()).collect();
         fresh.sort_by_key(|a| (!a.folder, a.id));
         for a in fresh {
-            changed |= register(s, lib, a.id).is_ok();
+            changed |= register(cat, lib, a.id).is_ok();
         }
     }
     let mapped: Vec<(String, u64)> = lib.replica.albums.iter().map(|(id, a)| (id.clone(), *a)).collect();
@@ -315,7 +523,7 @@ fn scan_albums(s: &Session, lib: &mut Lib, mode: Mode, now: u64) -> bool {
             lib.replica.albums.remove(&id);
             continue;
         };
-        let Some(a) = s.catalog.album(AlbumId(album)) else {
+        let Some(a) = cat.album(AlbumId(album)) else {
             // removed here: the owner's removal goes to every device; another device just stops taking it
             if c.owner == me {
                 let _ = lib.replica.set_collection_deleted(&id, true, now);
@@ -345,7 +553,7 @@ fn scan_albums(s: &Session, lib: &mut Lib, mode: Mode, now: u64) -> bool {
         }
         lib.album_sig.insert(album, sig);
         let cur = album_keys(lib, a);
-        changed |= scan_members(s, lib, &id, cur, now);
+        changed |= scan_members(cat, lib, &id, cur, now);
     }
     // the photos in no collection, when this device shares them
     let unfiled = format!("unfiled:{me}");
@@ -353,20 +561,37 @@ fn scan_albums(s: &Session, lib: &mut Lib, mode: Mode, now: u64) -> bool {
         && lib.unfiled_at.is_none_or(|t| t.elapsed() >= UNFILED_EVERY)
     {
         lib.unfiled_at = Some(Instant::now());
-        let cur: BTreeSet<String> = s
-            .catalog
+        // (one the sharer removed is not this device's to share: `cleanup`)
+        let gone = super::cleanup::removed_elsewhere(lib);
+        let cur: BTreeSet<String> = cat
             .photos()
-            .filter(|p| !p.deleted && !p.local && s.catalog.albums_of(p.id).is_empty())
-            .filter_map(|p| lib.ids.get(&p.id).cloned())
+            .filter(|p| !p.deleted && !p.local && cat.albums_of(p.id).is_empty())
+            .filter_map(|p| {
+                let key = lib.ids.get(&p.id)?;
+                (!gone.contains_key(key) || !super::cleanup::without_original(lib, p)).then(|| key.clone())
+            })
             .collect();
-        changed |= scan_members(s, lib, &unfiled, cur, now);
+        changed |= scan_members(cat, lib, &unfiled, cur, now);
     }
     changed
 }
 
 /// Tells the replica what changed in the catalogue since it last looked. Says whether anything did.
 pub(super) fn scan(s: &Session, lib: &mut Lib) -> bool {
-    let rev = s.catalog.revision;
+    look(&s.catalog, lib)
+}
+
+/// The first look at a catalogue just opened: the walks over all its photos, which take seconds in a large one.
+/// `cat` may be a copy of the open catalogue: the next [`scan`] finds what changed since by its revision.
+pub(super) fn first_look(cat: &lcc_catalog::Catalog, lib: &mut Lib) {
+    index_photos(cat, lib);
+    if look(cat, lib) {
+        super::touched(lib);
+    }
+}
+
+fn look(cat: &lcc_catalog::Catalog, lib: &mut Lib) -> bool {
+    let rev = cat.revision;
     if lib.revision == Some(rev) {
         return false;
     }
@@ -375,32 +600,49 @@ pub(super) fn scan(s: &Session, lib: &mut Lib) -> bool {
         return false;
     };
     let now = now_ms();
-    let touched = lib.revision.and_then(|r| s.catalog.touched_since(r));
+    // (albums are compared one by one below, so a change of theirs alone, as each batch of photo details from another
+    // device makes, doesn't call for a look at every photo)
+    let touched = lib
+        .revision
+        .and_then(|r| cat.photos_touched_since(r))
+        // (a photo that is gone may leave its key to another import of the same bytes, which only a full walk finds)
+        .filter(|ids| !ids.iter().any(|id| lib.ids.contains_key(id) && cat.photo(*id).is_none()));
     match &touched {
         Some(ids) => {
             for id in ids {
-                reindex(s, lib, *id);
+                reindex(cat, lib, *id);
             }
         }
-        None => index(s, lib),
+        None => {
+            // (before the keys are read again: which photos are gone)
+            let gone: Vec<(PhotoId, String)> = lib.ids.iter().filter(|(id, _)| cat.photo(**id).is_none()).map(|(id, k)| (*id, k.clone())).collect();
+            index_photos(cat, lib);
+            // (one of them may have been in no collection: that is looked at now, so that its removal is told)
+            if !gone.is_empty() {
+                lib.unfiled_at = None;
+            }
+            forget_removed(cat, lib, gone);
+        }
     }
-    let mut changed = scan_albums(s, lib, mode, now);
+    let mut changed = scan_albums(cat, lib, mode, now);
     match touched {
         Some(ids) => {
             for id in ids {
                 // (a photo an Immich album lists comes into the replica when it is imported here)
                 if let Some(key) = lib.ids.get(&id).cloned()
-                    && (lib.replica.photos.contains_key(&key) || lib.replica.collections_of(&key).next().is_some())
+                    // (one that was in a collection too: imported again, it is entered now, so that edits made
+                    // before it is shared again count as edits)
+                    && (lib.replica.photos.contains_key(&key) || lib.replica.was_listed(&key))
                 {
-                    changed |= scan_photo(s, lib, &key, now);
+                    changed |= scan_photo(cat, lib, &key, now);
                 }
             }
         }
         None => {
-            let members: BTreeSet<&String> = lib.replica.members.values().flat_map(|m| m.iter().filter(|(_, e)| e.on.v).map(|(k, _)| k)).collect();
+            let members: BTreeSet<&String> = lib.replica.members.values().flat_map(|m| m.keys()).collect();
             let keys: BTreeSet<String> = lib.replica.photos.keys().chain(members).filter(|k| lib.keys.contains_key(*k)).cloned().collect();
             for key in keys {
-                changed |= scan_photo(s, lib, &key, now);
+                changed |= scan_photo(cat, lib, &key, now);
             }
         }
     }
@@ -409,7 +651,7 @@ pub(super) fn scan(s: &Session, lib: &mut Lib) -> bool {
 }
 
 /// What another device is told of photo `p`, known here as `key`: its facts and its fields.
-fn photo_record(s: &Session, lib: &Lib, key: &str, p: &Photo) -> (Value, BTreeMap<String, Value>) {
+pub(super) fn photo_record(s: &Session, lib: &Lib, key: &str, p: &Photo) -> (Value, BTreeMap<String, Value>) {
     let mut info = record::info(p);
     let was = lib.replica.photos.get(key).and_then(|e| e.was.as_deref()).filter(|was| p.content_hash.as_deref() != Some(*was));
     if let (Some(was), Some(facts)) = (was, info.as_object_mut()) {
@@ -444,6 +686,11 @@ pub(super) fn prepare(s: &Session, lib: &Lib, peer: &str) -> (Batch, Outgoing) {
             Some((_, a)) if !left && r.in_group_with(peer) && !lib.share_sent.contains(peer) => a.clone(),
             _ => Vec::new(),
         };
+        // (a photo there is no record of isn't sent: this batch doesn't make its first words heard)
+        let sent: std::collections::BTreeSet<&str> =
+            items.iter().filter_map(|i| if let Item::Photo { key, .. } = i { Some(key.as_str()) } else { None }).collect();
+        out.refs.retain(|x| !matches!(x, Ref::Photo(key) if !sent.contains(key.as_str())));
+        drop(sent);
         return (Batch { items, upto: out.upto, more: out.more, ack: None, accounts }, out);
     }
 }
@@ -502,23 +749,12 @@ pub(super) fn apply(s: &mut Session, lib: &mut Lib, peer: &lcc_peer::Peer, batch
             }
             Item::Photo { key, info, fields, .. } => {
                 let key = &incoming_key(s, lib, key, info);
+                // held here but not yet in the replica: what this device has set on it is entered first
+                enter(s, lib, key, true, now);
                 match lib.keys.get(key).copied() {
-                    Some(id) if lib.replica.photos.get(key).is_none_or(|e| e.ghost.is_none()) => {
-                        for (name, lww) in fields.iter().take(32) {
-                            if !record::FIELDS.contains(&name.as_str()) || !lib.replica.incoming_wins(key, name, lww) {
-                                continue;
-                            }
-                            if name == "develop" && lib.replica.owes(from, key) {
-                                record::keep_version(s, id, &peer.name);
-                            }
-                            if let Err(e) = record::apply(s, id, name, &lww.v) {
-                                // this field stays as it is here (and is not confirmed as taken over)
-                                log::warn!("sync: {e}");
-                                continue;
-                            }
-                            let d = s.catalog.photo(id).map_or(0, |p| record::digest(p, &s.catalog, name));
-                            lib.replica.accept_field(key, name, d, lww.s, from, now);
-                        }
+                    Some(id) if lib.replica.photos.get(key).is_some_and(|e| e.ghost.is_none()) => {
+                        take_fields(s, lib, key, id, fields.iter(), from, &peer.name, now);
+                        lib.replica.answer_first_meeting(key, fields, from);
                         keep_was(s, lib, key, info);
                     }
                     _ => {
@@ -533,6 +769,11 @@ pub(super) fn apply(s: &mut Session, lib: &mut Lib, peer: &lcc_peer::Peer, batch
     let idle = earlier.is_empty() && batch.items.is_empty() && lib.reconciled == Some((s.catalog.revision, lib.generation));
     if !idle {
         reconcile(s, lib);
+    }
+    // (what was left as it was must be what a walk would have found)
+    #[cfg(test)]
+    if idle {
+        assert_eq!(lib.wanting, wanted_now(lib), "the photos still wanted, kept up to date without a walk");
     }
     if let Some(t) = ahead
         && lib.held_told.insert(from.to_string())
@@ -585,44 +826,54 @@ pub(super) fn synced_path(s: &Session, lib: &Lib, listed: &mut Option<HashSet<Pa
 }
 
 /// A photo another device told of comes into the catalogue (its file follows).
-fn adopt(s: &mut Session, lib: &mut Lib, listed: &mut Option<HashSet<PathBuf>>, key: &str) {
-    let Some(ghost) = lib.replica.photos.get(key).and_then(|e| e.ghost.clone()) else { return };
-    let (id, have) = match lib.keys.get(key).copied() {
-        // imported here meanwhile: the same photo
-        Some(id) => (id, Depth::Full),
-        None => {
-            let name = ghost.info.get("file_name").and_then(Value::as_str).unwrap_or_default().to_string();
-            let id = s.catalog.alloc_photo_id();
-            let imported = (s.clock)();
-            let photo = match record::photo_from(&ghost.info, key, id, "", &imported) {
-                Ok(mut p) => {
-                    p.source = Source::File { path: synced_path(s, lib, listed, &p.file_name, key).to_string_lossy().to_string() };
-                    p
-                }
-                Err(e) => {
-                    log::warn!("sync: `{name}` from another device can't be listed: {e}");
-                    // (not tried again every time: the record stays as it was told)
-                    return;
-                }
-            };
-            let at = match &photo.source {
-                Source::File { path } => Some(PathBuf::from(path)),
-                _ => None,
-            };
-            if let Err(e) = s.apply_system(Op::AddPhoto { photo: Box::new(photo) }) {
-                log::warn!("sync: `{name}` from another device can't be listed: {e}");
-                return;
-            }
-            if let (Some(at), Some(listed)) = (at, listed.as_mut()) {
-                listed.insert(at);
-            }
-            lib.keys.insert(key.to_string(), id);
-            lib.ids.insert(id, key.to_string());
-            // a connected Immich server that has the same original links it (no upload, no second asset)
-            crate::cmd::convert::queue_link_check(s, &[id]);
-            (id, Depth::None)
+/// `false`: the catalogue couldn't take it, and it is to be tried again.
+fn adopt(s: &mut Session, lib: &mut Lib, listed: &mut Option<HashSet<PathBuf>>, key: &str) -> bool {
+    let Some(ghost) = lib.replica.photos.get(key).and_then(|e| e.ghost.clone()) else { return true };
+    if let Some(id) = lib.keys.get(key).copied() {
+        // imported here meanwhile: the same photo, met for the first time
+        let (from, told) = lib.replica.photos.get(key).map_or_else(Default::default, |e| {
+            let told: BTreeMap<String, Lww<Value>> =
+                ghost.values.iter().filter_map(|(n, v)| e.fields.get(n).map(|f| (n.clone(), Lww::new(v.clone(), f.s)))).collect();
+            (e.via.clone().unwrap_or_default(), told)
+        });
+        // (a removal undone after the other device told of the photo: what it said meets the entry as it was)
+        let met = bring_back(lib, key, id) || meet(s, lib, id, key);
+        if met {
+            let name = lib.replica.group.as_ref().and_then(|g| g.name_of(&from)).unwrap_or("another device").to_string();
+            take_fields(s, lib, key, id, told.iter(), &from, &name, now_ms());
+            keep_was(s, lib, key, &ghost.info);
+        }
+        return met;
+    }
+    let name = ghost.info.get("file_name").and_then(Value::as_str).unwrap_or_default().to_string();
+    let id = s.catalog.alloc_photo_id();
+    let imported = (s.clock)();
+    let photo = match record::photo_from(&ghost.info, key, id, "", &imported) {
+        Ok(mut p) => {
+            p.source = Source::File { path: synced_path(s, lib, listed, &p.file_name, key).to_string_lossy().to_string() };
+            p
+        }
+        Err(e) => {
+            log::warn!("sync: `{name}` from another device can't be listed: {e}");
+            // (not tried again every time: the record stays as it was told)
+            return true;
         }
     };
+    let at = match &photo.source {
+        Source::File { path } => Some(PathBuf::from(path)),
+        _ => None,
+    };
+    if let Err(e) = s.apply_system(Op::AddPhoto { photo: Box::new(photo) }) {
+        log::warn!("sync: `{name}` from another device can't be listed: {e}");
+        return false;
+    }
+    if let (Some(at), Some(listed)) = (at, listed.as_mut()) {
+        listed.insert(at);
+    }
+    lib.keys.insert(key.to_string(), id);
+    lib.ids.insert(id, key.to_string());
+    // a connected Immich server that has the same original links it (no upload, no second asset)
+    crate::cmd::convert::queue_link_check(s, &[id]);
     for (name, v) in &ghost.values {
         if record::FIELDS.contains(&name.as_str())
             && let Err(e) = record::apply(s, id, name, v)
@@ -632,15 +883,22 @@ fn adopt(s: &mut Session, lib: &mut Lib, listed: &mut Option<HashSet<PathBuf>>, 
     }
     let digests: Vec<(&str, u64)> =
         s.catalog.photo(id).map(|p| record::digests(p, &s.catalog).into_iter().map(|(n, d, _)| (n, d)).collect()).unwrap_or_default();
-    lib.replica.adopt(key, &digests, have);
+    lib.replica.adopt(key, &digests, Depth::None);
     keep_was(s, lib, key, &ghost.info);
+    true
 }
 
 /// Brings the catalogue in line with the replica: the collections other devices own, the photos
 /// they told of that this device takes, and which photos are in each shared collection.
 pub(crate) fn reconcile(s: &mut Session, lib: &mut Lib) {
+    #[cfg(test)]
+    {
+        lib.walks.reconcile += 1;
+    }
     let Some(mode) = in_group(lib) else { return };
     let me = lib.replica.device.clone();
+    // whether something couldn't be brought in line: the next round then tries again
+    let mut failed = false;
     // collections of other devices → collections of the catalogue (sets first)
     let mut ids: Vec<(bool, String)> = lib.replica.collections.iter().map(|(id, e)| (e.c.kind != CollectionKind::Set, id.clone())).collect();
     ids.sort();
@@ -691,10 +949,12 @@ pub(crate) fn reconcile(s: &mut Session, lib: &mut Lib) {
                     lib.replica.albums.insert(id.clone(), aid.0);
                     lib.replica.asked.insert(aid.0);
                     lib.base.insert(id.clone(), BTreeSet::new());
+                } else {
+                    failed = true;
                 }
             }
             (false, Some(a)) => {
-                let _ = s.apply_system(Op::RemoveAlbum { id: AlbumId(a) });
+                failed |= s.apply_system(Op::RemoveAlbum { id: AlbumId(a) }).is_err();
                 lib.replica.albums.remove(&id);
                 lib.base.remove(&id);
                 lib.album_sig.remove(&a);
@@ -702,7 +962,7 @@ pub(crate) fn reconcile(s: &mut Session, lib: &mut Lib) {
             (true, Some(a)) => {
                 let name = display_name(lib, &c);
                 if s.catalog.album(AlbumId(a)).is_some_and(|x| x.name != name) {
-                    let _ = s.apply_system(Op::RenameAlbum { id: AlbumId(a), name });
+                    failed |= s.apply_system(Op::RenameAlbum { id: AlbumId(a), name }).is_err();
                 }
             }
             (false, None) => {}
@@ -715,7 +975,19 @@ pub(crate) fn reconcile(s: &mut Session, lib: &mut Lib) {
         lib.replica.ghosts().filter(|k| lib.keys.contains_key(*k) || lib.replica.depth_from_peers(k) >= Depth::Thumb).cloned().collect();
     let mut listed = None;
     for key in ghosts {
-        adopt(s, lib, &mut listed, &key);
+        failed |= !adopt(s, lib, &mut listed, &key);
+    }
+    // a collection's photo that is held here comes into the replica: the other devices are told what is set on it
+    // here, and it isn't asked for
+    let held: Vec<String> = lib
+        .replica
+        .members
+        .values()
+        .flat_map(|m| m.iter().filter(|(k, e)| e.on.v && lib.keys.contains_key(*k) && !lib.replica.photos.contains_key(*k)).map(|(k, _)| k.clone()))
+        .collect();
+    let now = now_ms();
+    for key in held {
+        failed |= !enter(s, lib, &key, false, now);
     }
     // which photos are in each shared collection
     let mapped: Vec<(String, u64)> = lib.replica.albums.iter().map(|(id, a)| (id.clone(), *a)).collect();
@@ -739,6 +1011,7 @@ pub(crate) fn reconcile(s: &mut Session, lib: &mut Lib) {
             }
         }
         if changed && s.apply_system(Op::SetAlbumPhotos { id: AlbumId(album), photos }).is_err() {
+            failed = true;
             continue;
         }
         // (a collection `scan` hasn't looked at yet keeps its first look: what is in it now is new to the replica)
@@ -751,8 +1024,8 @@ pub(crate) fn reconcile(s: &mut Session, lib: &mut Lib) {
             lib.base.insert(id, now);
         }
     }
-    wanting(lib);
-    lib.reconciled = Some((s.catalog.revision, lib.generation));
+    lib.wanting = wanted_now(lib);
+    lib.reconciled = (!failed).then_some((s.catalog.revision, lib.generation));
 }
 
 /// The files to ask `peer` for.
@@ -763,8 +1036,10 @@ pub(super) fn wants(s: &Session, lib: &mut Lib, peer: &str) -> Vec<Want> {
     let mut out = Vec::new();
     // photos opened in the editor first (latest first), then the rest in order
     let opened = lib.opened.iter().filter(|k| lib.wanting.contains(*k));
+    // what is left of the turn, in thumbnails
+    let mut room = WANTS;
     for key in opened.chain(lib.wanting.iter().filter(|k| !lib.opened.contains(*k))) {
-        if out.len() >= WANTS {
+        if room == 0 {
             break;
         }
         if lib.missing.contains_key(&(peer.to_string(), key.clone())) {
@@ -772,6 +1047,7 @@ pub(super) fn wants(s: &Session, lib: &mut Lib, peer: &str) -> Vec<Want> {
         }
         let Some(p) = lib.keys.get(key).and_then(|id| s.catalog.photo(*id)) else { continue };
         let Source::File { path } = &p.source else { continue };
+        let had = out.len();
         match lib.depth_from_peers(key) {
             // (a link-only photo's original comes from Immich, and its file here is the preview)
             Depth::Full if !path.is_empty() && !crate::remote::is_link_only(p) => {
@@ -788,6 +1064,9 @@ pub(super) fn wants(s: &Session, lib: &mut Lib, peer: &str) -> Vec<Want> {
                 }
             }
             _ => {}
+        }
+        if let Some(w) = out.get(had..).and_then(<[Want]>::first) {
+            room = room.saturating_sub(if w.depth == Depth::Thumb { 1 } else { WANTS.div_ceil(BIG_WANTS) });
         }
     }
     out

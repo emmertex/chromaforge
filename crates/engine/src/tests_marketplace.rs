@@ -262,6 +262,14 @@ fn the_automatic_pass_leaves_a_signed_version_of_an_unsigned_plug_in() {
     assert!(r["waiting"][0]["why"].as_str().is_some_and(|w| w.contains("was installed unsigned")), "{r}");
     let now = listed(&mut s, id).unwrap();
     assert_eq!((now["version"].as_str(), now["signer"].clone()), (Some("1.0.0"), Value::Null), "{now}");
+    // a command without the yes is asked for it, not answered with a raw error
+    let asked = s.execute("marketplace.install", &json!({"id": id})).unwrap();
+    assert_eq!(
+        (&asked["installed"], &asked["needs"], &asked["signer"], &asked["pinned"]),
+        (&json!(false), &json!("signer"), &json!(fp), &Value::Null),
+        "{asked}"
+    );
+    assert!(asked["reason"].as_str().is_some_and(|w| w.contains("was installed unsigned")), "{asked}");
     // the user's own yes pins it
     s.execute("marketplace.install", &json!({"id": id, "acceptSigner": fp})).unwrap();
     assert_eq!(listed(&mut s, id).unwrap()["signer"], fp);

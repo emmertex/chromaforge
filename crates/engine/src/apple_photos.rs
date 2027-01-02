@@ -189,7 +189,7 @@ pub fn explain(out: &Output, album: &str) -> String {
         _ => {
             let detail = out.stderr.lines().map(str::trim).find(|l| !l.is_empty());
             match (detail, out.status) {
-                (Some(d), _) => format!("Adding to Apple Photos failed: {d}"),
+                (Some(d), _) => format!("Adding to Apple Photos failed: {}", shown(d)),
                 (None, Some(code)) => format!("Adding to Apple Photos failed (osascript exited with {code})."),
                 (None, None) => "Adding to Apple Photos failed (osascript was stopped).".into(),
             }
@@ -243,9 +243,9 @@ impl Imported {
     }
 }
 
-/// The longest path [`check`] accepts, in bytes: macOS opens no file at a longer one (its
-/// `PATH_MAX` is 1,024 including the terminator), so a request carrying one is wrong, and each
-/// path in an osascript run's arguments is bounded for [`BATCH`].
+/// The longest path [`check`] accepts, in bytes: macOS's `PATH_MAX` (1,024, terminator included),
+/// so a longer one names no file macOS opens and a request carrying it is wrong, and each path in
+/// an osascript run's arguments is bounded for [`BATCH`].
 pub const MAX_PATH_BYTES: usize = 1024;
 
 /// The longest album name [`check_album`] accepts, in bytes (4,096: far above any name a person
@@ -311,7 +311,8 @@ pub const BATCH: usize = 200;
 struct Progress {
     /// The media items the finished batches added.
     ids: Vec<String>,
-    /// Files in those batches (all of them were sent to Photos; duplicates it skipped add no item).
+    /// Files in those batches: all of them were sent to Photos; duplicates it skipped add no item.
+    /// The files of a batch that then failed are not counted, though Photos may have some.
     files_sent: usize,
 }
 
@@ -329,6 +330,8 @@ fn execute(runner: &Runner, paths: &[String], album: &str, progress: &Mutex<Prog
     for (i, batch) in paths.chunks(BATCH).enumerate() {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         let out = if left.is_zero() { Err(RunError::Timeout(limit)) } else { runner(&osascript_args(album, batch), left) };
+        // a batch handed to the runner may be partly or wholly in Photos, whatever the error says
+        let handed = !left.is_zero() && !matches!(out, Err(RunError::NoPhotos));
         let failed = match out {
             Ok(out) if out.status == Some(0) => {
                 let mut g = progress_of(progress);
@@ -345,13 +348,19 @@ fn execute(runner: &Runner, paths: &[String], album: &str, progress: &Mutex<Prog
             return Err(failed);
         }
         let g = progress_of(progress);
-        let rest = paths.len().saturating_sub(g.files_sent);
-        return Err(format!(
-            "{failed} (Photos had added {} item(s) for the first {} of the {} files before that; the other {rest} were not sent. export.photosImports lists the items it added.)",
-            g.ids.len(),
-            g.files_sent,
-            paths.len()
-        ));
+        let unsure = if handed { batch.len() } else { 0 };
+        let rest = paths.len().saturating_sub(g.files_sent).saturating_sub(unsure);
+        let mut message =
+            format!("{failed} (Photos had added {} item(s) for the first {} of the {} files before that.", g.ids.len(), g.files_sent, paths.len());
+        if unsure > 0 {
+            message +=
+                &format!(" The next {unsure} were in the batch that failed and may or may not be in Photos: check there before adding them again.");
+        }
+        if rest > 0 {
+            message += &format!(" The other {rest} were not sent.");
+        }
+        message += " export.photosImports lists the items it added.)";
+        return Err(message);
     }
     let ids = std::mem::take(&mut progress_of(progress).ids);
     Ok(Imported { ids, requested: paths.len(), album: (!album.is_empty()).then(|| album.to_string()) })
@@ -453,7 +462,8 @@ impl ImportJob {
 
     /// `{job, running, requested, album}` (`exporting: true` while an export is still writing its
     /// files), and once finished `{imported, ids, warning?}`, `{error}` (plus `{imported, ids, filesSent}`
-    /// when earlier batches had already been added) or `{skipped}`.
+    /// when earlier batches had already been added: `filesSent` counts the files of the finished
+    /// batches only, and Photos may also have some of the batch that failed) or `{skipped}`.
     pub fn json(&self) -> Value {
         let mut v = json!({"job": self.id, "running": true, "requested": self.requested(), "album": self.album});
         if self.exporting.load(Ordering::Relaxed) {
@@ -471,7 +481,8 @@ impl ImportJob {
                 v["running"] = json!(false);
                 v["error"] = json!(e);
                 // a later batch failed after earlier ones were added: say what Photos has, and how
-                // many of the files (in request order) were sent, so a retry can leave them out
+                // many of the files (in request order) are in finished batches, so a retry can
+                // leave them out
                 let done = progress_of(&self.progress);
                 if done.files_sent > 0 {
                     v["imported"] = json!(done.ids.len());
@@ -998,6 +1009,9 @@ mod tests {
         says("execution error: File not found (-43)", "couldn't find a file");
         says("execution error: Photos got an error: Something odd happened. (-2700)", "Something odd happened");
         assert!(explain(&Output { status: Some(3), ..Default::default() }, "").contains("exited with 3"));
+        // osascript's own words are quoted to a bound, like a path's
+        let long = explain(&failed(&"x".repeat(100_000)), "");
+        assert!(long.ends_with('…') && long.chars().count() < 300, "{}", long.len());
         assert!(explain(&Output { status: None, ..Default::default() }, "").contains("stopped"));
         assert!(explain_run_error(&RunError::NoPhotos).contains("couldn't be found"));
         assert!(explain_run_error(&RunError::Spawn("denied".into())).contains("denied"));
@@ -1081,11 +1095,16 @@ mod tests {
             Ok(Output { status: Some(0), stdout: (0..files).map(|i| format!("ID-{i}\n")).collect(), stderr: String::new() })
         });
         let e = run(&runner, &paths[..450], "Big").unwrap_err();
-        assert!(
-            e.contains("cancelled") && e.contains("200 item(s) for the first 200 of the 450 files") && e.contains("the other 250 were not sent"),
-            "{e}"
-        );
+        // the failed batch was handed to Photos: it is not among the files "not sent"
+        assert!(e.contains("cancelled") && e.contains("200 item(s) for the first 200 of the 450 files"), "{e}");
+        assert!(e.contains("The next 200 were in the batch that failed and may or may not be in Photos"), "{e}");
+        assert!(e.contains("The other 50 were not sent"), "{e}");
         assert_eq!(*calls.lock().unwrap(), 2, "nothing more is sent after a failed batch");
+
+        // the last batch failing: no file is left to call "not sent"
+        *calls.lock().unwrap() = 0;
+        let e = run(&runner, &paths[..250], "Big").unwrap_err();
+        assert!(e.contains("The next 50 were in the batch that failed") && !e.contains("not sent"), "{e}");
 
         // the batches share the request's one deadline: time a batch takes comes off the next one's
         let limits = Arc::new(Mutex::new(Vec::<Duration>::new()));

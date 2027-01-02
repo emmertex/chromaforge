@@ -25,6 +25,10 @@ use crate::error::{PsdError, Result};
 use crate::header::Version;
 use crate::io::{Reader, read_utf16_name};
 
+/// The only pattern record version read and written. The TIFF byte-order walker (`tiff.rs`) refuses the same others.
+pub(crate) const PATTERN_VERSION: u32 = 1;
+/// The only virtual memory array list version read and written.
+pub(crate) const ARRAY_LIST_VERSION: u32 = 3;
 /// Longest pattern name read, in UTF-16 code units, and the longest one written (counting its NUL).
 const MAX_NAME_UNITS: usize = 65_536;
 /// Largest pattern edge accepted (Photoshop's own limit is far lower).
@@ -112,7 +116,7 @@ fn read_rect(r: &mut Reader<'_>) -> Result<[i32; 4]> {
 
 fn read_pattern(r: &mut Reader<'_>, budget: &mut PatternBudget) -> Result<PsdPattern> {
     let version = r.u32()?;
-    if version != 1 {
+    if version != PATTERN_VERSION {
         return Err(PsdError::invalid(format!("pattern version {version}")));
     }
     let mode = r.u32()?;
@@ -137,7 +141,7 @@ fn read_pattern(r: &mut Reader<'_>, budget: &mut PatternBudget) -> Result<PsdPat
         None
     };
     let vver = r.u32()?;
-    if vver != 3 {
+    if vver != ARRAY_LIST_VERSION {
         return Err(PsdError::invalid(format!("virtual memory array list version {vver}")));
     }
     let len = r.u32()? as usize;

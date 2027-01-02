@@ -165,7 +165,7 @@ muda = { version = "0.21", default-features = false } # native menu bar (macOS: 
 objc2 = { version = "0.6", default-features = false, features = ["std"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSColorSpace", "NSResponder", "NSScreen", "NSWindow"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData"] }
-zbus = "=5.19.0"
+zbus = "=5.19.3"
 web-time = "1"
 midir = "0.10"
 toml = "1"

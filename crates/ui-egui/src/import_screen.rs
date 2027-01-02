@@ -325,15 +325,10 @@ fn photos(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog, max_h: Opti
         let sel = d.selected_paths().len();
         ui.label(egui::RichText::new(crate::i18n::tr_format!("{sel} selected", sel = sel)).color(t.text_dim));
         if crate::widgets::text_button(ui, "importAll", crate::i18n::tr("Check All"), false).clicked() {
-            for i in 0..n {
-                let on = d.checked_by_default(i);
-                if let Some(c) = d.checked.get_mut(i) {
-                    *c = on;
-                }
-            }
+            d.check_all();
         }
         if crate::widgets::text_button(ui, "importNone", crate::i18n::tr("Uncheck All"), false).clicked() {
-            d.checked.iter_mut().for_each(|c| *c = false);
+            d.uncheck_all();
         }
         if d.has_folder_source() {
             ui.add_space(8.0);
@@ -365,6 +360,10 @@ fn photos(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog, max_h: Opti
         let r = ui.label(egui::RichText::new(note).color(t.caution).small());
         crate::widgets::register(ui.ctx(), "label:importScanNote", r.rect);
     }
+    if let Some(line) = check_line(app) {
+        let r = ui.label(egui::RichText::new(line).color(t.text_dim).small());
+        register(ui.ctx(), "label:importCheck", r.rect);
+    }
     let types = d.file_types();
     if types.len() > 1 {
         ui.horizontal_wrapped(|ui| {
@@ -395,16 +394,37 @@ fn photos(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog, max_h: Opti
         |ui, viewport| {
             let (area, _) = ui.allocate_exact_size(vec2(avail, rows as f32 * row_h), Sense::hover());
             register(ui.ctx(), "import:grid", area.intersect(ui.clip_rect()));
+            let mut visible = std::collections::BTreeSet::new();
             for (k, i) in shown.iter().enumerate() {
                 let (c, r) = (k % cols, k / cols);
                 let local = Rect::from_min_size(pos2(c as f32 * (CELL + 6.0), r as f32 * row_h), vec2(CELL, CELL + 20.0));
                 if !local.intersects(viewport.expand(CELL)) {
                     continue;
                 }
+                visible.insert(*i as u32);
                 crate::import::candidate_cell(app, ui, d, *i, local.translate(area.min.to_vec2()));
             }
+            // thumbnails scrolled past aren't made, and the background reads wait for those on screen
+            app.renderer.keep_imports(&visible);
+            let waiting = visible.iter().any(|i| app.renderer.is_pending(crate::render::Slot::Import(*i)));
+            crate::import_check::hold(app, waiting);
         },
     );
+}
+
+/// What the background check of the files is doing, for the line above the grid.
+fn check_line(app: &LccApp) -> Option<String> {
+    let p = crate::import_check::progress(app)?;
+    if let Some(n) = p.not_checked {
+        return Some(crate::i18n::tr_format!("The source is no longer available. Not checked: {n} files.", n = n));
+    }
+    if p.finished {
+        None
+    } else if p.heads_done < p.heads_total {
+        Some(crate::i18n::tr_format!("Reading photo information: {done} of {total}", done = p.heads_done, total = p.heads_total))
+    } else {
+        (p.full_total > 0).then(|| crate::i18n::tr_format!("Checking for duplicates: {done} of {total}", done = p.full_done, total = p.full_total))
+    }
 }
 
 fn options_column(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog, beside: bool) -> bool {
@@ -423,8 +443,10 @@ fn options_column(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog, bes
         });
         crate::dialog_frame::set_finger_sized(ui.ctx(), was);
     };
+    // while the files are checked: what the import does with the duplicates it finds itself
+    let skips = !d.immich && !d.import_duplicates && crate::import_check::progress(app).is_some_and(|p| !p.finished);
     if beside {
-        let room = ui.available_height() - button_h - 12.0;
+        let room = ui.available_height() - button_h - 12.0 - if skips { 34.0 } else { 0.0 };
         egui::ScrollArea::vertical().id_salt("import-screen-options").max_height(room.max(80.0)).auto_shrink([false, false]).show_following(
             ui,
             |ui| {
@@ -435,6 +457,12 @@ fn options_column(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog, bes
         body(app, ui, d);
     }
     ui.add_space(8.0);
+    if skips {
+        let t = Tokens::get(ui.ctx());
+        let text = egui::RichText::new(crate::i18n::tr("Duplicates found during import are skipped.")).color(t.text_dim).small();
+        let r = ui.add(egui::Label::new(text).wrap());
+        register(ui.ctx(), "label:importSkips", r.rect);
+    }
     let verb = if d.copy && d.move_files && !d.immich { "Move" } else { "Import" };
     let label = crate::i18n::tr_format!("{verb} {n} Photo{}", if n == 1 { "" } else { "s" }, verb = crate::i18n::tr(verb), n = n);
     let (r, _) = ui.allocate_exact_size(vec2(column_w, button_h), Sense::hover());
@@ -865,7 +893,7 @@ pub(crate) fn how_rows(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog
     if comp.changed() {
         for (i, c) in d.candidates.iter().enumerate() {
             if c.error.is_none() && c.duplicate.is_none() && c.companion_of.is_some() {
-                let importable = d.importable(i);
+                let importable = d.importable(i) && d.touched.get(&i) != Some(&false);
                 if let Some(on) = d.checked.get_mut(i) {
                     *on = !d.companions && importable;
                 }

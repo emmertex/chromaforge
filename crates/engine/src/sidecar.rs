@@ -760,17 +760,43 @@ fn regions_onto_photo(
     }
 }
 
+/// Whether two region boxes are at the same place: half of the smaller one is shared.
+fn same_place(a: &lcc_meta::Rect, b: &lcc_meta::Rect) -> bool {
+    let shared = a.intersect(b);
+    let smaller = a.area().min(b.area());
+    !shared.is_empty() && smaller > 0.0 && shared.area() >= smaller * 0.5
+}
+
+/// Whether writing photo `p`'s list ([`written_regions`]) over `file`'s would lose a box without a name: the list is
+/// written whole, and boxes without a name are not compared, so one another app added or moved is not in the
+/// catalog. Each box of the file, put on the photo as a read puts it (`orientation`: the file's own), needs a region
+/// of its own kind at the same place; named boxes take theirs first, whatever the name says now.
+pub(crate) fn drops_unnamed_boxes(file: &SidecarData, orientation: Option<lcc_meta::Orientation>, p: &Photo) -> bool {
+    let Some(mut theirs) = file.regions.clone() else { return false };
+    if let Some(drawn_on) = file.regions_drawn_on {
+        let turn = file.regions_turn.unwrap_or(lcc_meta::Orientation::Rotate90);
+        regions_onto_photo(&mut theirs, drawn_on, orientation.or(file.orientation), turn, (p.width, p.height));
+    }
+    let unnamed = |r: &lcc_meta::Region| r.name.as_deref().is_none_or(|name| name.trim().is_empty());
+    // (a face ignored here is still that face)
+    let face = |k: &lcc_meta::RegionKind| matches!(k, lcc_meta::RegionKind::Face | lcc_meta::RegionKind::IgnoredFace);
+    theirs.sort_by_key(unnamed);
+    let mut ours = written_regions(p);
+    theirs.iter().any(|t| {
+        let at = ours.iter().position(|o| (o.kind == t.kind || face(&o.kind) && face(&t.kind)) && same_place(&o.rect, &t.rect));
+        if let Some(i) = at {
+            ours.swap_remove(i);
+        }
+        at.is_none() && unnamed(t)
+    })
+}
+
 /// The faces the user ignored here and the unnamed ones Detect Faces found (`before`) that the sidecar's list leaves
 /// out, added back to it (`regions`): both are the app's own, and a sidecar another app wrote, or one written before the
 /// app wrote faces, doesn't know them (the app doesn't write detections: [`written_regions`]), so reading one must not
 /// lose that work and bring an ignored face back to detection (issue #1799). A face the list has a region for at the
 /// same place (half of the smaller box shared) is the list's, whatever it says of it.
 fn keep_own_faces(regions: &mut Vec<lcc_meta::Region>, before: Vec<lcc_meta::Region>) {
-    let same_place = |a: &lcc_meta::Rect, b: &lcc_meta::Rect| {
-        let shared = a.intersect(b);
-        let smaller = a.area().min(b.area());
-        !shared.is_empty() && smaller > 0.0 && shared.area() >= smaller * 0.5
-    };
     let kept: Vec<lcc_meta::Region> = before
         .into_iter()
         .filter(|o| o.kind == lcc_meta::RegionKind::IgnoredFace || crate::cmd::face_detect::is_detected(o))
@@ -827,7 +853,13 @@ const CLEARABLE: &[Clearable] = &[
         held: |p| p.meta.copyright_status != lcc_catalog::CopyrightStatus::from_marked(None),
         clear: |p| p.meta.copyright_status = lcc_catalog::CopyrightStatus::from_marked(None),
     },
+    // not a property of its own: the label was stated by a name the library reads as its colour without being told
+    // (Lightroom's in another language), so a photo without a label had it taken off here ([`DEFAULT_LABEL_NAME`])
+    Clearable { stated: |s| s.label_text.as_deref().is_some_and(lcc_catalog::is_lightroom_label_name), held: |p| p.label.is_some(), clear: |_| {} },
 ];
+
+/// The bit of the last entry of [`CLEARABLE`] above.
+const DEFAULT_LABEL_NAME: u32 = 1 << 23;
 
 /// The bits of [`CLEARABLE`] that `is` says yes to.
 fn clearable_bits(is: impl Fn(&Clearable) -> bool) -> u32 {
@@ -1424,10 +1456,10 @@ impl SidecarData {
     /// Read the label through the catalog's label names: other editors write the label's name
     /// (a custom set's "To Do" as well as "Red"). A name the library doesn't know ("To Print", Lightroom's
     /// "Approved") changes nothing: the photo keeps its label, and a save leaves the name in the file
-    /// ([`Packets::known_label`], issue #1589, entry 3).
+    /// ([`Packets::keeps_label`], issue #1589, entry 3).
     pub fn resolve_label(mut self, cat: &lcc_catalog::Catalog) -> Self {
         if let Some(t) = &self.label_text {
-            self.label = if t.is_empty() { Some(None) } else { cat.label_from_name(t).map(Some) };
+            self.label = if t.is_empty() { Some(None) } else { cat.label_from_file(t).map(Some) };
         }
         self
     }
@@ -2019,13 +2051,11 @@ fn merge_save(old: &str, p: &Photo, packets: &Packets) -> std::result::Result<St
     lcc_meta::merge_xmp(old, fresh, rules)
 }
 
-/// A photo without a label saved over a sidecar whose label is a name the library doesn't know: the name stays.
+/// Whether the sidecar's label name stays in a save: a name the library doesn't know under a photo without a label, or
+/// Lightroom's name in another language for the colour the photo has.
 fn keeps_foreign_label(old: &str, p: &Photo, packets: &Packets) -> bool {
-    let Some(known) = &packets.known_label else { return false };
-    if p.label.is_some() {
-        return false;
-    }
-    lcc_meta::parse_xmp(old).ok().and_then(|d| d.metadata.label).is_some_and(|l| !l.trim().is_empty() && !known(&l))
+    let Some(keeps) = &packets.keeps_label else { return false };
+    lcc_meta::parse_xmp(old).ok().and_then(|d| d.metadata.label).is_some_and(|l| !l.trim().is_empty() && keeps(&l, p.label))
 }
 
 #[cfg(test)]
@@ -2195,10 +2225,12 @@ fn sidecar_contents(
 pub(crate) struct Packets {
     pub(crate) with_gps: String,
     pub(crate) without_gps: String,
-    /// Whether a label name read from a sidecar is one the library knows (its label set or a colour word). A save
-    /// of a photo without a label leaves a name it doesn't know in the file ("To Print", Lightroom's "Approved"),
-    /// rather than deleting it (issue #1589, entry 3). `None`: every name counts as known.
-    pub(crate) known_label: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>,
+    /// Whether a save leaves the label name it finds in the sidecar, given the photo's label. Without a label that is
+    /// a name the library doesn't know, its label set and the colour words aside ("To Print", Lightroom's "Approved"),
+    /// rather than deleting it (issue #1589, entry 3), unless it is Lightroom's name in another language and the photo
+    /// had that label here; with one, [`lcc_catalog::Catalog::keeps_label_name`].
+    /// `None`: the photo's label is always written.
+    pub(crate) keeps_label: Option<Arc<dyn Fn(&str, Option<lcc_catalog::ColorLabel>) -> bool + Send + Sync>>,
 }
 
 impl std::fmt::Debug for Packets {
@@ -2215,21 +2247,28 @@ impl Packets {
     /// [`Packets::of`], with the photo's quality and culling scores when `analysis` ([`XmpPrefs::write_analysis`]).
     pub(crate) fn with_analysis(p: &Photo, cat: &lcc_catalog::Catalog, analysis: bool) -> Packets {
         let names: Vec<String> = lcc_catalog::ColorLabel::ALL.iter().map(|l| cat.label_name(*l).trim().to_lowercase()).collect();
-        let known = move |name: &str| {
-            let n = name.trim().to_lowercase();
-            names.contains(&n) || lcc_catalog::ColorLabel::parse(name.trim()).is_some()
+        let labels = cat.label_names();
+        // the library has had the label as Lightroom's name gave it: none now means it was taken off
+        let had_by_name = p.xmp.is_some_and(|x| x.stated & DEFAULT_LABEL_NAME != 0);
+        let keeps = move |name: &str, label: Option<lcc_catalog::ColorLabel>| match label {
+            Some(label) => labels.keeps(name, label),
+            None => {
+                !names.contains(&name.trim().to_lowercase())
+                    && lcc_catalog::ColorLabel::parse(name.trim()).is_none()
+                    && !(had_by_name && lcc_catalog::is_lightroom_label_name(name))
+            }
         };
         Packets {
             with_gps: packet(p, cat, false, true, None, analysis),
             without_gps: packet(p, cat, false, false, None, analysis),
-            known_label: Some(Arc::new(known)),
+            keeps_label: Some(Arc::new(keeps)),
         }
     }
 
     /// Packets made elsewhere (tests, a sidecar writer's job): every label name counts as known.
     #[cfg(test)]
     pub(crate) fn plain(with_gps: String, without_gps: String) -> Packets {
-        Packets { with_gps, without_gps, known_label: None }
+        Packets { with_gps, without_gps, keeps_label: None }
     }
 }
 
@@ -2328,15 +2367,15 @@ pub(crate) fn stat_of(m: &std::fs::Metadata) -> SidecarStat {
 const GPS_TAGS: &[&str] = &["exif:GPSLatitude", "exif:GPSLongitude", "exif:GPSAltitude", "exif:GPSAltitudeRef"];
 
 /// The altitude tags: the app neither reads nor writes them into a sidecar, so they can only be left or removed.
-const ALTITUDE_TAGS: &[&str] = &["exif:GPSAltitude", "exif:GPSAltitudeRef"];
+pub(crate) const ALTITUDE_TAGS: &[&str] = &["exif:GPSAltitude", "exif:GPSAltitudeRef"];
 
-/// How far (in degrees of latitude or longitude, about a metre) a position must be from the one a sidecar states to be
+/// How far (in degrees of latitude or longitude, about a metre) a position must be from the one a file states to be
 /// another place, whose altitude the old one says nothing about. Closer is the same place written with fewer decimals.
 const ANOTHER_PLACE_DEGREES: f64 = 1e-5;
 
 /// Whether positions `a` and `b` (latitude, longitude) are more than [`ANOTHER_PLACE_DEGREES`] apart (longitude
 /// measured the short way round, so the two sides of the date line are neighbours).
-fn another_place(a: (f64, f64), b: (f64, f64)) -> bool {
+pub(crate) fn another_place(a: (f64, f64), b: (f64, f64)) -> bool {
     let longitude = (a.1 - b.1).abs();
     (a.0 - b.0).abs() > ANOTHER_PLACE_DEGREES || longitude.min((360.0 - longitude).abs()) > ANOTHER_PLACE_DEGREES
 }
@@ -5502,6 +5541,40 @@ mod tests_foreign_edits {
         green.label = Some(lcc_catalog::ColorLabel::Green);
         let merged = merge_save(&packet(r#"xmp:Label="To Print""#, ""), &green, &Packets::of(&green, &cat)).unwrap();
         assert!(!merged.contains("To Print") && merged.contains("Green"), "{merged}");
+    }
+
+    #[test]
+    fn lightrooms_default_label_name_in_another_language_reads_as_its_colour() {
+        use lcc_catalog::ColorLabel::{Green, Purple, Red};
+        let mut cat = Catalog::new();
+        let label = |cat: &Catalog, name: &str| read(&packet(&format!(r#"xmp:Label="{name}""#), "")).resolve_label(cat).label;
+        assert_eq!(label(&cat, "Lila"), Some(Some(Purple)));
+        // a name the library gave a colour wins over the built-in one, and so does an English colour word
+        cat.apply(lcc_catalog::Op::SetLabelName { label: Red, name: Some("Lila".into()) }).unwrap();
+        assert_eq!(label(&cat, "Lila"), Some(Some(Red)));
+        assert_eq!(label(&cat, "Green"), Some(Some(Green)));
+    }
+
+    #[test]
+    fn a_save_leaves_lightrooms_default_label_name_in_the_file() {
+        use lcc_catalog::ColorLabel::{Purple, Red};
+        let mut cat = Catalog::new();
+        let old = packet(r#"xmp:Label="Lila""#, "");
+        let saved = |cat: &Catalog, label| {
+            let mut p = photo();
+            p.label = label;
+            merge_save(&old, &p, &Packets::of(&p, cat)).unwrap()
+        };
+        // the same colour, and no label at all (the photo may never have been given the file's)
+        for label in [Some(Purple), None] {
+            let merged = saved(&cat, label);
+            assert!(merged.contains("Lila"), "{label:?}: {merged}");
+        }
+        let merged = saved(&cat, Some(Red));
+        assert!(!merged.contains("Lila") && merged.contains("Red"), "another colour: {merged}");
+        cat.apply(lcc_catalog::Op::SetLabelName { label: Purple, name: Some("Urlaub".into()) }).unwrap();
+        let merged = saved(&cat, Some(Purple));
+        assert!(!merged.contains("Lila") && merged.contains("Urlaub"), "the library's own name: {merged}");
     }
 
     #[test]

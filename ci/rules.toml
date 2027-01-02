@@ -91,6 +91,10 @@ key = "crates/camdb/data/calibrations/"
 reason = "fitted camera calibration tables, over the size limit"
 
 [[file]]
+key = "crates/ui-egui/locales/"
+reason = "translation catalogs, which grow with the UI text, over the size limit"
+
+[[file]]
 key = "docs/images/"
 reason = "screenshots of the app in the docs"
 

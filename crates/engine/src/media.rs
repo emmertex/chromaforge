@@ -2063,6 +2063,11 @@ const _: () = assert!(lcc_preview::disk::fits_cache(MAX_VIEW_EDGE, MAX_VIEW_EDGE
 /// The error of a render skipped because a newer request replaced it ([`RenderJob::superseded`]).
 pub const SUPERSEDED: &str = "replaced by a newer render";
 
+/// The error of a render for a written picture ([`RenderJob::every_spot`]) that had to leave out a healing or fill spot.
+const SPOT_MISSING: &str = lcc_brand::msgid(
+    "a healing or fill spot is too large for this computer's memory, so the picture would be missing it: make the spot smaller, or split it",
+);
+
 /// Everything needed to render one photo, detached from the session.
 #[derive(Clone)]
 pub struct RenderJob {
@@ -2114,6 +2119,9 @@ pub struct RenderJob {
     pub discard_source: bool,
     /// Only decode the source and hand it back for the session's cache; nothing is rendered ([`RenderJob::load_only`]).
     pub load_only: bool,
+    /// A render whose picture is written out (an export, a print, a slideshow's frames): it fails rather than be made
+    /// without one of the photo's healing or fill spots. Set by [`crate::Session::export_job`].
+    pub every_spot: bool,
     /// Shrink a full-quality result to fit this size (physical pixels) with a Lanczos filter once
     /// it is rendered. The loupe renders a little larger than it is drawn (its edge is rounded up
     /// to a 64 px step) and the window would otherwise shrink the texture with 2-tap bilinear sampling, which blurs fine detail at
@@ -2559,6 +2567,9 @@ impl RenderJob {
     /// it, so a few such panics used to stop every render).
     pub fn run(self) -> RenderResult {
         let failed = self.failed(String::new());
+        // (a spot left out of this render is reported as this photo's)
+        let photo = self.photo.0;
+        let every_spot = self.every_spot;
         // thumbnails go to the second graphics card when there is one: the editing card keeps the views
         let thumb = self.cache.is_some();
         // a render a newer request replaced stops its plug-in filters; what it made then isn't the
@@ -2573,7 +2584,11 @@ impl RenderJob {
             });
             if cut { RenderResult { rendered: Err(SUPERSEDED.into()), ..r } } else { r }
         };
-        let mut result = if thumb { lcc_gpu::prefer_helper(run) } else { run() };
+        let left_out = lcc_pipeline::spot_memory::skipped_here();
+        let mut result = lcc_pipeline::spot_memory::about(photo, || if thumb { lcc_gpu::prefer_helper(run) } else { run() });
+        if every_spot && result.rendered.is_ok() && lcc_pipeline::spot_memory::skipped_here() != left_out {
+            result.rendered = Err(SPOT_MISSING.into());
+        }
         if let (Some(why), Ok(r)) = (base_curve, &mut result.rendered) {
             r.warnings.push(why);
         }
@@ -2612,6 +2627,7 @@ impl RenderJob {
 
     /// The photo's render.
     fn run_photo(self) -> RenderResult {
+        let spots_left_out = lcc_pipeline::spot_memory::skipped_here();
         if self.load_only {
             return match self.source.load_source() {
                 Ok(source) => RenderResult {
@@ -2890,8 +2906,9 @@ impl RenderJob {
                 let meta = placement_bytes(self.placement.as_ref());
                 // (kept under what actually backed this render, not what the job expected when it was made: the
                 // better file may have come since; and not at all when the AI models changed while it ran: either key
-                // would name the other model's picture)
-                let keepable = made.keepable();
+                // would name the other model's picture; nor a render that had no memory for a spot, which is not the
+                // edit's picture and may have room next time)
+                let keepable = made.keepable() && lcc_pipeline::spot_memory::skipped_here() == spots_left_out;
                 if let Some(cache) = self.cache.as_ref().map(JobCache::cache)
                     && let Some(key) = cache_key
                     && keepable
@@ -4492,6 +4509,7 @@ impl crate::Session {
             superseded: None,
             discard_source,
             load_only: false,
+            every_spot: false,
             larger_face_keys: Vec::new(),
             latest_max_edge: None,
         })
@@ -4605,6 +4623,7 @@ impl crate::Session {
             superseded: None,
             discard_source: false,
             load_only: false,
+            every_spot: false,
             latest: None,
             kept: None,
             placement: None,
@@ -4685,6 +4704,7 @@ impl crate::Session {
             superseded: None,
             discard_source: false,
             load_only: false,
+            every_spot: false,
             latest: None,
             kept: None,
             placement: None,
@@ -5268,9 +5288,20 @@ impl crate::Session {
 
     /// Synchronous render (CLI, MCP, tests).
     pub fn render_now(&mut self, id: PhotoId, max_w: usize, max_h: usize) -> Result<Rendered, String> {
+        self.render_now_for(id, max_w, max_h, false)
+    }
+
+    /// [`Self::render_now`] for a picture to be written out: it fails rather than be made without one of the photo's
+    /// healing or fill spots ([`RenderJob::every_spot`]).
+    pub fn render_to_write(&mut self, id: PhotoId, max_w: usize, max_h: usize) -> Result<Rendered, String> {
+        self.render_now_for(id, max_w, max_h, true)
+    }
+
+    fn render_now_for(&mut self, id: PhotoId, max_w: usize, max_h: usize, every_spot: bool) -> Result<Rendered, String> {
         lcc_pipeline::check_output_size(max_w, max_h)?;
         let mut job = self.render_job(id, max_w, max_h, false, true).ok_or("no such photo")?;
         self.full_resolution_source(id, &mut job)?;
+        job.every_spot = every_spot;
         let r = job.run();
         self.accept(&r);
         r.rendered
@@ -5343,6 +5374,7 @@ impl crate::Session {
         job.request.space = space;
         job.request.depth = depth;
         job.request.alpha = alpha;
+        job.every_spot = true;
         // an export shrinks with a sharp filter: a preview's soft one leaves a small export blurred (#2970)
         job.request.downscale = lcc_pipeline::Downscale::Sharp;
         job.key ^=

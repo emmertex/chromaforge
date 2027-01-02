@@ -392,6 +392,34 @@ fn the_recolor_measurement_is_shared_by_caps_that_keep_the_same_masks() {
     assert_eq!(measured(&|| assert_eq!(ids(measure(&both, 5)), [2, 5])), 0, "cap 5 keeps both as cap 6 does");
 }
 
+/// Colours measured on a picture that had no memory for one of its spots are not kept as the edit's.
+#[test]
+fn a_recolor_measurement_without_a_spot_is_not_kept() {
+    use crate::recolor::measure::{MEASURED, references};
+    let src = Rgb32f::from_fn(64, 64, |x, y| [0.2 + 0.001 * x as f32, 0.3, 0.1 + 0.001 * y as f32]);
+    let mut s = plain_with(1, 0, |m| m.adjust.recolor = 100.0);
+    s.light.exposure = 0.0654;
+    s.spots = vec![lcc_develop::Spot {
+        points: vec![lcc_geom::Point::new(0.5, 0.5)],
+        size: 0.1,
+        source_offset: Some(lcc_geom::Point::new(0.2, 0.0)),
+        ..Default::default()
+    }];
+    let frame = crate::geometry::Frame::new(64, 64, &s, true);
+    let measure = || drop(references(&src, &SourceInfo::default(), &s, &frame, None, 10, false));
+    let measured = || {
+        let before = MEASURED.with(|n| n.get());
+        measure();
+        measure();
+        MEASURED.with(|n| n.get()) - before
+    };
+    crate::spot_memory::limit_for_test(Some(1));
+    let without = measured();
+    crate::spot_memory::limit_for_test(None);
+    assert_eq!(without, 2, "measured anew each time");
+    assert_eq!(measured(), 1, "with room, measured once and kept");
+}
+
 /// The same through `plan()`: one edit planned at two output sizes (a preview and an export) measures once.
 #[test]
 fn the_plan_measures_recolor_once_for_every_output_size() {

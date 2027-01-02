@@ -280,6 +280,22 @@ fn a_second_group_is_refused_and_names_are_unique() {
 }
 
 #[test]
+fn what_waits_to_be_sent_follows_a_photo_to_its_new_key() {
+    let mut a = Dev::new("a");
+    a.import("p");
+    let old = [Ref::Photo("p".into()), Ref::Member("c".into(), "p".into())];
+    let other = [Ref::Photo("q".into()), Ref::Member("c".into(), "q".into())];
+    let now = a.tick();
+    for k in ["p", "q"] {
+        a.r.set_member("c", k, true, now);
+    }
+    a.r.cursors.entry("b".into()).or_default().resend.extend(old.into_iter().chain(other.clone()));
+    assert!(a.r.rekey("p", "sha1:x"));
+    let new = [Ref::Photo("sha1:x".into()), Ref::Member("c".into(), "sha1:x".into())];
+    assert_eq!(a.r.cursors["b"].resend, new.into_iter().chain(other).collect());
+}
+
+#[test]
 fn a_photo_rekeyed_to_its_sha1_keeps_its_record_and_collections() {
     let (mut a, mut b) = (Dev::new("a"), Dev::new("b"));
     group(Mode::Catalogue, Grant::Sync, &mut a, &mut [&mut b]);

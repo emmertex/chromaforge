@@ -13,10 +13,10 @@ result matches libheif to within one code value:
 - `imir` axis 0 flips top and bottom, as libheif writes and reads it (heic-rs names it the other way);
 - a grid's ICC profile may sit on its tiles.
 
-Single pictures and grid-tiled photos, 4:2:0 and monochrome, 8- to 10-bit, alpha auxiliary images
+Single pictures and grid-tiled photos, 4:2:0, 4:2:2, 4:4:4 and monochrome, 8- to 10-bit, alpha auxiliary images
 (other auxiliary images — HDR gain maps, depth — are ignored), the container's rotation/mirror/crop,
-ICC, EXIF and XMP, and the file's thumbnail item. 4:2:2 and 4:4:4 (Canon/Sony "HIF") are refused
-with `Error::Unsupported`: heic-rs 0.1.1 loses sync on them. Read-only.
+ICC, EXIF and XMP, and the file's thumbnail item. Canon and Sony HIF files named `.hif` are still not imported by the app, because
+`.hif` is not an import extension. Read-only.
 
 ```rust
 let info = lcc_heif::probe(&bytes)?;           // size, depth, alpha: check limits first
@@ -25,7 +25,7 @@ let img = lcc_heif::decode(&bytes, &lcc_heif::Options::default())?;
 let thumb = lcc_heif::decode_thumbnail(&bytes, 256, &Default::default())?; // Option<Decoded>
 ```
 
-Errors are `Error::Unsupported` (image sequences, overlays, 4:2:2/4:4:4, …), `Error::Limit` or
+Errors are `Error::Unsupported` (image sequences, overlays, …), `Error::Limit` or
 `Error::Malformed`. It never panics: every call into heic-rs runs under `catch_unwind`, and a panic
 inside it (PhotoCraft's fuzzing found two in 0.1.1) becomes `Error::Malformed`.
 
@@ -37,7 +37,7 @@ Feature `testdata` exposes `lcc_heif::testdata`: lossless synthetic HEIF files (
 ## Why it is a separate, optional crate
 
 - **A young decoder.** heic-rs is new and has a single maintainer. It is pinned exactly
-  (`=0.1.1`); moving the pin is a reviewed change (re-run the crate tests and
+  (`=0.2.1`); moving the pin is a reviewed change (re-run the crate tests and
   `cargo test -p lcc-codecs --features heif`). The other permissive candidates were
   rejected: heif-oxide's HEVC decoder (rust_h265) follows FFmpeg's (LGPL) code structure, and
   gamut-heic has no HEVC decoder of its own.

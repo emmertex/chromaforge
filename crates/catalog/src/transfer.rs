@@ -439,38 +439,22 @@ pub fn load_readonly_with_report(path: &Path) -> Result<(Catalog, ReadReport)> {
             log::warn!("{}: {r}", dir.display());
         }
         let mut report = ReadReport { unreadable_records: unreadable, damaged_records: damaged, ..Default::default() };
-        // the log as `Journal::open` follows it: records after the store's, in order, up to the first that is damaged or
-        // doesn't follow (what comes after it is left out, and counted; a torn end is not)
+        // the log as `Journal::open` follows it ([`crate::journal::Follow`]): what comes after damage is left out, and
+        // counted; a torn end is not
         // (no log is an empty one; a log that can't be read is not: its records are edits the plan would silently lack)
         let log = read_other(&dir.join(LOG))?.unwrap_or_default();
-        // (a change a newer build wrote refuses the whole import, as opening that library does)
-        crate::journal::refuse_newer_records(&log)?;
-        let mut next = seq.saturating_add(1);
-        let mut lines = log.split(|b| *b == b'\n').filter(|l| !l.iter().all(u8::is_ascii_whitespace));
-        for line in lines.by_ref() {
-            let Some((s, op)) = crate::journal::decode_line_or_resync(line, next.saturating_sub(1)) else {
-                // a bad line with no record after it is the torn end of an append the app never finished (the open drops it as
-                // torn, not as damage): nothing committed was left out. One with a record after it is damage.
-                if lines.clone().any(crate::journal::line_is_a_record) {
-                    report.log_records_failed += 1;
-                } else {
-                    let _ = lines.by_ref().count();
-                }
-                break;
-            };
-            if s < next {
-                continue;
-            }
-            if s != next {
-                report.log_records_failed += 1;
-                break;
-            }
-            next = next.saturating_add(1);
+        let mut follow = crate::journal::Follow::new(&log, seq, crate::journal::decode_line);
+        for (_, op) in follow.by_ref() {
             if cat.apply(op).is_err() {
                 report.log_records_failed += 1;
             }
         }
-        report.log_records_failed += lines.count();
+        match follow.end {
+            // (a change a newer build wrote refuses the whole import, as opening that library does)
+            crate::journal::LogEnd::Newer(seq) => return Err(crate::journal::newer_record(seq)),
+            crate::journal::LogEnd::Damaged { unread, .. } => report.log_records_failed += unread,
+            crate::journal::LogEnd::Clean | crate::journal::LogEnd::Torn => {}
+        }
         if report.any_loss() {
             log::warn!("{}: {report:?}", dir.display());
         }

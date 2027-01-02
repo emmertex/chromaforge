@@ -114,6 +114,34 @@ impl XmpData {
         if turned { None } else { applied_to(regions) }
     }
 
+    /// Whether `mwg-rs:Regions` states more than [`Metadata::regions`] keeps: another app's extensions or bar code
+    /// value, a circle's diameter, a name in more than one language, a turn the reader does not turn the box by
+    /// (`region_turn`). A list written anew from those regions ([`regions_element`]) would not have it.
+    pub fn regions_hold_more(&self) -> bool {
+        const LIST: &[&str] = &["mwg-rs:AppliedToDimensions", "mwg-rs:RegionList"];
+        const DIMENSIONS: &[&str] = &["stDim:w", "stDim:h", "stDim:unit"];
+        // (a rotation is kept when the box is turned by it)
+        const ITEM: &[&str] = &["mwg-rs:Area", "mwg-rs:Name", "mwg-rs:Type", "mwg-rs:Description", "mwg-rs:Rotation"];
+        const AREA: &[&str] = &["stArea:x", "stArea:y", "stArea:w", "stArea:h", "stArea:unit"];
+        let Some(regions) = self.values.get("mwg-rs:Regions") else { return false };
+        let beyond = |value: Option<&XmpValue>, known: &[&str]| matches!(value, Some(XmpValue::Struct(fields)) if fields.keys().any(|k| !known.contains(&k.as_str())));
+        // one value, where the reader takes one
+        let several = |item: &XmpValue| {
+            ITEM.iter().filter(|key| **key != "mwg-rs:Area").any(|key| match item.field(key) {
+                Some(XmpValue::Array(values)) => values.len() > 1,
+                Some(XmpValue::Struct(_)) => true,
+                Some(XmpValue::Text(_)) | None => false,
+            })
+        };
+        beyond(Some(regions), LIST)
+            || beyond(regions.field("mwg-rs:AppliedToDimensions"), DIMENSIONS)
+            || regions.field("mwg-rs:RegionList").is_some_and(|list| {
+                list.items().iter().any(|item| {
+                    beyond(Some(item), ITEM) || beyond(item.field("mwg-rs:Area"), AREA) || several(item) || region_turn(item) == RegionTurn::Other
+                })
+            })
+    }
+
     /// Which way to turn the regions of a photo whose pixels were turned a quarter turn after they were drawn
     /// ([`crate::regions_onto_turned_pixels`]). Apple's face regions say how each face leans on the frame they were
     /// drawn on (`apple-fi:AngleInfoRoll`, degrees): about 270 is a photo shot upright on a phone held the usual way
@@ -573,6 +601,38 @@ fn applied_to(regions: &XmpValue) -> Option<(f64, f64)> {
     })
 }
 
+/// How a region item says its box is turned (`mwg-rs:Rotation`, radians): what the reader turns the box by.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RegionTurn {
+    /// No turn stated, or one of nothing.
+    Upright,
+    /// −π/2.
+    MinusQuarter,
+    /// +π/2.
+    PlusQuarter,
+    /// ±π.
+    Half,
+    /// Any other value, or one that is no number: the box is taken as written.
+    Other,
+}
+
+fn region_turn(item: &XmpValue) -> RegionTurn {
+    const NEAR: f64 = 0.05;
+    let Some(value) = item.field("mwg-rs:Rotation") else { return RegionTurn::Upright };
+    let Some(text) = value.text() else { return RegionTurn::Other };
+    if text.trim().is_empty() {
+        return RegionTurn::Upright;
+    }
+    let (quarter, half) = (std::f64::consts::FRAC_PI_2, std::f64::consts::PI);
+    match parse_number(text).filter(|r| r.is_finite()) {
+        Some(r) if r.abs() < NEAR => RegionTurn::Upright,
+        Some(r) if (r + quarter).abs() < NEAR => RegionTurn::MinusQuarter,
+        Some(r) if (r - quarter).abs() < NEAR => RegionTurn::PlusQuarter,
+        Some(r) if (r.abs() - half).abs() < NEAR => RegionTurn::Half,
+        _ => RegionTurn::Other,
+    }
+}
+
 fn parse_one_region(item: &XmpValue, px_dims: Option<(f64, f64)>) -> Option<Region> {
     let area = item.field("mwg-rs:Area")?;
     let num_attr = |k: &str| area.field(k).and_then(XmpValue::text).and_then(parse_number);
@@ -597,13 +657,11 @@ fn parse_one_region(item: &XmpValue, px_dims: Option<(f64, f64)>) -> Option<Regi
     // 8; 0 for 1) while `AppliedToDimensions` names the upright size. Turn it into the upright frame.
     // MWG has no way to say "mirrored", so orientations 2/4/5/7 can't be told apart from their unmirrored
     // twins here; boxes on mirrored photos are taken as written (see LR-LIB-PEOPLE in docs/parity-checklist.md).
-    let rotation = item.field("mwg-rs:Rotation").and_then(XmpValue::text).and_then(parse_number).filter(|r| r.is_finite());
-    let (quarter, half) = (std::f64::consts::FRAC_PI_2, std::f64::consts::PI);
-    let (cx, cy, w, h) = match rotation {
-        Some(r) if (r + quarter).abs() < 0.05 => (1.0 - cy, cx, h, w),
-        Some(r) if (r - quarter).abs() < 0.05 => (cy, 1.0 - cx, h, w),
-        Some(r) if (r.abs() - half).abs() < 0.05 => (1.0 - cx, 1.0 - cy, w, h),
-        _ => (cx, cy, w, h),
+    let (cx, cy, w, h) = match region_turn(item) {
+        RegionTurn::MinusQuarter => (1.0 - cy, cx, h, w),
+        RegionTurn::PlusQuarter => (cy, 1.0 - cx, h, w),
+        RegionTurn::Half => (1.0 - cx, 1.0 - cy, w, h),
+        RegionTurn::Upright | RegionTurn::Other => (cx, cy, w, h),
     };
     // Keep only the part of the box inside the photo: a region hanging off an edge (common for faces
     // cut by the frame) is clipped, and one entirely outside it (hostile or stale) is dropped, so every
@@ -2081,5 +2139,38 @@ mod tests {
             "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description{decls} p1:a=\"1\"/></rdf:RDF></x:xmpmeta>"
         );
         assert!(matches!(parse_xmp(&xmp), Err(XmpError::TooComplex)));
+    }
+
+    #[test]
+    fn regions_hold_more_only_for_what_the_reader_keeps_nothing_of() {
+        let packet = |item: &str, area: &str, list: &str| {
+            format!(
+                "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description rdf:about=\"\" xmlns:mwg-rs=\"http://www.metadataworkinggroup.com/schemas/regions/\" xmlns:stArea=\"http://ns.adobe.com/xmp/sType/Area#\" xmlns:stDim=\"http://ns.adobe.com/xap/1.0/sType/Dimensions#\"><mwg-rs:Regions rdf:parseType=\"Resource\"><mwg-rs:AppliedToDimensions stDim:w=\"40\" stDim:h=\"30\" stDim:unit=\"pixel\"/>{list}<mwg-rs:RegionList><rdf:Bag><rdf:li rdf:parseType=\"Resource\"><mwg-rs:Area stArea:x=\"0.5\" stArea:y=\"0.5\" stArea:w=\"0.2\" stArea:h=\"0.2\" stArea:unit=\"normalized\" {area}/>{item}</rdf:li></rdf:Bag></mwg-rs:RegionList></mwg-rs:Regions></rdf:Description></rdf:RDF></x:xmpmeta>"
+            )
+        };
+        let more = |item: &str, area: &str, list: &str| parse_xmp(&packet(item, area, list)).unwrap().regions_hold_more();
+        assert!(!more("", "", ""));
+        assert!(!more(
+            "<mwg-rs:Name>Ada</mwg-rs:Name><mwg-rs:Type>Face</mwg-rs:Type><mwg-rs:Description>d</mwg-rs:Description><mwg-rs:Rotation>0</mwg-rs:Rotation>",
+            "",
+            ""
+        ));
+        let one = "<mwg-rs:Name><rdf:Alt><rdf:li xml:lang=\"x-default\">Ada</rdf:li></rdf:Alt></mwg-rs:Name>";
+        assert!(!more(one, "", ""), "one name, however it is wrapped");
+        let two = "<mwg-rs:Name><rdf:Alt><rdf:li xml:lang=\"x-default\">Ada</rdf:li><rdf:li xml:lang=\"fr\">Ada</rdf:li></rdf:Alt></mwg-rs:Name>";
+        assert!(more(two, "", ""));
+        assert!(more("<mwg-rs:Extensions rdf:parseType=\"Resource\"><mwg-rs:A>1</mwg-rs:A></mwg-rs:Extensions>", "", ""));
+        assert!(more("<mwg-rs:BarCodeValue>1</mwg-rs:BarCodeValue>", "", ""));
+        assert!(more("", "stArea:d=\"0.1\"", ""));
+        assert!(more("", "", "<mwg-rs:Other>1</mwg-rs:Other>"));
+        // a turn the reader does not turn the box by is not kept
+        let turned = |by: &str| more(&format!("<mwg-rs:Rotation>{by}</mwg-rs:Rotation>"), "", "");
+        for by in ["0", "0.049", "-0.049", "-1.5708", "1.5708", "3.14159", "-3.14159", "1.6207", " "] {
+            assert!(!turned(by), "{by}");
+        }
+        for by in ["0.051", "-0.051", "0.3", "1.6218", "3.0", "6.28319", "NaN", "inf", "a quarter"] {
+            assert!(turned(by), "{by}");
+        }
+        assert!(!parse_xmp("<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"/>").unwrap().regions_hold_more(), "no regions at all");
     }
 }

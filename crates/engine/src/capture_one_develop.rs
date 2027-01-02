@@ -980,8 +980,7 @@ fn group<'a>(out: &'a mut serde_json::Map<String, Value>, name: &str) -> Option<
 /// Original, Unconstrained and anything else.
 fn aspect_of(name: &str, portrait: bool) -> Option<(u32, u32)> {
     let ratio = name.split_whitespace().next()?;
-    let (a, b) = ratio.split_once(['x', 'X', ':'])?;
-    let (a, b): (u32, u32) = (a.trim().parse().ok()?, b.trim().parse().ok()?);
+    let (a, b) = crate::cmd::parse_pair::<u32>(ratio, &['x', 'X', ':'])?;
     if a == 0 || b == 0 || a > 10_000 || b > 10_000 {
         return None;
     }

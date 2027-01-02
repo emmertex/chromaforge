@@ -359,3 +359,26 @@ pub(crate) fn progress_text(status: &RestoreStatus) -> String {
         RestorePhase::Moving => crate::i18n::tr("Moving the files into place…").to_string(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What the app does with each way a restore ends without one: stopped by the user or refused, it says so; left with
+    /// the library closed (files half moved, or the restored catalog won't open), it puts up the window that offers to
+    /// finish or roll back.
+    #[test]
+    fn only_a_restore_that_left_the_catalog_closed_puts_up_the_problem_window() {
+        let mut app = LccApp::new(lcc_engine::Session::new(), crate::Services::default());
+        let ctx = egui::Context::default();
+        ended(&mut app, &ctx, RestoreEvent::Cancelled);
+        ended(&mut app, &ctx, RestoreEvent::Failed("the backup is damaged".into()));
+        assert!(app.library_problem.is_none(), "{:?}", app.library_problem);
+        assert!(app.ui.toasts.iter().any(|t| t.text == crate::i18n::tr("Restore stopped")), "{:?}", app.ui.toasts);
+        assert!(app.ui.toasts.iter().any(|t| t.kind == crate::ToastKind::Error && t.text.contains("damaged")), "{:?}", app.ui.toasts);
+        let dir = std::path::PathBuf::from("half-restored");
+        ended(&mut app, &ctx, RestoreEvent::Stopped { dir, why: "it will not open".into() });
+        let problem = app.library_problem.as_ref().expect("the window of a catalog left closed");
+        assert_eq!((problem.path.as_str(), problem.error.as_str()), ("half-restored", "it will not open"));
+    }
+}

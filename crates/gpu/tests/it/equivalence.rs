@@ -448,6 +448,57 @@ fn scene(i: usize, w: usize, h: usize) -> Arc<Rgb32f> {
     Arc::new(lcc_scenes::demo_library()[i].render(w, h))
 }
 
+/// A spot with no room for its buffers is left out on the GPU as on the CPU, and the rest of the edit renders.
+#[test]
+fn a_spot_that_does_not_fit_is_left_out_on_both_renderers() {
+    if !gpu() {
+        return;
+    }
+    let src = scene(0, 240, 160);
+    let mut s = DevelopSettings {
+        spots: vec![Spot { points: vec![Point::new(0.4, 0.4)], size: 0.08, source_offset: Some(Point::new(0.2, 0.0)), ..Default::default() }],
+        ..Default::default()
+    };
+    s.light.exposure = 0.3;
+    let mut without = s.clone();
+    without.spots.clear();
+    let req = RenderRequest::fit(240, 160);
+    let info = SourceInfo::default();
+    let gpu_render =
+        |d: &DevelopSettings| lcc_gpu::render(&src, &info, d, &req, None).unwrap_or_else(|| panic!("{:?}", lcc_gpu::last_fallback())).image;
+    assert_ne!(gpu_render(&s).data, gpu_render(&without).data);
+    lcc_pipeline::spot_memory::limit_for_test(Some(1));
+    let before = lcc_pipeline::spot_memory::skipped_here();
+    let (on_gpu, on_cpu) = (gpu_render(&s), render(&src, &info, &s, &req).image);
+    lcc_pipeline::spot_memory::limit_for_test(None);
+    assert_eq!(on_gpu.data, gpu_render(&without).data);
+    assert_eq!(on_cpu.data, render(&src, &info, &without, &req).image.data);
+    assert_eq!(lcc_pipeline::spot_memory::skipped_here() - before, 2, "once by each renderer");
+}
+
+/// A view's GPU stages made without a spot are not served again: the next render with room draws it.
+#[test]
+fn gpu_stages_made_without_a_spot_are_not_kept() {
+    if !gpu() {
+        return;
+    }
+    let src = scene(0, 240, 160);
+    let s = DevelopSettings {
+        spots: vec![Spot { points: vec![Point::new(0.4, 0.4)], size: 0.08, source_offset: Some(Point::new(0.2, 0.0)), ..Default::default() }],
+        ..Default::default()
+    };
+    let (req, info, stages) = (RenderRequest::fit(240, 160), SourceInfo::default(), StageCache::default());
+    let gpu_render = |stages: Option<&StageCache>| {
+        lcc_gpu::render(&src, &info, &s, &req, stages).unwrap_or_else(|| panic!("{:?}", lcc_gpu::last_fallback())).image.data
+    };
+    lcc_pipeline::spot_memory::limit_for_test(Some(1));
+    let without = gpu_render(Some(&stages));
+    lcc_pipeline::spot_memory::limit_for_test(None);
+    let with = gpu_render(Some(&stages));
+    assert_ne!(with, without);
+    assert_eq!(with, gpu_render(None));
+}
+
 /// (mean |Δ|, max |Δ|, share of channels with |Δ| > 1).
 fn diff(a: &Rgba8, b: &Rgba8) -> (f64, u8, f64) {
     assert_eq!((a.width, a.height), (b.width, b.height));

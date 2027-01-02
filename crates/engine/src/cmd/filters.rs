@@ -25,11 +25,12 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "the filter is empty: set some filters first"));
     }
     let preset = FilterPreset { name: name.clone(), filter: s.filter.clone() };
+    let before = s.filter_presets.clone();
     match s.filter_presets.iter_mut().find(|f| f.name.eq_ignore_ascii_case(&name)) {
         Some(f) => *f = preset,
         None => s.filter_presets.push(preset),
     }
-    s.save_prefs()?;
+    super::save_prefs_or_restore(s, |s| &mut s.filter_presets, before)?;
     Ok(list(s))
 }
 
@@ -45,12 +46,12 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "filter.deletePreset";
     let name = str_param(p, "name").ok_or_else(|| bad(C, "missing `name`"))?;
-    let n = s.filter_presets.len();
+    let before = s.filter_presets.clone();
     s.filter_presets.retain(|f| !f.name.eq_ignore_ascii_case(name));
-    if n == s.filter_presets.len() {
+    if before.len() == s.filter_presets.len() {
         return Err(bad(C, format!("no filter preset `{name}`")));
     }
-    s.save_prefs()?;
+    super::save_prefs_or_restore(s, |s| &mut s.filter_presets, before)?;
     Ok(list(s))
 }
 

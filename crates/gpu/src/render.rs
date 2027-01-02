@@ -949,6 +949,7 @@ pub fn render(
     lap("sample", &mut t, &mut cx);
 
     // 2. white balance, defringe, spots, noise reduction
+    let spots_left_out = lcc_pipeline::spot_memory::skipped_here();
     let mut colour_noise = cached.as_ref().and_then(|e| e.colour_noise).filter(|(k, _)| *k == plan.noise_key);
     let mut draft_col = plan.draft_col_key.and_then(|k| cached.as_ref().and_then(|e| e.draft_col.clone()).filter(|(ck, _)| *ck == k));
     let lin = match cached.as_ref().and_then(|e| e.lin.clone()).filter(|(k, _)| *k == plan.lin_key) {
@@ -991,7 +992,10 @@ pub fn render(
     let kept = kept_masks(plan);
     let (masks, terms, curves) = masks(&mut cx, src, &lin, &prep, plan, &kept, &mut host, &mut planes);
     lap("masks", &mut t, &mut cx);
-    if let (Some(c), Some(sampled)) = (stages, sampled) {
+    // (stages made without a spot there was no memory for are not this edit's: nothing keeps them)
+    if let (Some(c), Some(sampled)) = (stages, sampled)
+        && lcc_pipeline::spot_memory::skipped_here() == spots_left_out
+    {
         c.put(Entry { src: src.clone(), geo: plan.geo, sampled, lin: Some((plan.lin_key, lin.clone())), colour_noise, draft_col, planes });
     }
 
@@ -1708,6 +1712,9 @@ fn spots(cx: &mut Cx<'_>, img: Buf, plan: &Plan<'_>) -> Buf {
     let (w, h) = (plan.w, plan.h);
     for spot in &plan.settings.spots {
         let Some(l) = spots::layout(spot, &plan.frame, w, h, plan.px_per_long) else { continue };
+        if !lcc_pipeline::spot_memory::fits(spot, &l, &plan.frame, w, h, plan.px_per_long, plan.detail_scale) {
+            continue;
+        }
         let Some(&first) = l.pts.first() else { continue };
         let offset = match l.offset {
             Some(o) => o,
