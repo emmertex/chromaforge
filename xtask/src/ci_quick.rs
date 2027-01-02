@@ -56,6 +56,8 @@ const EMBEDDED: &[(&str, &[&str])] = &[
     ("brand.toml", &["lcc-brand"]),
     // `tests_gpu_text.rs` checks the LR-BEHAV-GPU row against the code
     ("docs/parity-checklist.md", &["lcc-engine"]),
+    // the Capture One import's tests read the screenshot fixture: `lcc-ui-egui` compiles it in, `lcc-engine` at run time
+    ("docs/manual-site/scripts/fixtures/capture-one/", &["lcc-engine", "lcc-ui-egui"]),
     // a test in `cmd/plugins.rs` ties the plug-in guide's caps and limits to the code
     ("docs/plugins.md", &["lcc-engine"]),
     ("docs/midi/smc-mixer.toml", &["lcc-engine", "lcc-ui-egui"]),
