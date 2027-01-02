@@ -109,6 +109,9 @@ fn a_task_not_found_is_waited_for_then_kept_then_given_up() {
     for (age, in_a_row, want) in [
         (0, 0, Wait),
         (29_999, BFL_NOT_FOUND_REPLIES, Wait),
+        // one stray reply, or two, ends nothing
+        (30_000, 1, Wait),
+        (3_600_000, 2, Wait),
         (30_000, BFL_NOT_FOUND_REPLIES - 1, Wait),
         (30_000, BFL_NOT_FOUND_REPLIES, StopWaiting),
         (30_000, BFL_NOT_FOUND_REPLIES + 1, StopWaiting),
