@@ -44,8 +44,10 @@ fn row(m: &DenoiserManifest, download_host: Option<String>, installed: bool, sel
         // what it denoises: `bayerToRgb` raw photos, `rgbToRgb` finished pictures (each kind has its own model in use)
         "domain": m.domain,
         "known": known::find(&m.id).is_some(),
-        // a pinned address the app can fetch it from (the user presses Download), and which site that is
+        // a pinned address the app can fetch it from (the user presses Download), which site that is, and the others it
+        // asks when that one fails
         "downloadHost": download_host,
+        "downloadFallbackHosts": known::find(&m.id).and_then(|k| k.download.as_ref().map(fallback_hosts)).unwrap_or_default(),
         "installed": installed,
         "selected": selected,
         "accepted": accepted,
@@ -54,6 +56,18 @@ fn row(m: &DenoiserManifest, download_host: Option<String>, installed: bool, sel
 
 fn host_of(k: &Known) -> Option<String> {
     k.download.as_ref().map(|d| lcc_denoise::known::host(&d.url).to_string())
+}
+
+/// The sites of a download's other addresses, each once and without the first one's.
+fn fallback_hosts(d: &lcc_denoise::known::Download) -> Vec<String> {
+    let mut hosts: Vec<String> = Vec::new();
+    for url in &d.fallbacks {
+        let h = lcc_denoise::known::host(url);
+        if h != lcc_denoise::known::host(&d.url) && !hosts.iter().any(|x| x == h) {
+            hosts.push(h.to_string());
+        }
+    }
+    hosts
 }
 
 fn list(s: &mut Session, _: &Value) -> Result<Value> {
@@ -726,7 +740,7 @@ fn clear(s: &mut Session, _: &Value) -> Result<Value> {
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(query "denoise.models.list", "Denoise Models", [], None, "{} → {dir, productsDir, model, rgbModel, upscaleModel, runtime, auto, cacheGb, threads, runOn, models: [{id, name, version, licence{name, commercial, url, notice}, provenance, source, sizeBytes, sha256, domain: bayerToRgb | rgbToRgb | rgbToRgb4x, tile, known, downloadHost, installed, selected, accepted}]}", always, list),
+        cmd!(query "denoise.models.list", "Denoise Models", [], None, "{} → {dir, productsDir, model, rgbModel, upscaleModel, runtime, auto, cacheGb, threads, runOn, models: [{id, name, version, licence{name, commercial, url, notice}, provenance, source, sizeBytes, sha256, domain: bayerToRgb | rgbToRgb | rgbToRgb4x, tile, known, downloadHost, downloadFallbackHosts, installed, selected, accepted}]}", always, list),
         cmd!(query "denoise.models.inspect", "Inspect Denoise Model", [], None, "{path} → model terms from an adjacent manifest; never executes the file", always, inspect),
         cmd!(query "denoise.models.install", "Install Denoise Model", [], None, "{path, acknowledged: true, activate?: true, background?: false} → {installed, model} or {started}: install a denoise model from a file: an .onnx with a denoise-model.json beside it, or an archive the app knows (the darktable `.dtmodel`). `acknowledged` must be true: the user has been shown the model's licence and accepted it. Unless `activate` is false it becomes the model in use", always, install),
         cmd!(query "denoise.models.download", "Download Denoise Model", [], None, "{id, acknowledged: true} → {started, from}: fetch a model the app has a pinned address for (see `downloadHost` in the list) in the background over HTTPS with lcc-fetch. `acknowledged` must be true: the user has been shown the model's terms and accepted them. It is checked against its size and SHA-256, installed and chosen by itself; `denoise.models.downloads` shows how far it is", always, download),
@@ -756,6 +770,22 @@ pub fn specs() -> Vec<CommandSpec> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_other_site_of_a_download_is_named_once() {
+        let d = |fallbacks: &[&str]| lcc_denoise::known::Download {
+            id: "m".into(),
+            url: "https://one.example/m.onnx".into(),
+            fallbacks: fallbacks.iter().map(|f| (*f).to_string()).collect(),
+            file_name: "m.onnx".into(),
+            size_bytes: 1,
+            sha256: String::new(),
+        };
+        assert_eq!(fallback_hosts(&d(&[])), Vec::<String>::new());
+        assert_eq!(fallback_hosts(&d(&["https://one.example/again.onnx"])), Vec::<String>::new());
+        let many = ["https://two.example/m.onnx", "https://one.example/b", "https://two.example/c", "https://three.example/m.onnx"];
+        assert_eq!(fallback_hosts(&d(&many)), ["two.example", "three.example"]);
+    }
 
     /// An install that stops while its model is being unpacked leaves the staged copy (`model.onnx.part.tmp`) next to the
     /// partial file; the folder is only removed when it is empty, so the cleanup has to take that file too.

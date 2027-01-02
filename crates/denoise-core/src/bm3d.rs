@@ -574,6 +574,29 @@ mod tests {
         assert!(at(t / 2 - 3) < 2.0 && at(t / 2 + 2) > 10.0, "{} {}", at(t / 2 - 3), at(t / 2 + 2));
     }
 
+    /// The second (Wiener) step earns its keep: on a textured picture it is nearer the truth than the first step's hard
+    /// threshold alone, and the built-in denoiser runs with it on.
+    #[test]
+    fn the_wiener_step_brings_texture_nearer_the_truth() {
+        assert!(Params::default().wiener);
+        let t = 64;
+        // waves of a few noise deviations at several pitches and angles
+        let truth = |i: usize| {
+            let (x, y) = ((i % t) as f32, (i / t) as f32);
+            20.0 + 2.5 * (x * 0.9 + y * 0.35).sin() + 2.0 * (x * 0.2 - y * 0.7).sin() + 1.5 * (x * 0.45 + y * 1.3).cos()
+        };
+        let mse = |planes: &[Vec<f32>]| {
+            let sum: f32 = planes.iter().flat_map(|p| p.iter().enumerate()).map(|(i, v)| (v - truth(i)) * (v - truth(i))).sum();
+            sum / (4 * t * t) as f32
+        };
+        let mut planes = noisy(t, 0.0, 11);
+        planes.iter_mut().for_each(|p| p.iter_mut().enumerate().for_each(|(i, v)| *v += truth(i)));
+        let both = mse(&filter(&planes, t, &Params::default(), 0.5));
+        let hard = mse(&filter(&planes, t, &Params { wiener: false, ..Params::default() }, 0.5));
+        // measured: 0.16 with both steps, 0.22 with the threshold alone, 0.99 unfiltered
+        assert!(both < 0.85 * hard && hard < mse(&planes), "two steps {both}, one {hard}");
+    }
+
     /// Tiny and empty tiles, planes of NaN, a tuning with a zero block, step or group, and no planes at all give finite
     /// values or empty planes and never a panic.
     #[test]
