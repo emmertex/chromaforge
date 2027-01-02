@@ -71,6 +71,24 @@ fn click_logging(h: &mut Headless, id: &str) -> Vec<String> {
     ran
 }
 
+// a second layout pass of a frame runs `logic` again: what the first pass ran is still in the frame's log
+#[test]
+fn a_frame_laid_out_twice_keeps_what_ran_in_it() {
+    let mut h = Headless::new(app(), [800.0, 600.0], 1.0);
+    let mut passes = 0;
+    let app = &mut h.app;
+    h.view.run(egui::RawInput::default(), |ui| {
+        app.logic(ui.ctx());
+        if passes == 0 {
+            app.note_ran("spot.findDust");
+            ui.ctx().request_discard("a second pass");
+        }
+        passes += 1;
+    });
+    assert_eq!(passes, 2, "the frame was laid out twice");
+    assert!(app.frame_log.iter().any(|c| c == "spot.findDust"), "{:?}", app.frame_log);
+}
+
 // ------------------------------------------------------------------------------------------------ #88
 
 // #88: the footer taller than the panel, or numbers a layout turned into NaN, never panic the page (f32::clamp does)

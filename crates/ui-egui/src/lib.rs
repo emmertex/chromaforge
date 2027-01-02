@@ -3572,7 +3572,11 @@ impl LccApp {
         popup_typeahead::navigate(ctx);
         self.popup_held = popup_typeahead::held_key(ctx);
         i18n::set_language(self.ui.language);
-        self.frame_log.clear();
+        // (a frame egui lays out a second time, `request_discard`, runs this again with its input events gone: what the
+        // first pass ran stays)
+        if ctx.current_pass_index() == 0 {
+            self.frame_log.clear();
+        }
         // (a frame that focuses, unfocuses, hides or shows the window says so in its log, and is timed)
         if let Some(what) = self.focus_watch.observe(focus_watch::WindowState::of(ctx), self.perf.host_frame_ms) {
             self.note_ran(what);
