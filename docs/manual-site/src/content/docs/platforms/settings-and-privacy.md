@@ -15,13 +15,14 @@ sidebar:
 - Anyone who can read your settings folder can drive the app if you enable the control port, so enable it only when needed.
 
 ## Privacy
-- **No** analytics, telemetry, crash reporting, accounts or ads. Your photos and catalog stay on your device.
+- **No** analytics, telemetry, crash reporting, accounts or ads. Your photos and catalog stay on your device unless you use a feature that sends them somewhere you chose.
 - Connections are made only for features you use:
   - update check (off at start-up by default; **Help ▸ Check for Updates…**)
   - map tiles while the Map module is open
   - online place lookup, only if you set it and tick the box allowing positions to be sent
   - downloads you start: offline place list, lens profiles, AI models
   - your own Immich or SFTP server, and paired devices on your network
+  - generative fill with an online service, only when you send: a picture from your photo (usually the area around what you painted; a small or tightly cropped photo, a large painted area, or **Fill Edges** can send all of the visible photo), what to fill, your prompt and your API key. See [Generative remove and fill](../../ai/generative-remove/)
   - plug-ins, only for hosts you grant or choose in their settings, and printers on your network for a plug-in you allow to print
-- None carries an identifier for you or your device.
+- The app adds no identifier for you or your device. A service you give your own key or account to knows the request is yours.
 - Exports and shares go only where you send them. The full policy is `PRIVACY.md` in the repository.

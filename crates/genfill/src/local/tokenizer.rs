@@ -12,6 +12,17 @@ use std::collections::HashMap;
 pub const MAX_FILE: u64 = 64 * 1024 * 1024;
 /// Most characters of text encoded (longer text is refused, not cut).
 pub const MAX_TEXT: usize = 16 * 1024;
+/// Most byte symbols one piece may have and still be merged (bounds the work: merging is quadratic). A longer piece is
+/// not merged, so no byte of it is lost. Higher than any prompt the app takes, whose words can be long: CJK text has
+/// no spaces to cut at.
+pub const MAX_WORD_SYMBOLS: usize = 4096;
+/// The tokens the chat template is made of.
+pub const TEMPLATE_TOKENS: [&str; 5] = ["<|im_start|>", "<|im_end|>", "<think>", "</think>", "<|endoftext|>"];
+/// The pattern [`split`] is written out from.
+pub const SPLIT_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
+const DAMAGED_VOCAB: &str = "the tokenizer's vocabulary has an entry the app can't read";
+const DAMAGED_ADDED: &str = "the tokenizer has an added token the app can't read";
 
 #[derive(Debug)]
 pub struct Tokenizer {
@@ -26,20 +37,22 @@ pub struct Tokenizer {
 }
 
 impl Tokenizer {
-    /// Read `tokenizer.json`'s text. Only a byte-level BPE model is taken.
+    /// Read `tokenizer.json`'s text. Only a tokenizer of the kind [`Tokenizer::encode`] does is taken: byte-level BPE with
+    /// Qwen2's normalizer and pre-tokenizer, and the chat template's tokens.
     pub fn from_json(text: &str) -> Result<Tokenizer, String> {
         let v: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("the tokenizer file is damaged: {e}"))?;
         let model = v.get("model").ok_or("the tokenizer file has no model")?;
         if model.get("type").and_then(|t| t.as_str()) != Some("BPE") {
             return Err("the tokenizer is not a BPE tokenizer".into());
         }
+        check_text_steps(&v)?;
         let vocab: HashMap<String, u32> = model
             .get("vocab")
             .and_then(|v| v.as_object())
             .ok_or("the tokenizer has no vocabulary")?
             .iter()
-            .filter_map(|(k, id)| Some((k.clone(), u32::try_from(id.as_u64()?).ok()?)))
-            .collect();
+            .map(|(k, id)| Ok((k.clone(), token_id(id).ok_or(DAMAGED_VOCAB)?)))
+            .collect::<Result<_, String>>()?;
         if vocab.is_empty() {
             return Err("the tokenizer's vocabulary is empty".into());
         }
@@ -57,16 +70,21 @@ impl Tokenizer {
             let (pair, rank) = (pair.ok_or("a merge the tokenizer can't read")?, u32::try_from(rank).map_err(|_| "too many merges")?);
             merges.entry(pair).or_insert(rank);
         }
-        let mut added: Vec<(String, u32)> = v
+        let mut added = v
             .get("added_tokens")
             .and_then(|a| a.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|t| Some((t.get("content")?.as_str()?.to_string(), u32::try_from(t.get("id")?.as_u64()?).ok()?)))
-                    .filter(|(c, _)| !c.is_empty())
-                    .collect()
+            .ok_or("the tokenizer has no added tokens")?
+            .iter()
+            .map(|t| {
+                let content = t.get("content").and_then(|c| c.as_str()).filter(|c| !c.is_empty()).ok_or(DAMAGED_ADDED)?;
+                Ok((content.to_string(), t.get("id").and_then(token_id).ok_or(DAMAGED_ADDED)?))
             })
-            .unwrap_or_default();
+            .collect::<Result<Vec<(String, u32)>, String>>()?;
+        for name in TEMPLATE_TOKENS {
+            if !added.iter().any(|(c, _)| c == name) {
+                return Err(format!("the tokenizer has no {name} token"));
+            }
+        }
         added.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then(a.0.cmp(&b.0)));
         let ignore_merges = model.get("ignore_merges").and_then(|b| b.as_bool()).unwrap_or(false);
         Ok(Tokenizer { vocab, merges, added, ignore_merges, bytes: byte_chars() })
@@ -132,6 +150,9 @@ impl Tokenizer {
     /// Merge `word`'s characters by rank until no pair merges.
     fn bpe(&self, word: &str) -> Vec<String> {
         let mut syms: Vec<String> = word.chars().map(String::from).collect();
+        if syms.len() > MAX_WORD_SYMBOLS {
+            return syms;
+        }
         loop {
             let best = syms
                 .windows(2)
@@ -161,6 +182,34 @@ impl Tokenizer {
             syms = merged;
         }
     }
+}
+
+fn token_id(v: &serde_json::Value) -> Option<u32> {
+    v.as_u64().and_then(|n| u32::try_from(n).ok())
+}
+
+/// The file's normalizer and pre-tokenizer have to be the ones [`Tokenizer::encode`] does: others would give other
+/// ids for the same text, which the model would read as other words.
+fn check_text_steps(v: &serde_json::Value) -> Result<(), String> {
+    let text = |v: &serde_json::Value, key: &str| v.get(key).and_then(|x| x.as_str()).map(str::to_string);
+    if v.get("normalizer").and_then(|n| text(n, "type")).as_deref() != Some("NFC") {
+        return Err("the tokenizer doesn't normalize text as this app does (NFC)".into());
+    }
+    let pre = v.get("pre_tokenizer");
+    let steps = pre.filter(|p| text(p, "type").as_deref() == Some("Sequence")).and_then(|p| p.get("pretokenizers")).and_then(|s| s.as_array());
+    let qwen = matches!(steps.map(Vec::as_slice), Some([split, bytes])
+        if text(split, "type").as_deref() == Some("Split")
+            && split.get("pattern").and_then(|p| text(p, "Regex")).as_deref() == Some(SPLIT_PATTERN)
+            && text(split, "behavior").as_deref() == Some("Isolated")
+            && split.get("invert") == Some(&serde_json::Value::Bool(false))
+            && text(bytes, "type").as_deref() == Some("ByteLevel")
+            // (both are on when the file leaves them out, and change the ids)
+            && bytes.get("add_prefix_space") == Some(&serde_json::Value::Bool(false))
+            && bytes.get("use_regex") == Some(&serde_json::Value::Bool(false)));
+    if !qwen {
+        return Err("the tokenizer doesn't split text as this app does (Qwen2's way)".into());
+    }
+    Ok(())
 }
 
 /// GPT-2's table of a printable character for every byte.

@@ -627,7 +627,7 @@ fn stability_is_retired_and_says_so() {
 fn a_stored_stability_key_and_consent_are_ignored() {
     let dir = temp("retired-stored");
     std::fs::write(dir.join("genfill-keys.json"), format!(r#"{{"stability":"sk-old-key-123456","openai":"{KEY}"}}"#)).unwrap();
-    std::fs::write(dir.join("genfill-consent.json"), r#"{"accepted":{"stability":"2026-10-15","openai":"2026-10-15"}}"#).unwrap();
+    std::fs::write(dir.join("genfill-consent.json"), r#"{"accepted":{"stability":"2026-10-15","openai":"2026-10-15"},"text":{"openai":2}}"#).unwrap();
     let (mut s, _mock) = session(&dir, blue());
     s.genfill.consent_path = Some(dir.join("genfill-consent.json"));
     let list = s.execute("genfill.providers", &json!({})).unwrap();

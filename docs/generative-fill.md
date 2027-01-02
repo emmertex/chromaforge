@@ -62,10 +62,11 @@ size and SHA-256 in `lcc_segment::models::FLUX2_KLEIN`); needs the `onnxruntime`
 - **Model:** ONNX export `cgb/flux2-klein-4b-onnx-webgpu` (Apache-2.0, like BFL's weights): Qwen3-4B text encoder
   (int4), transformer (int8, f16 in/out), VAE encoder/decoder (f32). The 9B sibling is non-commercial: never offered.
 - **Runtime:** `lcc_onnxrt::Session::load_file` (ONNX Runtime opens the `.onnx` itself, so the `.data` weight files
-  beside it load), GPU first (WebGPU etc.), else CPU (minutes). Sessions kept loaded between fills
-  (`lcc_genfill::local::unload` frees them).
+  beside it load), GPU first (WebGPU etc.), else CPU (minutes). Sessions kept loaded between fills; freed when This
+  computer is turned off (which also cancels a fill it is making) or the model folder changes, loaded again when a model file is replaced, and dropped once one
+  is gone (`lcc_genfill::local::unload`). The files and their sizes are listed once, in `lcc_genfill::flux2_klein`.
 - **Pipeline** (written from Diffusers' `Flux2KleinPipeline`): prompt in the Qwen3 chat template (thinking off), padded
-  to 512 tokens; crop at ≤ 1024 px a side in whole 16 px tokens; the crop is VAE-encoded as is (`x₀`) and with the
+  to 512 tokens (a prompt that doesn't fit is refused, never cut); crop at ≤ 1024 px a side in whole 16 px tokens; the crop is VAE-encoded as is (`x₀`) and with the
   selection painted green (the reference image, time position 10, beside the generated tokens); 4 flow-matching Euler
   steps with the exponential dynamic shift; after each step tokens away from the selection go back to
   `(1 − σ)·x₀ + σ·ε`, so only the selection (plus one token of margin) is invented. Prompts per button as with
@@ -92,6 +93,8 @@ size and SHA-256 in `lcc_segment::models::FLUX2_KLEIN`); needs the `onnxruntime`
 ### Setup, Keys & Consent
 - **Keys:** Pasted in Settings ▸ Generative Fill or via `CHROMAFORGE_GENFILL_<PROVIDER>_KEY`. Saved in `<settings>/genfill-keys.json` (0600 on macOS/Linux; never in catalog, XMP, exports, logs, or command responses; `genfill.providers` shows source + last 4 chars; `genfill.setKey` & `spot.generate` unjournaled; key stripped from provider errors). The file is replaced whole under a lock (`genfill-keys.lock`), so two saves keep both keys and a failed save keeps the old file. A keys file that can't be read, or a saved or environment value that is no key, is reported (`genfill.providers` `keyProblem`, Settings) and nothing is sent: no other key or service stands in, and the file is not written over. Native Keychain/Credential Manager (`crates/sysmem`) is a follow-up.
 - **Consent:** pressing **Send** in the first Send dialog for a service records consent for it (withdrawable in Settings).
+  The record says which description of what is sent was accepted (`CONSENT_TEXT`); raise it when that description is
+  corrected or more is sent, and the next send asks again. Fetching a result already paid for needs no consent.
 - **UI:** Panel lists configured providers (**Set Up a Service…** if none), **Variations** (1–4, default 1, persisted), request/cost estimate (fal.ai removal makes one result whatever is chosen, and the panel says so), **Show What Will Be Sent**, and failed-generation **Retry** (the areas that failed or were not sent, while their photo is the active one, less any given a fill since) / **Dismiss**. A chosen service that is no longer set up is said; no other stands in for it.
 
 ### Sending

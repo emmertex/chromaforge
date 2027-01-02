@@ -312,13 +312,14 @@ pub(crate) fn body(app: &mut LccApp, ui: &mut egui::Ui, plan: &str) {
     if may_train && !caveat.is_empty() {
         caution(ui, caveat.clone());
     }
+    // what is sent: in the open while the terms are being accepted, under Details afterwards
+    let accepting = !app.session.genfill.consented(&view.provider);
+    let sent = crate::i18n::tr(
+        "Sent: the pictures above, the outline of what to fill and the prompt, never the photo's metadata. A small or tightly cropped photo, a large painted area or Fill Edges can send all of the visible photo.",
+    );
     egui::CollapsingHeader::new(crate::i18n::tr("Details")).id_salt("genfill-send-details").default_open(false).show(ui, |ui| {
-        if !view.edges {
-            line(
-                ui,
-                crate::i18n::tr("Only the areas shown and the outline of what to fill are sent: not the whole photo, not its metadata.")
-                    .to_string(),
-            );
+        if !accepting {
+            line(ui, sent.to_string());
         }
         line(ui, crate::i18n::tr(&text(&policy, "summary")).to_string());
         let provenance = text(&policy, "provenance");
@@ -341,14 +342,9 @@ pub(crate) fn body(app: &mut LccApp, ui: &mut egui::Ui, plan: &str) {
             let _ = crate::links::open(app, &text(&policy, "url"));
         }
     });
-    if !app.session.genfill.consented(&view.provider) {
-        line(
-            ui,
-            crate::i18n::tr(
-                "Pressing Send accepts the service's terms. You are asked once per service; withdraw it any time in Settings → Generative Fill.",
-            )
-            .to_string(),
-        );
+    if accepting {
+        line(ui, sent.to_string());
+        line(ui, crate::i18n::tr("Pressing Send accepts the service's terms; withdraw it any time in Settings → Generative Fill.").to_string());
     }
     send_button(app, ui, &view);
 }

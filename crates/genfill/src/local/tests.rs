@@ -1,6 +1,9 @@
 use super::sampler::*;
 use super::tokenizer::{Tokenizer, split};
 use super::*;
+use crate::cloud::marked_prompt;
+use serde_json::json;
+use std::path::Path;
 
 /// A small tokenizer made by Hugging Face's `tokenizers` with Qwen2's configuration (NFC, the Split pattern, byte-level,
 /// added tokens), trained on this repository's docs, and its own encodings of 169 texts (ASCII, accents, CJK, emoji,
@@ -33,34 +36,261 @@ fn the_pre_tokenizer_cuts_as_the_pattern_does() {
     assert!(split("").is_empty());
 }
 
+/// A tokenizer file with a token per byte (id 100 + the byte), the chat template's tokens (ids 0 to 4) and Qwen2's
+/// normalizer and pre-tokenizer.
+fn byte_tokenizer() -> serde_json::Value {
+    let vocab: serde_json::Map<String, serde_json::Value> =
+        tokenizer::byte_chars().iter().enumerate().map(|(i, c)| (c.to_string(), json!(100 + i))).collect();
+    let added: Vec<serde_json::Value> = ["<|endoftext|>", "<|im_start|>", "<|im_end|>", "<think>", "</think>"]
+        .iter()
+        .enumerate()
+        .map(|(i, c)| json!({"id": i, "content": c}))
+        .collect();
+    json!({
+        "normalizer": {"type": "NFC"},
+        "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+            {"type": "Split", "pattern": {"Regex": tokenizer::SPLIT_PATTERN}, "behavior": "Isolated", "invert": false},
+            {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false},
+        ]},
+        "model": {"type": "BPE", "vocab": vocab, "merges": []},
+        "added_tokens": added,
+    })
+}
+
+fn load(v: &serde_json::Value) -> Result<Tokenizer, String> {
+    Tokenizer::from_json(&v.to_string())
+}
+
 #[test]
 fn hostile_tokenizer_files_are_errors() {
-    for bad in [
-        "",
-        "{",
-        "[]",
-        r#"{"model":{"type":"WordPiece"}}"#,
-        r#"{"model":{"type":"BPE","vocab":{},"merges":[]}}"#,
-        r#"{"model":{"type":"BPE","vocab":{"a":0},"merges":[3]}}"#,
-    ] {
+    for bad in ["", "{", "[]"] {
         assert!(Tokenizer::from_json(bad).is_err(), "{bad}");
     }
+    let good = byte_tokenizer();
+    assert!(load(&good).is_ok());
+    // one thing wrong at a time: `at` is where, `None` removes it
+    let bad: &[(&str, Option<serde_json::Value>)] = &[
+        ("/model/type", Some(json!("WordPiece"))),
+        ("/model/vocab", Some(json!({}))),
+        ("/model/vocab/a", Some(json!("5"))),
+        ("/model/vocab/a", Some(json!(-1))),
+        ("/model/vocab/a", Some(json!(1u64 << 32))),
+        ("/model/merges", Some(json!([3]))),
+        ("/added_tokens", None),
+        ("/added_tokens", Some(json!({}))),
+        ("/added_tokens/0", Some(json!("<|endoftext|>"))),
+        ("/added_tokens/0/id", None),
+        ("/added_tokens/0/id", Some(json!("0"))),
+        ("/added_tokens/0/id", Some(json!(1u64 << 32))),
+        ("/added_tokens/0/content", None),
+        ("/added_tokens/0/content", Some(json!(""))),
+        ("/normalizer", None),
+        ("/normalizer", Some(json!(null))),
+        ("/normalizer/type", Some(json!("NFKC"))),
+        ("/pre_tokenizer", None),
+        ("/pre_tokenizer/type", Some(json!("ByteLevel"))),
+        ("/pre_tokenizer/pretokenizers", Some(json!([]))),
+        ("/pre_tokenizer/pretokenizers/0/type", Some(json!("Whitespace"))),
+        ("/pre_tokenizer/pretokenizers/0/pattern/Regex", Some(json!("\\s+"))),
+        ("/pre_tokenizer/pretokenizers/0/behavior", Some(json!("Removed"))),
+        ("/pre_tokenizer/pretokenizers/0/invert", Some(json!(true))),
+        ("/pre_tokenizer/pretokenizers/1/type", Some(json!("Metaspace"))),
+        ("/pre_tokenizer/pretokenizers/1/add_prefix_space", Some(json!(true))),
+        ("/pre_tokenizer/pretokenizers/1/add_prefix_space", None),
+        ("/pre_tokenizer/pretokenizers/1/use_regex", Some(json!(true))),
+        ("/pre_tokenizer/pretokenizers/1/use_regex", None),
+    ];
+    for (at, value) in bad {
+        let mut v = good.clone();
+        let (parent, key) = at.rsplit_once('/').unwrap();
+        let parent = v.pointer_mut(parent).unwrap();
+        match (parent, value) {
+            (serde_json::Value::Array(a), Some(x)) => a[key.parse::<usize>().unwrap()] = x.clone(),
+            (serde_json::Value::Object(o), Some(x)) => drop(o.insert(key.to_string(), x.clone())),
+            (serde_json::Value::Object(o), None) => assert!(o.remove(key).is_some(), "{at}"),
+            _ => panic!("{at}"),
+        }
+        assert!(load(&v).is_err(), "{at} = {value:?}");
+    }
+    for name in tokenizer::TEMPLATE_TOKENS {
+        let mut v = good.clone();
+        v["added_tokens"].as_array_mut().unwrap().retain(|t| t["content"] != name);
+        assert!(load(&v).unwrap_err().contains(name));
+    }
     // a byte the vocabulary lacks is an error, not a panic
-    let t = Tokenizer::from_json(r#"{"model":{"type":"BPE","vocab":{"a":0},"merges":[]}}"#).unwrap();
+    let mut v = good;
+    v["model"]["vocab"] = json!({"a": 0});
+    let t = load(&v).unwrap();
     assert!(t.encode("b").is_err());
     assert_eq!(t.encode("aa").unwrap(), [0, 0]);
     assert!(t.encode(&"a".repeat(tokenizer::MAX_TEXT + 1)).is_err());
 }
 
 #[test]
+fn a_very_long_piece_is_not_merged() {
+    let mut v = byte_tokenizer();
+    v["model"]["vocab"] = json!({"a": 1, "aa": 2});
+    v["model"]["merges"] = json!([["a", "a"]]);
+    let t = load(&v).unwrap();
+    let max = tokenizer::MAX_WORD_SYMBOLS;
+    let count = |n: usize| t.encode(&"a".repeat(n)).unwrap().len();
+    assert_eq!(count(max - 1), max / 2);
+    assert_eq!(count(max), max / 2);
+    // past it every byte is a token of its own: nothing is lost
+    assert_eq!(t.encode(&"a".repeat(max + 1)).unwrap(), vec![1; max + 1]);
+}
+
+fn bytes(s: &str) -> impl Iterator<Item = i64> + '_ {
+    s.bytes().map(|b| 100 + i64::from(b))
+}
+
+#[test]
 fn the_prompt_is_templated_and_padded() {
-    let t = Tokenizer::from_json(
-        r#"{"model":{"type":"BPE","vocab":{"a":5,"Ċ":6,"user":7,"assistant":8},"merges":[]},"added_tokens":[{"id":1,"content":"<|endoftext|>"},{"id":2,"content":"<|im_start|>"},{"id":3,"content":"<|im_end|>"},{"id":9,"content":"<think>"},{"id":10,"content":"</think>"}]}"#,
-    );
-    // "user" is not a single token here: the vocabulary has no merges, so the template's words fail plainly
-    assert!(t.is_ok());
-    let t = t.unwrap();
-    assert!(prompt_tokens(&t, "a").is_err());
+    let t = load(&byte_tokenizer()).unwrap();
+    let (ids, mask) = prompt_tokens(&t, "hi").unwrap();
+    // <|im_start|> 1, <|im_end|> 2, <think> 3, </think> 4, padding <|endoftext|> 0
+    let mut want = vec![1];
+    want.extend(bytes("user\nhi"));
+    want.push(2);
+    want.extend(bytes("\n"));
+    want.push(1);
+    want.extend(bytes("assistant\n"));
+    want.push(3);
+    want.extend(bytes("\n\n"));
+    want.push(4);
+    want.extend(bytes("\n\n"));
+    assert_eq!((ids.len(), mask.len()), (TEXT_TOKENS, TEXT_TOKENS));
+    assert_eq!(ids[..want.len()], want[..]);
+    assert!(ids[want.len()..].iter().all(|&i| i == 0));
+    assert!(mask[..want.len()].iter().all(|&m| m == 1) && mask[want.len()..].iter().all(|&m| m == 0));
+}
+
+#[test]
+fn a_prompt_past_the_model_s_tokens_is_refused_not_cut() {
+    let t = load(&byte_tokenizer()).unwrap();
+    let template = prompt_tokens(&t, "").unwrap().1.iter().filter(|&&m| m == 1).count();
+    let room = TEXT_TOKENS - template;
+    for n in [room - 1, room] {
+        let (ids, mask) = prompt_tokens(&t, &"a".repeat(n)).unwrap();
+        assert_eq!(mask.iter().filter(|&&m| m == 1).count(), template + n);
+        // the template's end is still there
+        assert_eq!(ids[template + n - 3], 4);
+    }
+    let e = prompt_tokens(&t, &"a".repeat(room + 1)).unwrap_err().to_string();
+    assert!(e.contains("513 tokens") && e.contains("512"), "{e}");
+}
+
+#[test]
+fn the_crop_s_pixels_become_planes_from_minus_one_to_one() {
+    let t = image_tensor(&[0, 128, 255, 255, 0, 64], 2, 1, 2, 1).unwrap();
+    assert_eq!(t.shape, [1, 3, 1, 2]);
+    let mid = |v: f32| v / 255.0 * 2.0 - 1.0;
+    let want = [-1.0, 1.0, mid(128.0), -1.0, 1.0, mid(64.0)];
+    assert!(t.data.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6), "{:?}", t.data);
+    assert!(image_tensor(&[0; 5], 2, 1, 2, 1).is_err());
+}
+
+#[test]
+fn an_answer_that_is_not_numbers_is_an_error_not_a_black_picture() {
+    let answer = |v: f32| Tensor::new(vec![1, 3, 1, 1], vec![v, -2.0, 2.0]).unwrap();
+    assert_eq!(to_rgb(&answer(0.0)).unwrap().rgb, [128, 0, 255]);
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert!(to_rgb(&answer(bad)).is_err(), "{bad}");
+        assert!(finite(&[0.0, bad], "model").is_err(), "{bad}");
+    }
+    assert!(finite(&[f32::MAX, f32::MIN], "model").is_ok());
+    // the transformer's answer, for the generated tokens alone or with the reference's after them
+    let said = |count: usize, v: f32| {
+        let mut data = vec![0.5; count * TOKEN_CHANNELS];
+        data[3] = v;
+        Tensor::new(vec![1, count, TOKEN_CHANNELS], data).unwrap()
+    };
+    for count in [2, 4] {
+        assert_eq!(velocity(&said(count, 0.0), 2).unwrap().len(), 2 * TOKEN_CHANNELS);
+        assert!(velocity(&said(count, f32::NAN), 2).is_err());
+    }
+    for count in [1, 3, 5] {
+        assert!(velocity(&said(count, 0.0), 2).is_err(), "{count}");
+    }
+}
+
+#[test]
+fn an_encoder_and_decoder_that_differ_by_more_than_the_limit_disagree() {
+    assert!(round_trip_agrees(0.079_999));
+    assert!(round_trip_agrees(0.08));
+    assert!(!round_trip_agrees(0.080_001));
+    assert!(!round_trip_agrees(f64::NAN));
+    assert!(!round_trip_agrees(f64::INFINITY));
+}
+
+#[test]
+fn the_model_is_kept_until_its_files_change_or_it_is_unloaded() {
+    let kept: Kept<u32> = Kept::new();
+    let (a, b) = (Path::new("a"), Path::new("b"));
+    let stamp = |len| vec![(len, None)];
+    let loads = std::cell::Cell::new(0);
+    let next = || {
+        loads.set(loads.get() + 1);
+        Ok(loads.get())
+    };
+    let first = kept.get(a, stamp(1), next).unwrap();
+    assert_eq!((*first, *kept.get(a, stamp(1), next).unwrap()), (1, 1));
+    // replaced files, another folder
+    assert_eq!(*kept.get(a, stamp(2), next).unwrap(), 2);
+    assert_eq!(*kept.get(b, stamp(2), next).unwrap(), 3);
+    // unloaded: freed at once, and loaded again when next wanted
+    let held = std::sync::Arc::downgrade(&kept.get(b, stamp(2), next).unwrap());
+    kept.unload();
+    assert!(held.upgrade().is_none());
+    assert_eq!(*kept.get(b, stamp(2), next).unwrap(), 4);
+    // unloaded while loading: the caller gets it, and it is not kept
+    let got = kept
+        .get(a, stamp(1), || {
+            kept.unload();
+            Ok(9)
+        })
+        .unwrap();
+    let held = std::sync::Arc::downgrade(&got);
+    drop(got);
+    assert!(held.upgrade().is_none());
+    // a failed load keeps nothing
+    assert!(kept.get(a, stamp(1), || Err(GenError::Local("no".into()))).is_err());
+    assert_eq!(*kept.get(a, stamp(1), next).unwrap(), 5);
+}
+
+/// Each of the download's files counts, at exactly its pinned size.
+#[test]
+fn the_installed_check_asks_for_every_file_at_its_size() {
+    let _l = MODEL_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let want = expected();
+    assert_eq!(want.len(), crate::flux2_klein::FILES.len() + 1);
+    assert!(want.iter().all(|(_, size)| size.is_some_and(|s| s > 0)), "{want:?}");
+    assert!(want.contains(&(TOKENIZER, crate::flux2_klein::TOKENIZER.size)));
+    for name in [TEXT_ENCODER, TRANSFORMER, VAE_ENCODER, VAE_DECODER] {
+        assert!(want.iter().any(|(n, _)| *n == name), "{name}");
+    }
+}
+
+#[test]
+fn a_model_file_of_another_size_is_not_installed() {
+    let dir = std::env::temp_dir().join(format!("lcc-genfill-sizes-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("folder")).unwrap();
+    let file = dir.join("a");
+    let has = |size| stamp(&dir, &[("a", size)]).is_some();
+    assert!(!has(Some(4)) && !has(None), "missing");
+    std::fs::write(&file, b"").unwrap();
+    assert!(!has(Some(0)) && !has(None), "empty");
+    std::fs::write(&file, b"1234").unwrap();
+    assert!(has(Some(4)) && has(None));
+    assert!(!has(Some(3)) && !has(Some(5)));
+    assert!(stamp(&dir, &[("folder", None)]).is_none());
+    // every file counts, and a changed one shows
+    assert!(stamp(&dir, &[("a", None), ("b", None)]).is_none());
+    let before = stamp(&dir, &[("a", None)]).unwrap();
+    std::fs::write(&file, b"12345").unwrap();
+    assert_ne!(stamp(&dir, &[("a", None)]).unwrap(), before);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -157,9 +387,12 @@ fn work_sizes_are_whole_tokens_within_a_megapixel() {
 
 #[test]
 fn prompts_say_what_the_button_asked() {
-    assert!(prompt(Intent::Erase, "").contains("Remove the green area"));
-    assert!(prompt(Intent::Fill, " a tree ").contains("Fill the green area with: a tree."));
-    assert!(prompt(Intent::Edit, "remove the cup").contains("instruction to the green area only: remove the cup."));
+    assert!(marked_prompt(Intent::Erase, "").contains("Remove the green area"));
+    assert!(marked_prompt(Intent::Fill, " a tree ").contains("Fill the green area with: a tree."));
+    assert!(marked_prompt(Intent::Edit, "remove the cup").contains("instruction to the green area only: remove the cup."));
+    for intent in [Intent::Erase, Intent::Fill, Intent::Edit] {
+        assert!(marked_prompt(intent, "x").starts_with("Part of this photo is painted solid bright green."));
+    }
 }
 
 #[test]
@@ -254,37 +487,49 @@ mod toy {
         g.finish("transformer", 17).unwrap()
     }
 
-    /// A tokenizer with a token per byte and the chat template's added tokens.
-    fn tokenizer() -> String {
-        let vocab: serde_json::Map<String, serde_json::Value> =
-            super::super::tokenizer::byte_chars().iter().enumerate().map(|(i, c)| (c.to_string(), serde_json::json!(100 + i))).collect();
-        let added: Vec<serde_json::Value> = ["<|endoftext|>", "<|im_start|>", "<|im_end|>", "<think>", "</think>"]
-            .iter()
-            .enumerate()
-            .map(|(i, c)| serde_json::json!({"id": i, "content": c}))
-            .collect();
-        serde_json::json!({"model": {"type": "BPE", "vocab": vocab, "merges": []}, "added_tokens": added}).to_string()
-    }
-
     /// A model folder with the toy model under the real file names.
     pub fn folder(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("lcc-genfill-toy-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        for f in super::FILES {
+        for (f, _) in super::expected() {
             std::fs::write(dir.join(f), b"unused").unwrap();
         }
         std::fs::write(dir.join(super::TEXT_ENCODER), text()).unwrap();
         std::fs::write(dir.join(super::TRANSFORMER), transformer()).unwrap();
         std::fs::write(dir.join(super::VAE_ENCODER), encoder()).unwrap();
         std::fs::write(dir.join(super::VAE_DECODER), decoder()).unwrap();
-        std::fs::write(dir.join(super::TOKENIZER), tokenizer()).unwrap();
+        std::fs::write(dir.join(super::TOKENIZER), super::byte_tokenizer().to_string()).unwrap();
         dir
     }
 }
 
 /// The tests that load models share the one model folder setting.
 static MODEL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// A stand-in model is in use: its files are not of the real model's sizes.
+pub(super) static STAND_IN: AtomicBool = AtomicBool::new(false);
+
+/// The stand-in model in `dir` as the model folder, until dropped.
+struct StandIn(std::path::PathBuf);
+
+impl StandIn {
+    fn new(name: &str) -> StandIn {
+        let dir = toy::folder(name);
+        STAND_IN.store(true, Ordering::Relaxed);
+        set_model_dir(Some(dir.clone()));
+        StandIn(dir)
+    }
+}
+
+impl Drop for StandIn {
+    fn drop(&mut self) {
+        set_model_dir(None);
+        unload();
+        STAND_IN.store(false, Ordering::Relaxed);
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 fn runtime_here() -> bool {
     match lcc_onnxrt::runtime() {
@@ -302,8 +547,8 @@ fn a_fill_invents_only_the_selection() {
     if !runtime_here() {
         return;
     }
-    let dir = toy::folder("fill");
-    set_model_dir(Some(dir.clone()));
+    let stand_in = StandIn::new("fill");
+    let dir = stand_in.0.clone();
     // a grey 160 × 128 crop (not whole tokens: worked at 160 × 128 anyway), a 32 px square selected in the middle
     let (w, h) = (160, 128);
     let mut mask = vec![0u8; w * h];
@@ -330,9 +575,17 @@ fn a_fill_invents_only_the_selection() {
     // cancelled: stops between steps
     let cancel = AtomicBool::new(true);
     assert_eq!(generate(&r, &cancel, &|_, _| {}).unwrap_err(), GenError::Cancelled);
+    // kept between fills, loaded again after `unload` or a replaced file, gone with a removed one
+    let kept = model().unwrap();
+    assert!(std::sync::Arc::ptr_eq(&kept, &model().unwrap()));
     unload();
-    set_model_dir(None);
-    let _ = std::fs::remove_dir_all(&dir);
+    let again = model().unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&kept, &again));
+    std::fs::write(dir.join(TRANSFORMER.replace(".onnx", "-00000.data")), b"replaced").unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&again, &model().unwrap()));
+    std::fs::remove_file(dir.join(VAE_DECODER)).unwrap();
+    assert!(!available());
+    assert!(model().is_err());
 }
 
 #[test]
@@ -341,10 +594,10 @@ fn a_model_whose_encoder_and_decoder_disagree_is_refused() {
     if !runtime_here() {
         return;
     }
-    let dir = toy::folder("disagree");
+    let stand_in = StandIn::new("disagree");
+    let dir = stand_in.0.clone();
     // the decoder swapped for the encoder's twin: answers of the wrong shape
     std::fs::copy(dir.join(VAE_ENCODER), dir.join(VAE_DECODER)).unwrap();
-    set_model_dir(Some(dir.clone()));
     let r = Request {
         width: 64,
         height: 64,
@@ -358,10 +611,6 @@ fn a_model_whose_encoder_and_decoder_disagree_is_refused() {
     assert!(generate(&r, &AtomicBool::new(false), &|_, _| {}).is_err());
     // a damaged graph: an error, never a crash
     std::fs::write(dir.join(TRANSFORMER), b"not a model").unwrap();
-    unload();
     let e = generate(&r, &AtomicBool::new(false), &|_, _| {}).unwrap_err();
     assert!(e.to_string().contains(TRANSFORMER), "{e}");
-    unload();
-    set_model_dir(None);
-    let _ = std::fs::remove_dir_all(&dir);
 }

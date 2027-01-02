@@ -193,7 +193,7 @@ pub fn plan_json(
         "soft": plan.scale < 0.95,
         "crop": crop,
         "photo": {"w": p.width, "h": p.height},
-        "sends": "only this crop, in one request, with the mask of the area to fill, less what retouching hides and the crop leaves out; never the whole photo unless it is smaller than the crop, never its metadata",
+        "sends": "only this crop, in one request, with the mask of the area to fill, less what retouching hides and the crop leaves out; usually the area around it, but all of the visible photo for a small or tightly cropped photo or a large area, never its metadata",
         "warnings": warnings,
     });
     Ok((v, plan))

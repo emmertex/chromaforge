@@ -26,6 +26,8 @@ miniz_oxide = { workspace = true }
 lcc-brand = { workspace = true }
 # reads the keys and the tokenizer as plain files up to a size
 lcc-readcap = { workspace = true }
+# the local model's pinned file list
+lcc-fetch = { workspace = true }
 log = { workspace = true }
 lcc-net = { workspace = true, optional = true }
 png = { workspace = true, optional = true }

@@ -102,6 +102,10 @@ impl PatchCache {
 const MAX_RECORD_BYTES: u64 = 16 * 1024 * 1024;
 /// Most bytes the consent file may have.
 const MAX_CONSENT_BYTES: u64 = 64 * 1024;
+/// Which description of what is sent to a service a consent was given to. Raise it when the description is corrected or
+/// more is sent: a consent to an earlier one is asked again, at the next send. Turning on the model on this computer
+/// sends nothing, so it is not asked again.
+const CONSENT_TEXT: u32 = 2;
 
 /// Read a generation's record (`None`: missing or unreadable).
 pub fn read_record(path: &Path) -> Option<Record> {
@@ -138,6 +142,17 @@ impl PatchSource for PhotoPatches {
     }
 }
 
+/// Whether `provider` is the model on this computer.
+fn is_local(provider: &str) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    return lcc_genfill::cloud::Provider::Local.info().id == provider;
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = provider;
+        false
+    }
+}
+
 /// A session's own folder name (a new generation id).
 #[derive(Clone, Debug)]
 pub struct Scratch(pub String);
@@ -152,10 +167,13 @@ impl Default for Scratch {
     }
 }
 
-/// What the user agreed to, per provider (`provider id → date`).
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+/// What the user agreed to, per provider (`provider id → date`), and to which description ([`CONSENT_TEXT`]; absent in
+/// a consent from before they were numbered).
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 struct ConsentFile {
     accepted: BTreeMap<String, String>,
+    #[serde(default)]
+    text: BTreeMap<String, u32>,
 }
 
 /// Where a generation stands.
@@ -205,7 +223,7 @@ pub struct GenfillState {
     pub keys: lcc_genfill::cloud::keys::KeyStore,
     pub(crate) consent_path: Option<PathBuf>,
     /// Consent given this session when there is no settings folder (tests, a disabled folder).
-    consent_mem: BTreeMap<String, String>,
+    consent_mem: ConsentFile,
     /// Run generations in the background and apply them in [`Session::genfill_poll`] (the app);
     /// otherwise `spot.generate` waits (CLI, MCP, tests).
     pub background: bool,
@@ -227,13 +245,14 @@ fn read_consent(p: &Path, max: u64) -> Option<ConsentFile> {
 
 impl GenfillState {
     fn consent_file(&self) -> ConsentFile {
-        let Some(p) = &self.consent_path else { return ConsentFile { accepted: self.consent_mem.clone() } };
+        let Some(p) = &self.consent_path else { return self.consent_mem.clone() };
         read_consent(p, MAX_CONSENT_BYTES).unwrap_or_default()
     }
 
-    /// Whether the user accepted the service terms or explicitly enabled local generation.
+    /// Whether the user accepted the service terms, as now described, or explicitly enabled local generation.
     pub fn consented(&self, provider: &str) -> bool {
-        self.consent_file().accepted.contains_key(provider)
+        let f = self.consent_file();
+        f.accepted.contains_key(provider) && (is_local(provider) || f.text.get(provider).is_some_and(|&v| v >= CONSENT_TEXT))
     }
 
     /// Whether `provider` is ready to use: a service with the user's key, or this computer with its model installed.
@@ -287,12 +306,14 @@ impl GenfillState {
         let mut f = self.consent_file();
         if accept {
             f.accepted.insert(provider.to_string(), today.to_string());
+            f.text.insert(provider.to_string(), CONSENT_TEXT);
         } else {
             f.accepted.remove(provider);
+            f.text.remove(provider);
         }
         match &self.consent_path {
             None => {
-                self.consent_mem = f.accepted;
+                self.consent_mem = f;
                 Ok(())
             }
             Some(p) => {
@@ -941,6 +962,16 @@ impl crate::Session {
         self.genfill.set_consent(provider, accept, &today)?;
         if !accept {
             self.edge_fill_stop_sending(provider);
+            // turned off: what this computer is making stops (it would load the model again for its next area), and the
+            // model's memory is given back
+            #[cfg(not(target_arch = "wasm32"))]
+            if is_local(provider) {
+                if let Some(j) = self.genfill.job.as_ref().filter(|j| j.provider == provider && self.genfill.running()) {
+                    j.cancel();
+                }
+                self.edge_fill_stop_local();
+                lcc_genfill::local::unload();
+            }
         }
         Ok(())
     }
@@ -1393,5 +1424,34 @@ mod migrate_tests {
             return;
         }
         assert!(lcc_testkit::within(10, move || read_consent(&file, 100).is_none()).expect("a FIFO must not be opened"));
+    }
+
+    #[test]
+    fn a_consent_to_an_earlier_description_of_what_is_sent_is_asked_again() {
+        let dir = lcc_testkit::TempDir::new("lc-genfill-consent-text");
+        let file = dir.join("genfill-consent.json");
+        let mut g = GenfillState { consent_path: Some(file.clone()), ..Default::default() };
+        let write = |text: String| {
+            let accepted = r#""accepted":{"openai":"2026-10-15","local":"2026-10-15"}"#;
+            std::fs::write(&file, format!("{{{accepted}{text}}}")).unwrap();
+        };
+        // from before consents were numbered
+        write(String::new());
+        assert!(!g.consented("openai"));
+        assert!(g.consented("local"), "turning on the model on this computer sends nothing");
+        for (v, current) in [(CONSENT_TEXT - 1, false), (CONSENT_TEXT, true), (CONSENT_TEXT + 1, true)] {
+            write(format!(r#","text":{{"openai":{v}}}"#));
+            assert_eq!(g.consented("openai"), current, "{v}");
+        }
+        // a number without an acceptance is none
+        write(format!(r#","text":{{"bfl":{CONSENT_TEXT}}}"#));
+        assert!(!g.consented("bfl"));
+        // accepting numbers it, withdrawing takes both away
+        write(String::new());
+        g.set_consent("openai", true, "2027-01-02").unwrap();
+        assert!(g.consented("openai"));
+        g.set_consent("openai", false, "2027-01-02").unwrap();
+        let left = std::fs::read_to_string(&file).unwrap();
+        assert!(!g.consented("openai") && !left.contains("openai"), "{left}");
     }
 }

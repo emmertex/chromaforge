@@ -377,13 +377,16 @@ fn fill_prompt(text: &str) -> String {
     )
 }
 
-/// Maskless services (FLUX.2) get the crop with the selection painted solid green, plus these words.
-fn marked_prompt(intent: Intent, text: &str) -> String {
+/// Maskless models (FLUX.2 as a service, and on this computer) get the crop with the selection painted solid green,
+/// plus these words. The one builder of them.
+pub(crate) fn marked_prompt(intent: Intent, text: &str) -> String {
+    let text = text.trim();
     let task = match intent {
+        Intent::Erase => "Remove the green area: fill it with the background that would be behind it, matching the surrounding scene, light, colour, grain and perspective. Do not add any new object or person.".to_string(),
         Intent::Fill => format!(
             "Fill the green area with: {text}. Make it look photographed in the same scene: match light direction, colour, grain, depth of field and perspective."
         ),
-        _ => format!(
+        Intent::Edit => format!(
             "Apply this instruction to the green area only: {text}. Where the instruction removes something, continue the background behind it. Match the surrounding scene, light, colour, grain and perspective."
         ),
     };

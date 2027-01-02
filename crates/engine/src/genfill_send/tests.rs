@@ -337,6 +337,13 @@ fn taking_back_consent_or_changing_the_key_cancels_the_fill_that_service_is_maki
     s.genfill_consent("openai", false).unwrap();
     set_key_by_user(&mut s, "openai", None).unwrap();
     assert!(!c.load(Ordering::Relaxed));
+    // turning the model on this computer off stops it, and nothing that a service is making
+    let sending = running(&mut s, Some("openai"));
+    s.genfill_consent("local", false).unwrap();
+    assert!(!sending.load(Ordering::Relaxed));
+    let c = running(&mut s, None);
+    s.genfill_consent("local", false).unwrap();
+    assert!(c.load(Ordering::Relaxed));
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -389,6 +396,8 @@ fn a_result_still_owed_for_part_of_an_area_is_fetched_not_bought_again() {
     assert_eq!(filled(&s).variants, 1);
     let first = filled(&s).id;
     let retry = s.genfill_retry().expect("one picture is still at the service");
+    // what was paid for is fetched also when the terms have to be accepted again (or were withdrawn)
+    s.genfill_consent("bfl", false).unwrap();
     testing::send(&mut s, retry).unwrap();
     let out = finish(&mut s).unwrap();
     assert_eq!(posts(&mock), 2, "fetched: nothing is posted");

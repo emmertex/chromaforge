@@ -106,6 +106,8 @@ fn a_first_use_of_a_service_goes_through_the_dialog_and_only_its_button_sends() 
     assert!(r.dialog_open(), "{:?}", r.h.app.ui.dialog);
     assert_eq!(r.posts(), 0);
     assert!(!r.h.app.session.genfill.consented("openai"), "opening the dialog accepts nothing");
+    // what is sent is said in the open where the terms are accepted
+    assert!(r.h.painted_text().iter().any(|t| t.contains("can send all of the visible photo")), "{:?}", r.h.painted_text());
 
     // every command and control route to the dialog's confirmation is refused, and leaves it open
     for (method, params) in [
@@ -203,6 +205,8 @@ fn more_than_one_area_is_looked_at_first() {
     r.click("button:genfillRemove");
     assert!(r.dialog_open(), "{:?}", r.h.app.ui.dialog);
     assert_eq!(r.posts(), 0);
+    // accepted already: what is sent is under Details, not repeated in the open
+    assert!(!r.h.painted_text().iter().any(|t| t.contains("can send all of the visible photo")));
     // closing the dialog drops what was planned
     r.h.app.ui.dialog = None;
     r.h.step();
