@@ -107,7 +107,7 @@ pub(crate) fn to_set<'a>(cat: &Catalog, labels: &'a [FolderLabel], update_existi
     let mut done: HashSet<String> = marks
         .filter_map(|m| match m {
             LabelMark::Folder { folder, .. } => Some(folder_key(folder)),
-            LabelMark::Album { .. } => None,
+            LabelMark::Album { .. } | LabelMark::Name { .. } => None,
         })
         .collect();
     labels

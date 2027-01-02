@@ -2,8 +2,8 @@
 
 use std::path::PathBuf;
 
-use lcc_catalog::Catalog;
 use lcc_catalog::imports::{FailKind, ImportId, ImportStatus, Phase};
+use lcc_catalog::{Catalog, ColorLabel};
 use serde::Serialize;
 
 use crate::Session;
@@ -164,12 +164,23 @@ pub struct ImportReport {
     /// About the catalog as a whole; at most [`LISTED`]. What is about one photo or collection is in the exceptions file.
     pub warnings: Vec<String>,
     pub warnings_more: u64,
+    /// The names of colour labels the library took on, which had no photos and no such names. Absent: none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub label_names: Vec<LabelName>,
     /// What was left out or changed on the way, one line for each. Absent: none was written.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exceptions_file: Option<PathBuf>,
     /// How many lines that file has. 0: there is nothing to look up in it.
     pub exceptions: u64,
     pub this_run: ThisRun,
+}
+
+/// A colour label's name in the library.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct LabelName {
+    /// `red`, `yellow`, `green`, `blue` or `purple`.
+    pub label: ColorLabel,
+    pub name: String,
 }
 
 /// What the run was told of the catalog, for its report.
@@ -179,6 +190,8 @@ pub struct Source {
     pub missing: u64,
     pub warnings: Vec<String>,
     pub settings_warnings: Vec<ImportWarning>,
+    /// The names of colour labels the import has set.
+    pub label_names: Vec<(ColorLabel, String)>,
 }
 
 /// The first [`LISTED`] of `all`, and how many more there are.
@@ -222,6 +235,7 @@ impl ImportReport {
             settings_warnings_more,
             warnings,
             warnings_more,
+            label_names: source.label_names.into_iter().map(|(label, name)| LabelName { label, name }).collect(),
             exceptions_file: file_of(s, ended.import, &ended.file),
             exceptions: if let FileOutcome::Written(written) = &ended.file { written.lines() } else { 0 },
             this_run: ThisRun::of(&ended.counts),

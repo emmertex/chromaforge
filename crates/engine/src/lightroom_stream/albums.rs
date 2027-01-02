@@ -288,7 +288,7 @@ fn albums_marked(import: Option<&ImportRecord>) -> HashSet<AlbumId> {
     marks
         .filter_map(|m| match m {
             LabelMark::Album { album, .. } => Some(*album),
-            LabelMark::Folder { .. } => None,
+            LabelMark::Folder { .. } | LabelMark::Name { .. } => None,
         })
         .collect()
 }

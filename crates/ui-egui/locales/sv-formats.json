@@ -142,6 +142,7 @@
   "Collections added: {count}.": "Tillagda samlingar: {count}.",
   "Collections and collection sets kept, because something inside them stays: {count}.": "Samlingar och samlingsuppsättningar som behålls eftersom något i dem blir kvar: {count}.",
   "Collections and collection sets removed: {count}.": "Borttagna samlingar och samlingsuppsättningar: {count}.",
+  "Color label names taken on from the Lightroom catalog: {names}.": "Namn på färgetiketter som tagits över från Lightroom-katalogen: {names}.",
   "Color space: Rec. 2020 {curve} (HDR AVIF)": "Färgrymd: Rec. 2020 {curve} (HDR AVIF)",
   "Confirm all {}": "Bekräfta alla ({})",
   "Confirm all {} suggestions": "Bekräfta alla {} förslag",

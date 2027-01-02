@@ -142,6 +142,7 @@
   "Collections added: {count}.": "Přidané kolekce: {count}.",
   "Collections and collection sets kept, because something inside them stays: {count}.": "Kolekce a sady kolekcí, které zůstávají, protože něco uvnitř nich zůstává: {count}.",
   "Collections and collection sets removed: {count}.": "Odstraněné kolekce a sady kolekcí: {count}.",
+  "Color label names taken on from the Lightroom catalog: {names}.": "Názvy barevných štítků převzaté z katalogu Lightroom: {names}.",
   "Color space: Rec. 2020 {curve} (HDR AVIF)": "Barevný prostor: Rec. 2020 {curve} (HDR AVIF)",
   "Confirm all {}": "Potvrdit všechny ({})",
   "Confirm all {} suggestions": "Potvrdit všechny návrhy ({})",

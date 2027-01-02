@@ -142,6 +142,7 @@
   "Collections added: {count}.": "追加したコレクション：{count}。",
   "Collections and collection sets kept, because something inside them stays: {count}.": "内部に残るものがあるため保持されるコレクションとコレクションセット: {count}。",
   "Collections and collection sets removed: {count}.": "削除されるコレクションとコレクションセット：{count}。",
+  "Color label names taken on from the Lightroom catalog: {names}.": "Lightroom カタログから引き継いだカラーラベル名: {names}。",
   "Color space: Rec. 2020 {curve} (HDR AVIF)": "カラースペース：Rec. 2020 {curve}（HDR AVIF）",
   "Confirm all {}": "すべて確定（{}）",
   "Confirm all {} suggestions": "候補 {} 件をすべて確定",

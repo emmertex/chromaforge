@@ -424,6 +424,9 @@ fn details(report: &Value) -> Vec<String> {
     say(n, tr_format!("Smart collections added: {count}.", count = n));
     let n = count(report, "stacks");
     say(n, tr_format!("Stacks added: {count}.", count = n));
+    let names = report.field("labelNames").as_array().map_or(&[][..], Vec::as_slice);
+    let names: Vec<&str> = names.iter().filter_map(|n| n.field("name").as_str()).collect();
+    say(names.len() as u64, tr_format!("Color label names taken on from the Lightroom catalog: {names}.", names = names.join(", ")));
     let n = count(report, "missingCount");
     say(n, tr_format!("{missing} originals are missing. Their catalog records are available; use Find Missing Photos to relink them.", missing = n));
     let n = count(report, "skipped");
@@ -577,6 +580,7 @@ mod tests {
             unchanged: Some(108),
             missing_count: 109,
             originals_to_read: 0,
+            label_names: Vec::new(),
             settings_warnings: Vec::new(),
             settings_warnings_more: 110,
             warnings: vec!["a warning about the catalog".into()],
@@ -689,6 +693,16 @@ mod tests {
             };
             assert!(summary.contains(window), "{kind:?}: {summary}");
         }
+    }
+
+    #[test]
+    fn the_label_names_an_import_set_are_named_and_nothing_is_said_of_none() {
+        let mut r = report();
+        let of = |r: &ImportReport| details(&serde_json::to_value(r).unwrap()).into_iter().filter(|l| l.contains("label names")).collect::<Vec<_>>();
+        assert!(of(&r).is_empty());
+        let name = |label, name: &str| lcc_engine::lightroom_import::report::LabelName { label, name: name.into() };
+        r.label_names = vec![name(lcc_catalog::ColorLabel::Red, "Rot"), name(lcc_catalog::ColorLabel::Purple, "Lila")];
+        assert_eq!(of(&r), ["Color label names taken on from the Lightroom catalog: Rot, Lila."]);
     }
 
     #[test]

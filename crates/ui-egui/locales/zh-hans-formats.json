@@ -142,6 +142,7 @@
   "Collections added: {count}.": "添加的收藏夹：{count}。",
   "Collections and collection sets kept, because something inside them stays: {count}.": "因内部仍有保留项目而保留的收藏夹和收藏夹集：{count}。",
   "Collections and collection sets removed: {count}.": "移除的收藏夹和收藏夹集：{count}。",
+  "Color label names taken on from the Lightroom catalog: {names}.": "从 Lightroom 目录沿用的颜色标签名称：{names}。",
   "Color space: Rec. 2020 {curve} (HDR AVIF)": "色彩空间：Rec. 2020 {curve}（HDR AVIF）",
   "Confirm all {}": "全部确认（{}）",
   "Confirm all {} suggestions": "确认全部 {} 条建议",

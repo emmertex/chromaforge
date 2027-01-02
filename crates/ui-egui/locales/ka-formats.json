@@ -142,6 +142,7 @@
   "Collections added: {count}.": "დამატებული კოლექციები: {count}.",
   "Collections and collection sets kept, because something inside them stays: {count}.": "კოლექციები და კოლექციების ნაკრებები, რომლებიც რჩება, რადგან მათში რაღაც რჩება: {count}.",
   "Collections and collection sets removed: {count}.": "ამოღებული კოლექციები და კოლექციების ნაკრებები: {count}.",
+  "Color label names taken on from the Lightroom catalog: {names}.": "Lightroom-ის კატალოგიდან აღებული ფერადი იარლიყების სახელები: {names}.",
   "Color space: Rec. 2020 {curve} (HDR AVIF)": "ფერთა სივრცე: Rec. 2020 {curve} (HDR AVIF)",
   "Confirm all {}": "ყველას დადასტურება ({})",
   "Confirm all {} suggestions": "ყველა {} შეთავაზების დადასტურება",

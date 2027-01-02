@@ -25,7 +25,7 @@ pub mod legacy;
 pub mod library;
 pub mod library_files;
 mod lightroom_labels;
-pub use lightroom_labels::is_lightroom_label_name;
+pub use lightroom_labels::{is_lightroom_label_name, names_to_adopt};
 #[cfg(not(target_arch = "wasm32"))]
 pub mod lineage;
 pub mod local;

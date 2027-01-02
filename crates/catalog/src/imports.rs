@@ -378,7 +378,7 @@ pub struct BeforeChunk {
     pub groups: Vec<BeforeGroup>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub albums: Vec<(AlbumId, Vec<PhotoId>)>,
-    /// The colour labels it set of things that aren't photos.
+    /// The colour labels it set of things that aren't photos, and the names of labels.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub labels: Vec<LabelMark>,
 }
@@ -391,6 +391,8 @@ pub enum LabelMark {
     Folder { folder: String, before: Option<ColorLabel>, set: ColorLabel },
     /// Of an album that was there. (One the import made has its label from the start and goes with it.)
     Album { album: AlbumId, before: Option<ColorLabel>, set: ColorLabel },
+    /// Not a label: the catalog's own name for the colour `label`.
+    Name { label: ColorLabel, before: Option<String>, set: String },
 }
 
 impl BeforeChunk {

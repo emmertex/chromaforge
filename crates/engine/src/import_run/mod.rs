@@ -82,7 +82,7 @@ use lcc_catalog::imports::{
     BeforeChunk, ChunkRows, Cursor, ExceptionChunk, ExceptionKind, ExceptionLine, FailKind, ImportBegin, ImportChunk, ImportId, ImportKind,
     ImportStatus, Phase,
 };
-use lcc_catalog::{CatalogError, Op, PhotoId};
+use lcc_catalog::{CatalogError, ColorLabel, Op, PhotoId};
 
 pub use begin::{BeginRefusal, BeginSource, Blocking, Cannot, ContinueRefusal, ContinueSource, ImportState, SourceChanged};
 pub use counts::{CountsRefusal, StartOverCounts, start_over_counts};
@@ -94,6 +94,7 @@ pub use unit::{Ask, Count, Planned, Planner, Record, SkippedRecord, Supply, Unit
 use crate::Session;
 use crate::before_group::PackLimits;
 use crate::import_turn::{Refusal, Torn, TurnHost, TurnOutcome, Wait};
+pub(crate) use bind::takes_label_names;
 use bind::{PackFault, Prepacked, Unfit};
 pub(crate) use ending::ride_out;
 use ending::{Closed, Core, Steps};
@@ -297,6 +298,8 @@ pub struct Run {
     cancel: bool,
     replans: u32,
     end: Option<Ended>,
+    /// The names of colour labels the import has set, read while its record still has them (completing it drops them).
+    label_names: Vec<(ColorLabel, String)>,
     /// What became of the exceptions file, for the result.
     file: FileOutcome,
     /// What is wrong with the source as a whole: at the head of the exceptions file.
@@ -363,6 +366,11 @@ impl Run {
         &self.counts
     }
 
+    /// The names of colour labels the import has set, in this run or an earlier one: known once the run is over.
+    pub fn label_names(&self) -> &[(ColorLabel, String)] {
+        &self.label_names
+    }
+
     /// What is wrong with the source as a whole, for the head of the exceptions file. Not stored: the file of a run that goes
     /// on later has what that run is told.
     pub fn set_warnings(&mut self, warnings: Vec<String>) {
@@ -413,6 +421,9 @@ impl Run {
 
     /// End as `closed` says, at a record when it was `rejected` (the exceptions file is made when the way it ended wants one).
     fn close_at(&mut self, s: &Session, closed: Closed, rejected: Option<Rejected>) -> Step {
+        if let Some(rec) = s.catalog.import(self.core.id).filter(|_| self.label_names.is_empty()) {
+            self.label_names = bind::label_names_set(rec);
+        }
         let file = if closed.file_wanted { self.write_file(s) } else { FileOutcome::NotAttempted };
         self.ended(closed.end, closed.status, file, rejected)
     }
@@ -612,6 +623,7 @@ impl Run {
     }
 
     fn step_file(&mut self, s: &mut Session, host: TurnHost) -> Step {
+        self.label_names = s.catalog.import(self.core.id).map(|rec| bind::label_names_set(rec)).unwrap_or_default();
         match self.write_file(s) {
             file @ (FileOutcome::Written(_) | FileOutcome::NotAttempted) => {
                 self.file = file;
