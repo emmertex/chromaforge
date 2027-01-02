@@ -314,6 +314,7 @@ fn lightroom_import_location_choose_fills_the_location() {
         location: "/was".into(),
         dont_ask: false,
         generation: h.app.session.library_generation(),
+        labels: serde_json::Map::new(),
     });
     crate::lightroom_destination::choose_location(&mut h.app, &h.view.ctx);
     answer(&mut h, &asked, PickKind::Folder, &["/libs"]);

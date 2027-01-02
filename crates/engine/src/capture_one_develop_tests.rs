@@ -450,13 +450,14 @@ fn unreadable_tool_values_are_reported() {
     assert!(develop_of(&layers(json!({"ZEXPOSURE": 0.5}), bad), [6000.0, 4000.0], ("", "")).levels_unreadable);
     // an archive with values out of range still applies within range
     let d = CaptureOneDevelop {
-        sliders: [("light.contrast".to_string(), 1e9), ("nogroup".to_string(), 1.0)].into_iter().collect(),
+        sliders: [("light.brightness".to_string(), 1e9), ("light.contrast".to_string(), 50.0), ("nogroup".to_string(), 1.0)].into_iter().collect(),
         curves: [("master".to_string(), vec![[-3.0, 9.0], [1.0, 1.0]]), ("alpha".to_string(), vec![[0.0, 1.0]])].into_iter().collect(),
         levels: [("master".to_string(), [-9.0, 7.0, 1e9, 0.0, 255.0]), ("cyan".to_string(), [0.0; 5])].into_iter().collect(),
         ..Default::default()
     };
     let (s, _) = applied(&d);
-    assert_eq!(s.light.contrast, 100.0);
+    // (a slider this import doesn't read is not written)
+    assert_eq!((s.light.brightness, s.light.contrast), (100.0, 0.0));
     assert!(s.levels.master.white <= 255.0 && s.levels.master.midtone <= 1.0);
 }
 
@@ -873,5 +874,395 @@ fn a_rendered_files_exposure_is_converted_and_a_raws_is_not() {
 fn an_exposure_is_approximate_above_half_a_stop() {
     for (ev, approximate) in [(0.5, false), (0.0, false), (-3.0, false), (0.51, true), (1.0, true), (5.0, true), (f64::NAN, false)] {
         assert_eq!(exposure_is_approximate(ev), approximate, "{ev}");
+    }
+}
+
+// --- the layer table itself -------------------------------------------------------------------------------------
+
+/// A catalog holding only `ZVARIANTLAYER` with `rows`, every column any row names in each.
+fn layer_table(rows: &[Value]) -> Vec<u8> {
+    use crate::lightroom_sqlite::Value as Sql;
+    let columns: std::collections::BTreeSet<&String> = rows.iter().flat_map(|r| r.as_object().unwrap().keys()).collect();
+    let cells: Vec<Vec<Sql>> = rows
+        .iter()
+        .map(|r| {
+            columns
+                .iter()
+                .map(|c| match &r[c.as_str()] {
+                    Value::Number(n) if n.is_i64() => Sql::Integer(n.as_i64().unwrap()),
+                    Value::Number(n) => Sql::Real(n.as_f64().unwrap()),
+                    Value::String(s) => Sql::Text(s.clone()),
+                    _ => Sql::Null,
+                })
+                .collect()
+        })
+        .collect();
+    let names = columns.iter().map(|c| c.as_str()).collect::<Vec<_>>().join(", ");
+    crate::lightroom_catalog::tests::native_catalog_rows(&[("ZVARIANTLAYER", names.as_str(), cells)], None)
+}
+
+const ADJUSTMENT: i64 = 17;
+const DEFAULT: i64 = 18;
+const STYLE: i64 = 19;
+const LOCAL: i64 = 23;
+
+/// A row of `ent` for variant 7 with `values`.
+fn layer_row(ent: i64, values: Value) -> Value {
+    let mut r = json!({"Z_ENT": ent, "ZVARIANT": 7});
+    r.as_object_mut().unwrap().extend(values.as_object().unwrap().clone());
+    r
+}
+
+fn read_with_memory(rows: &[Value], memory: usize) -> Result<HashMap<i64, Layers>, String> {
+    let db = crate::lightroom_sqlite::Database::open_with_wal(layer_table(rows), &[]).unwrap();
+    let reader = Reader::with_memory(db, 0, memory);
+    let entities =
+        [(ADJUSTMENT, "VariantAdjustmentLayer"), (DEFAULT, "VariantDefaultLayer"), (STYLE, "VariantStyleLayer"), (LOCAL, "LocalAdjustmentsLayer")]
+            .into_iter()
+            .map(|(e, n)| (e, n.to_string()))
+            .collect();
+    read_layers(&reader, &entities, &AtomicBool::new(false))
+}
+
+/// The settings of variant 7 in a catalog with these layer rows.
+fn read_variant(rows: &[Value]) -> CaptureOneDevelop {
+    let layers = read_with_memory(rows, 1 << 30).unwrap();
+    develop_of(&layers[&7], [6000.0, 4000.0], ("", ""))
+}
+
+/// Two styles: each one's own column comes across, and where both set one the lower `ZINDEX` wins, whatever the
+/// order of the rows in the table.
+#[test]
+fn every_style_layer_counts_and_the_lowest_index_wins() {
+    let first = layer_row(STYLE, json!({"ZINDEX": 1, "ZEXPOSURE": 1.0, "ZBRIGHTNESS": 5}));
+    let second = layer_row(STYLE, json!({"ZINDEX": 2, "ZEXPOSURE": -1.0, "ZSHADOWRECOVERY": -10}));
+    for rows in [[first.clone(), second.clone()], [second, first]] {
+        let d = read_variant(&[layer_row(DEFAULT, json!({"ZEXPOSURE": 0})), rows[0].clone(), rows[1].clone()]);
+        assert_eq!(d.exposure, Some(1.0), "{rows:?}");
+        assert_eq!((d.sliders.get("light.brightness"), d.sliders.get("light.shadows")), (Some(&10.0), Some(&-12.0)), "{rows:?}");
+    }
+}
+
+/// A variant keeps 64 style layers; the 65th row of the table is left out, and reported.
+#[test]
+fn a_variant_keeps_64_style_layers() {
+    // (few columns: the test catalog holds one page of rows. The cap counts rows as the table has them.)
+    let styles = |n: i64| {
+        let mut rows = vec![layer_row(DEFAULT, json!({}))];
+        rows.extend((1..=n).map(|i| layer_row(STYLE, json!({"ZBRIGHTNESS": if i == n { json!(5) } else { Value::Null }}))));
+        rows
+    };
+    assert_eq!(read_variant(&styles(64)).sliders.get("light.brightness"), Some(&10.0), "the 64th counts");
+    let d = read_variant(&styles(65));
+    assert!(d.sliders.is_empty(), "{d:?}");
+    // what it set isn't known, so nothing is taken back on the strength of the catalog saying nothing
+    assert!(d.unreadable && d.not_imported.iter().any(|n| n == "Style layers past the 64th"), "{d:?}");
+}
+
+#[test]
+fn a_local_layer_that_is_switched_off_is_not_counted() {
+    for (enabled, counts) in [(json!(0), false), (json!("0"), false), (json!(1), true), (Value::Null, true)] {
+        let rows = [layer_row(DEFAULT, json!({})), layer_row(LOCAL, json!({"ZENABLED": enabled, "ZMIDTONE": "0;0;0;0.5"}))];
+        let layers = read_with_memory(&rows, 1 << 30).unwrap();
+        let (local, levels) = layers.get(&7).map_or((0, 0), |l| (l.local, l.local_levels));
+        assert_eq!((local, levels), if counts { (1, 1) } else { (0, 0) }, "{enabled}");
+    }
+}
+
+#[test]
+fn a_second_adjustment_layer_is_reported() {
+    let default = layer_row(DEFAULT, json!({"ZEXPOSURE": 0}));
+    let full = layer_row(ADJUSTMENT, json!({"ZEXPOSURE": 1.0}));
+    let other = layer_row(ADJUSTMENT, json!({"ZEXPOSURE": 2.0}));
+    let empty = layer_row(ADJUSTMENT, json!({"ZEXPOSURE": null}));
+    for rows in [[full.clone(), other], [full.clone(), empty.clone()], [empty.clone(), full.clone()]] {
+        let d = read_variant(&[default.clone(), rows[0].clone(), rows[1].clone()]);
+        assert_eq!(d.not_imported, vec!["Second adjustment layer"], "{rows:?}");
+    }
+    // one row, or two that set nothing, lose nothing
+    assert!(read_variant(&[default.clone(), full]).not_imported.is_empty());
+    assert!(read_variant(&[default, empty.clone(), empty]).not_imported.is_empty());
+}
+
+/// What `read_layers` keeps is charged to the import's memory budget, which stops a catalog that needs more.
+#[test]
+fn kept_layer_rows_are_charged_to_the_memory_budget() {
+    let long = "0,0;".repeat(100);
+    let rows = [
+        layer_row(ADJUSTMENT, json!({"ZGRADATIONCURVE": long.clone()})),
+        layer_row(STYLE, json!({"ZGRADATIONCURVE": long.clone()})),
+        layer_row(DEFAULT, json!({"ZGRADATIONCURVE": long})),
+    ];
+    assert!(read_with_memory(&rows, 1 << 20).is_ok());
+    // each of the three kept rows is over 400 bytes of curve: a budget for two of them is not enough
+    let error = read_with_memory(&rows, 1200).unwrap_err();
+    assert!(error.contains("needs more memory"), "{error}");
+    // variants with nothing set in their rows cost their entry
+    let many: Vec<Value> = (1..=20).map(|v| json!({"Z_ENT": STYLE, "ZVARIANT": v})).collect();
+    assert!(read_with_memory(&many, 1 << 20).is_ok());
+    assert!(read_with_memory(&many, std::mem::size_of::<(i64, Layers)>()).is_err());
+    // and so does the default layer's row
+    let default = [layer_row(DEFAULT, json!({"ZEXPOSURE": 1.0, "ZFILMCURVE": "x".repeat(600)}))];
+    assert!(read_with_memory(&default, 1 << 20).is_ok());
+    assert!(read_with_memory(&default, std::mem::size_of::<(i64, Layers)>() + 400).is_err());
+}
+
+// --- values that can't be read ------------------------------------------------------------------------------------
+
+/// A list with an empty slot is not read: its later values would land in another channel or coordinate.
+#[test]
+fn an_empty_slot_in_a_list_makes_it_unreadable() {
+    for bad in ["1;;2;3;4", ";1;2;3", "1;2;3;;", "0,0;;1,1", "1| |2"] {
+        assert_eq!(numbers(bad), None, "{bad}");
+    }
+    // one separator after the last value shifts nothing
+    assert_eq!(numbers("1;2;3;"), Some(vec![1.0, 2.0, 3.0]));
+    assert_eq!(numbers(" 0,0;1,1; "), Some(vec![0.0, 0.0, 1.0, 1.0]));
+    // so a crop with four numbers and a hole is no crop, and it is reported
+    let d = develop(json!({"ZCROP": "3000;;2000;1000;500"}));
+    assert_eq!((d.crop, d.not_imported), (None, vec!["Crop (unreadable values)".to_string()]));
+}
+
+#[test]
+fn a_list_holds_at_most_4096_numbers() {
+    let list = |n: usize| vec!["1"; n].join(";");
+    assert_eq!(numbers(&list(4096)).map(|v| v.len()), Some(4096));
+    assert_eq!(numbers(&format!("{};", list(4096))).map(|v| v.len()), Some(4096));
+    assert_eq!(numbers(&list(4097)), None);
+}
+
+/// Every setting that is set to something that can't be read is named, so the variant isn't left out unreported.
+#[test]
+fn unreadable_exposure_crop_rotation_and_flip_are_reported() {
+    let defaults = json!({"ZEXPOSURE": 0, "ZROTATION": 0, "ZFLIP": 0});
+    for (column, value, line) in [
+        ("ZEXPOSURE", json!("lots"), "Exposure (unreadable values)"),
+        ("ZEXPOSURE", json!("1e999"), "Exposure (unreadable values)"),
+        ("ZEXPOSURE", json!({"a": 1}), "Exposure (unreadable values)"),
+        ("ZCROP", json!("garbage"), "Crop (unreadable values)"),
+        ("ZCROP", json!("1;2;0;5"), "Crop (unreadable values)"),
+        ("ZCROP", json!(5), "Crop (unreadable values)"),
+        ("ZROTATION", json!("sideways"), "Rotation (unreadable values)"),
+        ("ZROTATION", json!(1.0e7), "Rotation (unreadable values)"),
+        ("ZFLIP", json!("left"), "Flip (unreadable values)"),
+        ("ZFLIP", json!(1.5), "Flip (unreadable values)"),
+        ("ZFLIP", json!(7), "Flip (unreadable values)"),
+    ] {
+        let d = develop_over(json!({ column: value.clone() }), defaults.clone());
+        assert_eq!(d.not_imported, vec![line], "{column} = {value}");
+        assert!(d.is_empty(), "nothing is guessed: {column} = {value}: {d:?}");
+    }
+    // numbers stored as text or as a fraction-free real are read
+    let d = develop_over(json!({"ZFLIP": "1", "ZROTATION": "90"}), defaults.clone());
+    assert_eq!((d.flip, d.rotation, d.not_imported.len()), (Some(1), 90.0, 0));
+    assert_eq!(develop_over(json!({"ZFLIP": 2.0}), defaults.clone()).flip, Some(2));
+    // an empty crop text is no crop
+    let d = develop_over(json!({"ZCROP": " "}), defaults.clone());
+    assert!(d.crop.is_none() && d.not_imported.is_empty());
+    // the angle's bound, either side
+    assert!(develop_over(json!({"ZROTATION": 999_999.0}), defaults.clone()).not_imported.is_empty());
+    assert_eq!(develop_over(json!({"ZROTATION": -1.0e6}), defaults).not_imported, vec!["Rotation (unreadable values)"]);
+}
+
+/// Without the camera's own rotation the variant's turn can't be told, so none is made up.
+#[test]
+fn an_unreadable_camera_rotation_turns_nothing_and_is_reported() {
+    for bad in [json!("x"), json!(1.0e7)] {
+        let d = develop_over(json!({"ZROTATION": 90.0, "ZEXPOSURE": 0.5}), json!({"ZROTATION": bad.clone()}));
+        assert_eq!((d.rotation, d.camera_rotation), (0.0, 0.0), "{bad}");
+        assert_eq!(d.not_imported, vec!["Rotation (unreadable values)"], "{bad}");
+    }
+    let d = develop_over(json!({"ZROTATION": 180.0}), json!({"ZROTATION": "90"}));
+    assert_eq!((d.rotation, d.camera_rotation, d.not_imported.len()), (180.0, 90.0, 0));
+    // a crop is placed on the turned picture, so it is left out with the turn, whichever side can't be read
+    let crop = "3000;2000;2000;1000";
+    for (own, default) in [(json!({ "ZCROP": crop }), json!({"ZROTATION": "x"})), (json!({"ZCROP": crop, "ZROTATION": "x"}), json!({"ZROTATION": 0}))]
+    {
+        let d = develop_over(own, default);
+        assert_eq!((d.crop, d.not_imported), (None, vec!["Crop (rotation unreadable)".to_string(), "Rotation (unreadable values)".to_string()]));
+    }
+}
+
+#[test]
+fn a_crop_on_an_image_of_unknown_size_is_reported() {
+    let l = layers(json!({"ZCROP": "3000;2000;2000;1000"}), json!({}));
+    for size in [[0.0, 4000.0], [6000.0, 0.0], [0.0, 0.0], [f64::NAN, 4000.0]] {
+        let d = develop_of(&l, size, ("", ""));
+        assert_eq!(d.not_imported, vec!["Crop (image size unknown)"], "{size:?}");
+        assert!(partial(&d, crate::crs::Target::RawAbsolute, None).0.get("crop").is_none());
+    }
+    assert!(develop_of(&l, [6000.0, 4000.0], ("", "")).not_imported.is_empty());
+}
+
+/// An unreadable exposure that only the camera's default layer holds still gets the variant read and reported.
+#[test]
+fn an_unreadable_default_exposure_is_reported() {
+    let d = read_variant(&[layer_row(DEFAULT, json!({"ZEXPOSURE": "lots"}))]);
+    assert_eq!(d.not_imported, vec!["Exposure (unreadable values)"]);
+}
+
+// --- boundaries ---------------------------------------------------------------------------------------------------
+
+/// "The same as the default" is within a thousandth, relative to the larger value (at least 1).
+#[test]
+fn values_within_a_thousandth_are_the_same() {
+    assert!(same(&json!(1.0), &json!(1.0009)) && !same(&json!(1.0), &json!(1.0011)));
+    assert!(same(&json!(0.0), &json!(0.0009)) && !same(&json!(0.0), &json!(0.0011)), "near zero the difference is absolute");
+    assert!(same(&json!(100.0), &json!(100.09)) && !same(&json!(100.0), &json!(100.11)));
+    assert!(same(&json!("2.000;1;1"), &json!("2.0018;1;1")) && !same(&json!("2.000;1;1"), &json!("2.0022;1;1")));
+}
+
+#[test]
+fn a_white_balance_equal_to_the_default_is_not_an_edit() {
+    let entry = camera();
+    for own in ["2.000;1.000;1.400", "2.001;1.000;1.400"] {
+        let l = layers(json!({ "ZWHITEBALANCE": own }), json!({"ZWHITEBALANCE": "2.000000;1.000000;1.400000"}));
+        let d = develop_of(&l, [6000.0, 4000.0], (&entry.make, &entry.model));
+        assert!(d.white.is_none() && d.is_empty() && d.not_imported.is_empty(), "{own}: {d:?}");
+    }
+}
+
+#[test]
+fn gains_outside_their_range_are_no_white_balance() {
+    for (r, ok) in [(1.0e-4, false), (1.01e-4, true), (9999.0, true), (1.0e4, false)] {
+        assert_eq!(gains(&json!(format!("{r};1;1"))).is_some(), ok, "{r}");
+    }
+}
+
+#[test]
+fn white_balance_is_held_to_the_apps_range() {
+    let wb = |temp: f64, tint: f64, target| {
+        let d = CaptureOneDevelop { white: Some(White { temp, tint, as_shot_temp: 6500.0, as_shot_tint: 0.0 }), ..Default::default() };
+        let (p, _) = partial(&d, target, None);
+        (p["wb"]["temp"].as_f64().unwrap(), p["wb"]["tint"].as_f64().unwrap())
+    };
+    use crate::crs::Target::{RawAbsolute, RawRelative};
+    assert_eq!(wb(100.0, -900.0, RawAbsolute), (2000.0, -150.0));
+    assert_eq!(wb(1.0e9, 900.0, RawAbsolute), (50000.0, 150.0));
+    assert_eq!(wb(2001.0, 149.0, RawAbsolute), (2001.0, 149.0));
+    // on the relative scale too
+    assert_eq!(wb(1200.0, -400.0, RawRelative), (2000.0, -150.0));
+    assert_eq!(wb(1200.0, 400.0, RawRelative), (2000.0, 150.0));
+}
+
+#[test]
+fn a_crop_of_no_height_is_no_crop() {
+    assert_eq!(crop_of(&json!("3000;2000;100;0")), None);
+    assert_eq!(crop_of(&json!("3000;2000;0;100")), None);
+    // inside the image across, outside it down (and the other way round)
+    for centre in [[3000.0, -5000.0], [3000.0, 9000.0], [-5000.0, 2000.0], [11000.0, 2000.0]] {
+        let d = CaptureOneDevelop { crop: Some([centre[0], centre[1], 100.0, 100.0]), size: [6000.0, 4000.0], ..Default::default() };
+        let (p, skipped) = partial(&d, crate::crs::Target::RawAbsolute, None);
+        assert!(p.get("crop").is_none() && skipped == ["Crop (outside the image)"], "{centre:?}: {p} {skipped:?}");
+    }
+}
+
+/// A flip sets only its flag: the crop rectangle and the straighten angle are the same with and without it, at any
+/// quarter turn. (This pins what the import does; it has not been checked against Capture One's own rendering.)
+#[test]
+fn a_flip_leaves_the_crop_and_the_turns_alone() {
+    for rotation in [0.0, 91.5, 180.0, 270.0] {
+        let plain = CaptureOneDevelop { rotation, crop: Some([1000.0, 500.0, 800.0, 400.0]), size: [6000.0, 4000.0], ..Default::default() };
+        let (p, _) = partial(&plain, crate::crs::Target::RawAbsolute, None);
+        for (flip, flag) in [(1, "flip_h"), (2, "flip_v")] {
+            let (f, skipped) = partial(&CaptureOneDevelop { flip: Some(flip), ..plain.clone() }, crate::crs::Target::RawAbsolute, None);
+            assert!(skipped.is_empty());
+            assert_eq!(f["crop"][flag], json!(true), "{rotation} {flip}");
+            assert_eq!(f["crop"]["geometry"], p["crop"]["geometry"], "{rotation} {flip}");
+            assert_eq!(f.get("orientation"), p.get("orientation"), "{rotation} {flip}");
+        }
+    }
+}
+
+// --- reset_to_baseline --------------------------------------------------------------------------------------------
+
+/// Every field set, so that [`partial_for`] writes all it can (no `..Default::default()`: a new field must be set
+/// here too).
+fn everything(saturation: f64, flip: i64) -> CaptureOneDevelop {
+    let curve = vec![[0.0, 0.1], [0.5, 0.7], [1.0, 0.9]];
+    CaptureOneDevelop {
+        exposure: Some(1.5),
+        rotation: 92.5,
+        camera_rotation: 0.0,
+        flip: Some(flip),
+        crop: Some([2000.0, 3000.0, 1000.0, 1500.0]),
+        aspect: Some("2x3".into()),
+        size: [6000.0, 4000.0],
+        white: Some(White { temp: 4000.0, tint: 20.0, as_shot_temp: 5500.0, as_shot_tint: 0.0 }),
+        sliders: SLIDERS.iter().map(|s| (format!("{}.{}", s.group, s.name), -30.0)).collect(),
+        saturation: Some(saturation),
+        curves: CURVES.iter().map(|(_, channel)| ((*channel).to_string(), curve.clone())).collect(),
+        levels: LEVELS_SLOTS.iter().map(|name| ((*name).to_string(), [10.0, 0.25, 240.0, 5.0, 250.0])).collect(),
+        levels_too_close: true,
+        levels_unreadable: true,
+        film_curve: Some("Example-Auto".into()),
+        film_curve_unreadable: true,
+        film_curve_own: true,
+        film_curve_default: Some("Example-Other".into()),
+        not_imported: vec!["LCC".into()],
+        unreadable: false,
+    }
+}
+
+/// The settings a partial names: its values, down to where [`WRITTEN`] has an entry.
+fn named(prefix: &str, v: &Value, out: &mut Vec<String>) {
+    match v.as_object() {
+        Some(o) if !WRITTEN.iter().any(|(path, _)| *path == prefix) => {
+            for (k, v) in o {
+                let path = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
+                named(&path, v, out);
+            }
+        }
+        _ => out.push(prefix.to_string()),
+    }
+}
+
+#[test]
+fn reset_to_baseline_covers_everything_partial_for_writes() {
+    use crate::crs::Target;
+    // a baseline that differs from the plain defaults, so that a reset goes to it and not to them
+    let baseline = lcc_develop::apply_partial(
+        &DevelopSettings::default(),
+        &json!({"light": {"exposure": -0.25, "brightness": 3}, "color": {"saturation": 4, "vibrance": 6}}),
+        1.0,
+    );
+    // what was done in the app and the import can't write
+    let app_work = json!({"light": {"contrast": 11}, "curve": {"highlights": 12}, "effects": {"clarity": 13}, "profile": {"amount": 60}});
+    let edited_baseline = lcc_develop::apply_partial(&baseline, &app_work, 1.0);
+    let mut written = std::collections::BTreeSet::new();
+    for (saturation, flip, target) in [(30.0, 1, Target::RawAbsolute), (-30.0, 2, Target::RawRelative)] {
+        let (p, _) = partial_for(&everything(saturation, flip), target, None, false);
+        let mut paths = Vec::new();
+        named("", &p, &mut paths);
+        for path in &paths {
+            assert!(WRITTEN.iter().any(|(w, _)| w == path), "partial_for writes {path}, which reset_to_baseline does not put back");
+        }
+        written.extend(paths);
+        let current = lcc_develop::apply_partial(&edited_baseline, &p, 1.0);
+        assert_ne!(current, edited_baseline);
+        assert_eq!(reset_to_baseline(&current, &baseline), edited_baseline);
+    }
+    // the fixtures reach every entry but the profile, which the import sets itself
+    let listed: std::collections::BTreeSet<String> = WRITTEN.iter().map(|(p, _)| (*p).to_string()).filter(|p| !p.starts_with("profile.")).collect();
+    assert_eq!(written, listed);
+}
+
+#[test]
+fn reset_to_baseline_puts_the_imports_profile_back() {
+    let baseline = DevelopSettings::default();
+    let current = lcc_develop::apply_partial(&baseline, &json!({"profile": {"camera": "lc", "base_curve": "base:Example-Auto"}}), 1.0);
+    assert_eq!((current.profile.camera.as_str(), current.profile.base_curve.as_str()), ("lc", "base:Example-Auto"));
+    assert_eq!(reset_to_baseline(&current, &baseline), baseline);
+    // another curve the import set goes back to the baseline's
+    let other = lcc_develop::apply_partial(&baseline, &json!({"profile": {"camera": "lc", "base_curve": "base:Example-Other"}}), 1.0);
+    assert_eq!(reset_to_baseline(&other, &current), current);
+}
+
+#[test]
+fn reset_to_baseline_keeps_a_profile_chosen_in_the_app() {
+    let baseline = DevelopSettings::default();
+    for profile in [json!({"camera": "dcp:Example"}), json!({"camera": "lc"}), json!({"camera": "dcp:Example", "base_curve": "base:Mine"})] {
+        let current = lcc_develop::apply_partial(&baseline, &json!({"profile": profile}), 1.0);
+        assert_eq!(reset_to_baseline(&current, &baseline).profile, current.profile, "{profile}");
     }
 }

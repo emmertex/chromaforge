@@ -71,6 +71,7 @@ fn chunk(import: ImportId, begin: bool, first: i64, n: usize) -> ImportChunk {
             source_stamp: stamp(),
             update_existing: true,
             started: "2026-12-22T10:00:00".into(),
+            labels: None,
         }),
         kind: ImportKind::Import,
         cursor: Cursor::Masters { after: Some(first + n as i64) },
@@ -78,6 +79,7 @@ fn chunk(import: ImportId, begin: bool, first: i64, n: usize) -> ImportChunk {
         before: BeforeChunk {
             groups: vec![group(u64::try_from(first).unwrap_or(1), n.min(GROUP_MAX))],
             albums: vec![(AlbumId(1), vec![PhotoId(2)])],
+            labels: vec![LabelMark::Folder { folder: "/p".into(), before: None, set: crate::ColorLabel::Red }],
         },
         exceptions: exceptions(first),
     }
@@ -205,9 +207,13 @@ fn a_chunk_that_does_not_fit_is_refused_and_changes_nothing() {
             ImportChunk { kind: ImportKind::StartOver, ..chunk(A, false, 20, 1) },
             ImportRefusal::KindAndPhaseDisagree,
         ),
-        ("an empty group", with_before(BeforeChunk { groups: vec![group(1, 0)], albums: vec![] }), ImportRefusal::BadBeforeChunk),
-        ("a group of 51", with_before(BeforeChunk { groups: vec![too_big], albums: vec![] }), ImportRefusal::BadBeforeChunk),
-        ("a photo in two groups", with_before(BeforeChunk { groups: vec![group(1, 2), group(2, 2)], albums: vec![] }), ImportRefusal::BadBeforeChunk),
+        ("an empty group", with_before(BeforeChunk { groups: vec![group(1, 0)], albums: vec![], labels: vec![] }), ImportRefusal::BadBeforeChunk),
+        ("a group of 51", with_before(BeforeChunk { groups: vec![too_big], albums: vec![], labels: vec![] }), ImportRefusal::BadBeforeChunk),
+        (
+            "a photo in two groups",
+            with_before(BeforeChunk { groups: vec![group(1, 2), group(2, 2)], albums: vec![], labels: vec![] }),
+            ImportRefusal::BadBeforeChunk,
+        ),
         ("1,001 counter keys", with_exceptions(ExceptionChunk { counters: many_keys, ..Default::default() }), ImportRefusal::BadExceptionChunk),
         ("six examples", with_exceptions(counter(vec!["x".into(); COUNTER_EXAMPLES_MAX + 1])), ImportRefusal::BadExceptionChunk),
         ("an example of 257 bytes", with_exceptions(counter(vec!["x".repeat(COUNTER_EXAMPLE_BYTES_MAX + 1)])), ImportRefusal::BadExceptionChunk),
@@ -218,7 +224,7 @@ fn a_chunk_that_does_not_fit_is_refused_and_changes_nothing() {
     }
     // the same at the caps themselves is let through (the limit is contract: at, not past)
     let at_caps = ImportChunk {
-        before: BeforeChunk { groups: vec![group(100, GROUP_MAX), group(200, 1)], albums: vec![] },
+        before: BeforeChunk { groups: vec![group(100, GROUP_MAX), group(200, 1)], albums: vec![], labels: vec![] },
         exceptions: ExceptionChunk {
             counters: (0..COUNTER_KEYS_MAX)
                 .map(|n| ExceptionCounter {
@@ -601,7 +607,7 @@ fn before_images_that_are_not_well_formed_make_the_import_damaged() {
     };
     for (n, well_formed) in [(0, false), (1, true), (GROUP_MAX, true), (GROUP_MAX + 1, false)] {
         let (s, _) = library("imports-malformed-before");
-        put(s.path(), BEFORE, (A.0, 1), &sealed(&BeforeChunk { groups: vec![group(1, n)], albums: vec![] }));
+        put(s.path(), BEFORE, (A.0, 1), &sealed(&BeforeChunk { groups: vec![group(1, n)], albums: vec![], labels: vec![] }));
         let (_j, c, r) = open_damaged(&s);
         assert_eq!(c.import_is_damaged(A), !well_formed, "{n} photos in a group");
         assert_eq!((r.unreadable, c.import(A).unwrap().before.contains_key(&1)), (usize::from(!well_formed), well_formed), "{n}");
@@ -851,6 +857,7 @@ fn numbers_at_the_end_of_their_range_are_refused_not_wrapped() {
         source_stamp: stamp(),
         update_existing: false,
         started: "t".into(),
+        labels: None,
         ordinal,
         kind: ImportKind::Import,
         status: ImportStatus::Running,
@@ -936,6 +943,7 @@ fn a_header_must_hold_a_kind_and_a_phase_that_belong_together() {
                 source_stamp: stamp(),
                 update_existing: false,
                 started: String::new(),
+                labels: None,
                 ordinal: 0,
                 kind,
                 status: ImportStatus::Running,
@@ -951,7 +959,7 @@ fn a_header_must_hold_a_kind_and_a_phase_that_belong_together() {
 
 #[test]
 fn a_photo_index_finds_its_group_by_adding_up_the_lengths() {
-    let before = BeforeChunk { groups: vec![group(1000, 50), group(2000, 49), group(3000, 50), group(4000, 1)], albums: vec![] };
+    let before = BeforeChunk { groups: vec![group(1000, 50), group(2000, 49), group(3000, 50), group(4000, 1)], albums: vec![], labels: vec![] };
     assert_eq!(before.photo_count(), 150);
     // (the first and last of each group, and the one past the last)
     for (index, want) in [
@@ -979,7 +987,7 @@ fn a_photo_index_finds_its_group_by_adding_up_the_lengths() {
 #[test]
 fn a_group_holds_between_one_and_fifty_photos() {
     for (n, ok) in [(0, false), (1, true), (49, true), (50, true), (51, false)] {
-        let chunk = BeforeChunk { groups: vec![group(1, n)], albums: vec![] };
+        let chunk = BeforeChunk { groups: vec![group(1, n)], albums: vec![], labels: vec![] };
         assert_eq!(chunk.is_well_formed(), ok, "{n}");
     }
 }

@@ -1918,6 +1918,7 @@ fn the_face_scan_waits_for_an_import_that_is_not_over() {
         source_stamp: SourceStamp { len: 10, head: Packed(vec![1; 10]), wal: None },
         update_existing: true,
         started: "2026-12-22T10:00:00".into(),
+        labels: None,
     };
     let chunk = ImportChunk {
         import,

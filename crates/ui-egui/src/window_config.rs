@@ -75,10 +75,20 @@ impl Record {
         Record { place: ui.window, open: None, screen_mode: Some(ui.screen_mode), view: None }
     }
 
-    /// The Secondary Display's record in `ui`. It has no full screen of its own yet: Normal.
+    /// The Secondary Display's record in `ui`: its screen mode is Normal or Full Screen.
     pub fn secondary(ui: &UiState) -> Record {
-        Record { place: ui.second_display, open: Some(ui.second_window), screen_mode: Some(ScreenMode::Normal), view: Some(ui.second_mode) }
+        Record {
+            place: ui.second_display,
+            open: Some(ui.second_window),
+            screen_mode: Some(second_mode_of(ui.second_full_screen)),
+            view: Some(ui.second_mode),
+        }
     }
+}
+
+/// The Secondary Display's full screen as its record holds it.
+fn second_mode_of(full: bool) -> ScreenMode {
+    if full { ScreenMode::FullScreen } else { ScreenMode::Normal }
 }
 
 /// The catalog's records for `ui`, as its settings hold them.
@@ -124,6 +134,9 @@ pub fn apply_catalog_record(ui: &mut UiState, windows: &Value) -> Applied {
         if let Some(open) = secondary.open {
             ui.second_window = open;
         }
+        if let Some(mode) = secondary.screen_mode {
+            ui.second_full_screen = mode != ScreenMode::Normal;
+        }
         if let Some(view) = secondary.view {
             ui.second_mode = view;
         }
@@ -160,7 +173,8 @@ pub fn ui_json_to_file(v: &mut Value) {
     if let Some(open) = fields.remove("secondWindow") {
         second.insert("open".into(), open);
     }
-    second.insert("screenMode".into(), json!(ScreenMode::Normal));
+    let full = fields.remove("secondFullScreen").and_then(|v| v.as_bool()) == Some(true);
+    second.insert("screenMode".into(), json!(second_mode_of(full)));
     if let Some(view) = fields.remove("secondMode") {
         second.insert("view".into(), view);
     }
@@ -179,6 +193,9 @@ pub fn ui_json_from_file(fields: &mut Map<String, Value>) {
     if let Some(secondary) = fields.get("secondDisplay").map(|v| Record::read(v, SECOND_MIN_SIZE)) {
         if let Some(open) = secondary.open {
             fields.insert("secondWindow".into(), json!(open));
+        }
+        if let Some(mode) = secondary.screen_mode {
+            fields.insert("secondFullScreen".into(), json!(mode != ScreenMode::Normal));
         }
         if let Some(view) = secondary.view {
             fields.insert("secondMode".into(), json!(view));
@@ -223,10 +240,10 @@ pub struct CatalogWindows {
 }
 
 /// The interface state the records are made of, to tell cheaply each frame whether anything to save changed.
-type Windows = (Option<WindowPlace>, Option<WindowPlace>, ScreenMode, bool, SecondMode);
+type Windows = (Option<WindowPlace>, Option<WindowPlace>, ScreenMode, bool, bool, SecondMode);
 
 fn windows_of(ui: &UiState) -> Windows {
-    (ui.window, ui.second_display, ui.screen_mode, ui.second_window, ui.second_mode)
+    (ui.window, ui.second_display, ui.screen_mode, ui.second_window, ui.second_full_screen, ui.second_mode)
 }
 
 impl CatalogWindows {
@@ -249,6 +266,12 @@ impl CatalogWindows {
         self.displays = Some(displays);
     }
 
+    /// The connected displays' frames once they have settled; `None` while they change, sleep, or are not listed.
+    pub(crate) fn settled_display_frames(&self) -> Option<Vec<[f64; 4]>> {
+        let displays = self.displays.as_ref().filter(|d| !d.is_empty() && !self.sets.unsettled())?;
+        Some(displays.iter().map(|d| d.frame).collect())
+    }
+
     /// The machine has just woken from sleep: the system may have moved windows, whatever the display list says.
     pub fn woke(&mut self, now: f64) {
         if self.displays.is_some() {
@@ -261,6 +284,11 @@ impl CatalogWindows {
     /// nothing of them is saved.
     pub fn displays_unsettled(&self) -> bool {
         self.displays.is_some() && self.sets.unsettled()
+    }
+
+    /// The host has yet to be told of a new place for the main window.
+    pub(crate) fn moves_primary(&self) -> bool {
+        self.pending.as_ref().is_some_and(|p| p.primary.is_some())
     }
 
     /// What the host must tell its windows since it last asked: a catalog opened with records of
@@ -474,6 +502,8 @@ fn display_set_changed(app: &mut LccApp, from: Option<&Key>, to: &Key, removed: 
         applied.primary = Some(place);
     }
     if let Some(place) = app.ui.second_display.and_then(|p| clamped(p, &displays)) {
+        // (its display is gone, as for the main window)
+        app.ui.second_full_screen = false;
         app.ui.second_display = Some(place);
         applied.secondary = app.ui.second_window.then_some(place);
         app.second_host.move_to = applied.secondary;

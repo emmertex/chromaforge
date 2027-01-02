@@ -82,7 +82,7 @@ use lcc_catalog::imports::{
     BeforeChunk, ChunkRows, Cursor, ExceptionChunk, ExceptionKind, ExceptionLine, FailKind, ImportBegin, ImportChunk, ImportId, ImportKind,
     ImportStatus, Phase,
 };
-use lcc_catalog::{CatalogError, Op, PhotoId};
+use lcc_catalog::{CatalogError, ColorLabel, Op, PhotoId};
 
 pub use begin::{BeginRefusal, BeginSource, Blocking, Cannot, ContinueRefusal, ContinueSource, ImportState, SourceChanged};
 pub use counts::{CountsRefusal, StartOverCounts, start_over_counts};
@@ -94,6 +94,7 @@ pub use unit::{Ask, Count, Planned, Planner, Record, SkippedRecord, Supply, Unit
 use crate::Session;
 use crate::before_group::PackLimits;
 use crate::import_turn::{Refusal, Torn, TurnHost, TurnOutcome, Wait};
+pub(crate) use bind::takes_label_names;
 use bind::{PackFault, Prepacked, Unfit};
 pub(crate) use ending::ride_out;
 use ending::{Closed, Core, Steps};
@@ -284,6 +285,8 @@ pub struct Run {
     core: Core,
     /// `Some` until the first chunk lands: that chunk creates the record.
     begin: Option<ImportBegin>,
+    /// The names of colour labels that the first chunk gives the library.
+    names_to_set: Option<[Option<String>; 5]>,
     options: RunOptions,
     update_existing: bool,
     /// Where the source stands (in memory; the stored cursor is the one of the last chunk).
@@ -297,6 +300,8 @@ pub struct Run {
     cancel: bool,
     replans: u32,
     end: Option<Ended>,
+    /// The names of colour labels the import has set, read while its record still has them (completing it drops them).
+    label_names: Vec<(ColorLabel, String)>,
     /// What became of the exceptions file, for the result.
     file: FileOutcome,
     /// What is wrong with the source as a whole: at the head of the exceptions file.
@@ -363,6 +368,11 @@ impl Run {
         &self.counts
     }
 
+    /// The names of colour labels the import has set, in this run or an earlier one: known once the run is over.
+    pub fn label_names(&self) -> &[(ColorLabel, String)] {
+        &self.label_names
+    }
+
     /// What is wrong with the source as a whole, for the head of the exceptions file. Not stored: the file of a run that goes
     /// on later has what that run is told.
     pub fn set_warnings(&mut self, warnings: Vec<String>) {
@@ -413,6 +423,9 @@ impl Run {
 
     /// End as `closed` says, at a record when it was `rejected` (the exceptions file is made when the way it ended wants one).
     fn close_at(&mut self, s: &Session, closed: Closed, rejected: Option<Rejected>) -> Step {
+        if let Some(rec) = s.catalog.import(self.core.id).filter(|_| self.label_names.is_empty()) {
+            self.label_names = bind::label_names_set(rec);
+        }
         let file = if closed.file_wanted { self.write_file(s) } else { FileOutcome::NotAttempted };
         self.ended(closed.end, closed.status, file, rejected)
     }
@@ -612,6 +625,7 @@ impl Run {
     }
 
     fn step_file(&mut self, s: &mut Session, host: TurnHost) -> Step {
+        self.label_names = s.catalog.import(self.core.id).map(|rec| bind::label_names_set(rec)).unwrap_or_default();
         match self.write_file(s) {
             file @ (FileOutcome::Written(_) | FileOutcome::NotAttempted) => {
                 self.file = file;
@@ -677,7 +691,7 @@ fn skip_unit(u: &Unit, reason: &str) -> Unit {
             row: row.as_ref().map(|r| lcc_catalog::imports::StackRow { source_id: r.source_id, stack: None, added: false, skipped: true }),
             ops: Vec::new(),
         },
-        Record::Append { .. } => Record::Album { row: None, ops: Vec::new() },
+        Record::Append { .. } | Record::FolderLabel { .. } | Record::AlbumLabel { .. } => Record::Album { row: None, ops: Vec::new() },
     };
     Unit {
         source_id: u.source_id,
@@ -693,12 +707,14 @@ impl Run {
     /// One turn: `units` as a chunk that leaves the import at `cursor` (no unit: a phase advance, or the first chunk of an import).
     fn turn(&self, s: &mut Session, host: TurnHost, units: &[Unit], cursor: Cursor, prepacked: &Prepacked, bound: &mut Bound) -> TurnOutcome {
         let (id, begin, has_before, pack) = (self.core.id, self.begin.clone(), &self.has_before, self.pack);
+        let names = self.names_to_set.as_ref().filter(|_| begin.is_some());
         s.chunk_turn(&self.core.guard, host, |cat| {
             let unfit = |bound: &mut Bound, e: Unfit| {
                 bound.unfit = Some(e);
                 CatalogError::Invalid("the import's units could not be bound to the library as it is".into())
             };
-            let ops = bind::unit_ops(cat, units).map_err(|e| unfit(bound, e))?;
+            let mut ops = bind::unit_ops(cat, units).map_err(|e| unfit(bound, e))?;
+            let names = names.map(|names| bind::name_labels(cat, names, &mut ops)).unwrap_or_default();
             let changed = bind::changed_between(cat, cat.import(id).map(|rec| &**rec), units, has_before);
             let rows: ChunkRows = bind::rows_of(units, &changed).map_err(|e| unfit(bound, e))?;
             let wanted = bind::wanted(units, has_before);
@@ -708,8 +724,9 @@ impl Run {
             let bind::Ops { per_unit, notes, .. } = ops;
             bound.notes = notes;
             let chunk = ImportChunk { import: id, begin, kind: ImportKind::Import, cursor, rows, before, exceptions };
-            let mut all = Vec::with_capacity(per_unit.iter().map(Vec::len).sum::<usize>().saturating_add(1));
+            let mut all = Vec::with_capacity(per_unit.iter().map(Vec::len).sum::<usize>().saturating_add(names.len()).saturating_add(1));
             all.push(Op::ImportChunk { chunk: Box::new(chunk) });
+            all.extend(names);
             all.extend(per_unit.into_iter().flatten());
             Ok(Op::Batch { ops: all })
         })

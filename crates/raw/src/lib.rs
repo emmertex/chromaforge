@@ -1361,11 +1361,17 @@ impl RawImage {
         let c = self.develop_crop(rgb.width, rgb.height);
         let rgb =
             if c.x == 0 && c.y == 0 && c.width == rgb.width && c.height == rgb.height { rgb } else { rgb.into_crop(c.x, c.y, c.width, c.height) };
+        Ok(self.stretch_pixel_aspect(rgb))
+    }
+
+    /// The last step of [`Self::develop`]: a sensor with pixels that are not square ([`Self::pixel_aspect`]) has its
+    /// picture stretched to [`stretched_height`]. For a caller that has the demosaiced, cropped picture from elsewhere.
+    pub fn stretch_pixel_aspect(&self, rgb: Rgb32f) -> Rgb32f {
         let h = stretched_height(rgb.height, self.pixel_aspect);
         if h == rgb.height {
-            return Ok(rgb);
+            return rgb;
         }
-        Ok(lcc_raster::resample::resize(&rgb, rgb.width, h, lcc_raster::resample::Filter::Mitchell))
+        lcc_raster::resample::resize(&rgb, rgb.width, h, lcc_raster::resample::Filter::Mitchell)
     }
 
     /// The part of a `width × height` demosaiced picture (the active area) that [`Self::develop`] keeps: the default

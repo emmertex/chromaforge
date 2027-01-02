@@ -726,12 +726,26 @@ const SUB: &[(&str, &str, &[&str])] = &[
             "view.resetWindows",
         ],
     ),
-    ("Window", "Screen Mode", &["view.fullScreenPreview", "view.enterFullScreen", "---", "view.screenMode", "view.screenModeNormal"]),
+    (
+        "Window",
+        "Screen Mode",
+        &[
+            "view.fullScreenPreview",
+            "view.enterFullScreen",
+            "---",
+            "view.screenMode",
+            "view.screenModePrevious",
+            "view.screenModeNormal",
+            "view.screenModeMenubar",
+            "view.screenModeFull",
+        ],
+    ),
     (
         "Window",
         "Secondary Display",
         &[
             "view.secondWindow",
+            "second.fullScreen",
             "---",
             "second.grid",
             "second.loupe",

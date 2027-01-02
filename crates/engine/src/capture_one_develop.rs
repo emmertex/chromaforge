@@ -41,11 +41,13 @@
 //!   read exactly, not snapped to whole levels. A black point above the white point is stored as it is (the channel
 //!   is inverted); nothing is swapped. Output levels count only while `ZLEVELSTARGETENABLE` isn't 0.
 //!
-//! Values that don't read as described are reported, never guessed.
+//! Values that don't read as described are reported, never guessed: the setting is named in
+//! [`CaptureOneDevelop::not_imported`]. So is a second adjustment layer row on one variant (only one is read).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::AtomicBool;
 
+use lcc_develop::DevelopSettings;
 use lcc_geom::{Affine, Orientation, Point};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -121,6 +123,10 @@ pub struct CaptureOneDevelop {
     /// The settings the variant uses that this import doesn't bring across (names as Capture One shows them).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub not_imported: Vec<String>,
+    /// Whether a setting this import writes holds a value it couldn't read or place. Such a setting is not one at its
+    /// default, so Update Existing takes nothing back on this variant.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unreadable: bool,
 }
 
 /// A white balance as Kelvin and tint, with the as-shot white it is measured against, both through the
@@ -307,10 +313,15 @@ fn wanted(column: &str) -> bool {
     IMPORTED.contains(&column) || tool_of(column).is_some()
 }
 
-/// The numbers in a Capture One value list (`1.0;2;3`, `0,0;1,1`, `a|b`), or nothing when any part isn't one.
+/// The numbers in a Capture One value list (`1.0;2;3`, `0,0;1,1`, `a|b`), or nothing when any part isn't one. An
+/// empty slot isn't one: skipping it would move the values after it into another channel or coordinate. One
+/// separator after the last value is allowed.
 fn numbers(s: &str) -> Option<Vec<f64>> {
-    let parts: Vec<&str> = s.split([';', ',', '|']).filter(|t| !t.trim().is_empty()).collect();
-    if parts.is_empty() || parts.len() > 4096 {
+    const SEPARATORS: [char; 3] = [';', ',', '|'];
+    let s = s.trim();
+    let s = s.strip_suffix(SEPARATORS).unwrap_or(s);
+    let parts: Vec<&str> = s.split(SEPARATORS).take(4097).collect();
+    if parts.len() > 4096 {
         return None;
     }
     parts.iter().map(|t| t.trim().parse::<f64>().ok().filter(|v| v.is_finite())).collect()
@@ -339,14 +350,23 @@ fn is_set(v: Option<&Value>) -> Option<&Value> {
 /// One variant's layers: the adjustment layer's and the styles' set columns (the adjustment layer first, then
 /// the styles in their order), the default layer's values for those columns, and how many local adjustment
 /// layers it has.
+/// The most style layers read for one variant.
+const MAX_STYLE_LAYERS: usize = 64;
+
 #[derive(Debug, Default)]
 pub(crate) struct Layers {
     adjustment: Row,
     styles: Vec<(i64, Row)>,
+    /// Whether the variant has more style layers than are read ([`MAX_STYLE_LAYERS`]).
+    styles_left_out: bool,
     default: Row,
     local: usize,
     /// How many of the local adjustment layers have Levels set to something other than neutral.
     local_levels: usize,
+    /// How many adjustment layer rows the variant has (the last one read is used).
+    adjustments: usize,
+    /// A second adjustment layer row took another's place: one of the two isn't imported.
+    extra_adjustment: bool,
 }
 
 impl Layers {
@@ -383,18 +403,36 @@ pub(crate) fn read_layers(reader: &Reader, entities: &HashMap<i64, String>, canc
         return Ok(out);
     }
     let key = |r: &Row, k: &str| r.get(k).and_then(Value::as_i64);
+    // (the rows are filtered as they are streamed, so the walk itself charges nothing: what is kept of them is
+    // charged to the import's memory budget here)
+    let keep = |row: &Row| reader.charge("develop layers", crate::lightroom_catalog::row_bytes(row));
+    let variant_of = |out: &HashMap<i64, Layers>, variant: i64| -> Result<(), String> {
+        if out.contains_key(&variant) { Ok(()) } else { reader.charge("develop layers", std::mem::size_of::<(i64, Layers)>()) }
+    };
     reader.each_row("ZVARIANTLAYER", false, false, cancel, |row, _| {
         let (Some(ent), Some(variant)) = (key(&row, "Z_ENT"), key(&row, "ZVARIANT").filter(|v| *v > 0)) else { return Ok(()) };
         let set = |row: Row| -> Row { row.into_iter().filter(|(k, v)| !v.is_null() && wanted(k)).collect() };
         if adjustment.contains(&ent) {
-            out.entry(variant).or_default().adjustment = set(row);
+            let row = set(row);
+            keep(&row)?;
+            variant_of(&out, variant)?;
+            let layers = out.entry(variant).or_default();
+            layers.extra_adjustment |= layers.adjustments > 0 && !(layers.adjustment.is_empty() && row.is_empty());
+            layers.adjustments = layers.adjustments.saturating_add(1);
+            layers.adjustment = row;
         } else if style.contains(&ent) {
             let index = key(&row, "ZINDEX").unwrap_or(0);
+            variant_of(&out, variant)?;
             let styles = &mut out.entry(variant).or_default().styles;
-            if styles.len() < 64 {
-                styles.push((index, set(row)));
+            if styles.len() < MAX_STYLE_LAYERS {
+                let row = set(row);
+                keep(&row)?;
+                styles.push((index, row));
+            } else {
+                out.entry(variant).or_default().styles_left_out = true;
             }
-        } else if local.contains(&ent) && row.get("ZENABLED").and_then(Value::as_i64) != Some(0) {
+        } else if local.contains(&ent) && row.get("ZENABLED").and_then(number_of) != Some(0.0) {
+            variant_of(&out, variant)?;
             let layers = out.entry(variant).or_default();
             layers.local = layers.local.saturating_add(1);
             if uses_levels(&row) {
@@ -418,11 +456,12 @@ pub(crate) fn read_layers(reader: &Reader, entities: &HashMap<i64, String>, canc
         if !out.contains_key(&variant) && !(variant > 0 && default_applies(&row)) {
             return Ok(());
         }
+        variant_of(&out, variant)?;
         let layers = out.entry(variant).or_default();
         let used: HashSet<String> = layers.adjustment.keys().chain(layers.styles.iter().flat_map(|(_, s)| s.keys())).cloned().collect();
         layers.default =
             row.into_iter().filter(|(k, v)| !v.is_null() && (k == "ZROTATION" || used.contains(k) || TONE_DEFAULTS.contains(&k.as_str()))).collect();
-        Ok(())
+        keep(&layers.default)
     })?;
     Ok(out)
 }
@@ -439,11 +478,11 @@ fn slider_is_set(v: f64) -> bool {
 
 /// Whether a camera default layer sets an exposure, a slider or Levels that apply to every photo that keeps them.
 fn default_applies(row: &Row) -> bool {
-    let number = |column: &str| row.get(column).and_then(number_of);
     row.get("ZFILMCURVE").is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty()))
-        || number("ZEXPOSURE").is_some_and(exposure_is_set)
-        || SLIDERS.iter().any(|s| number(s.column).is_some_and(slider_is_set))
-        || number("ZSATURATION").is_some_and(slider_is_set)
+        // (an exposure that can't be read counts: the variant is read so that it is reported)
+        || row.get("ZEXPOSURE").is_some_and(|v| !v.is_null() && number_of(v).is_none_or(exposure_is_set))
+        // (one that can't be read counts here too)
+        || SLIDERS.iter().map(|s| s.column).chain(["ZSATURATION"]).any(|c| row.get(c).is_some_and(|v| !v.is_null() && number_of(v).is_none_or(slider_is_set)))
         || uses_levels(row)
 }
 
@@ -484,7 +523,7 @@ pub(crate) fn kelvin(camera: Option<&lcc_camdb::Entry>, gains: [f32; 3]) -> Opti
 }
 
 /// A stored number: a JSON number, or a string holding one.
-fn number_of(v: &Value) -> Option<f64> {
+pub(crate) fn number_of(v: &Value) -> Option<f64> {
     match v {
         Value::String(s) => s.trim().parse::<f64>().ok(),
         _ => v.as_f64(),
@@ -578,11 +617,54 @@ pub(crate) fn develop_of(layers: &Layers, size: [f64; 2], camera: (&str, &str)) 
     let mut not_imported: BTreeMap<&'static str, ()> = BTreeMap::new();
     // Exposure, the sliders and the Levels are the effective values, not the change from the default layer: Capture One
     // can save them as the camera's defaults
-    d.exposure = layers.effective("ZEXPOSURE").and_then(number_of).filter(|e| exposure_is_set(*e));
-    d.camera_rotation = layers.default("ZROTATION").and_then(Value::as_f64).filter(|v| v.is_finite()).unwrap_or(0.0);
-    d.rotation = layers.own("ZROTATION").and_then(Value::as_f64).filter(|v| v.is_finite() && v.abs() < 1e6).unwrap_or(d.camera_rotation);
-    d.flip = layers.changed("ZFLIP").and_then(Value::as_i64).filter(|f| *f != 0);
-    d.crop = layers.own("ZCROP").and_then(crop_of);
+    if let Some(v) = layers.effective("ZEXPOSURE") {
+        match number_of(v) {
+            Some(ev) => d.exposure = Some(ev).filter(|e| exposure_is_set(*e)),
+            None => {
+                not_imported.insert("Exposure (unreadable values)", ());
+                d.unreadable = true;
+            }
+        }
+    }
+    // `None`: not set; `Some(None)`: set to something that isn't an angle
+    let degrees = |v: &Value| number_of(v).filter(|x| x.abs() < 1e6);
+    let camera_turn = layers.default("ZROTATION").map(degrees);
+    let own_turn = layers.own("ZROTATION").map(degrees);
+    d.camera_rotation = camera_turn.flatten().unwrap_or(0.0);
+    // (a turn is the difference from the camera's: without the camera's own there is none to tell)
+    d.rotation = own_turn.flatten().filter(|_| camera_turn != Some(None)).unwrap_or(d.camera_rotation);
+    let turn_unreadable = camera_turn == Some(None) || own_turn == Some(None);
+    if turn_unreadable {
+        not_imported.insert("Rotation (unreadable values)", ());
+        d.unreadable = true;
+    }
+    if let Some(v) = layers.changed("ZFLIP") {
+        match number_of(v) {
+            Some(0.0) => {}
+            Some(1.0) => d.flip = Some(1),
+            Some(2.0) => d.flip = Some(2),
+            _ => {
+                not_imported.insert("Flip (unreadable values)", ());
+                d.unreadable = true;
+            }
+        }
+    }
+    // (an empty text is no crop)
+    if let Some(v) = layers.own("ZCROP").filter(|v| v.as_str().is_none_or(|s| !s.trim().is_empty())) {
+        d.crop = crop_of(v);
+        let sized = size.iter().all(|x| x.is_finite() && *x > 0.0);
+        d.unreadable |= d.crop.is_none() || turn_unreadable || !sized;
+        if d.crop.is_none() {
+            not_imported.insert("Crop (unreadable values)", ());
+        } else if turn_unreadable {
+            // the crop is placed on the turned picture: without the turn it would land somewhere else
+            d.crop = None;
+            not_imported.insert("Crop (rotation unreadable)", ());
+        } else if !sized {
+            // the crop is in pixels of the stored image: without its size there is no rectangle
+            not_imported.insert("Crop (image size unknown)", ());
+        }
+    }
     d.aspect = layers.own("ZCROPASPECTRATIONAME").and_then(Value::as_str).map(str::to_string);
     if let Some(own) = layers.changed("ZWHITEBALANCE") {
         // (Capture One names a rendered file's format in place of a camera: no raw channels to balance)
@@ -601,12 +683,14 @@ pub(crate) fn develop_of(layers: &Layers, size: [f64; 2], camera: (&str, &str)) 
             }
             None => {
                 not_imported.insert("White Balance (unreadable values)", ());
+                d.unreadable = true;
             }
         }
     }
     // the columns brought across: never reported
     let mut handled: HashSet<&str> = HashSet::new();
     for s in SLIDERS {
+        d.unreadable |= layers.effective(s.column).is_some_and(|v| number_of(v).is_none());
         if let Some(v) = layers.effective(s.column).and_then(number_of) {
             if slider_is_set(v) {
                 match (v < 0.0, s.positive) {
@@ -625,6 +709,7 @@ pub(crate) fn develop_of(layers: &Layers, size: [f64; 2], camera: (&str, &str)) 
         }
     }
     // Saturation: what it becomes depends on the file ([`partial_for`]), so the value is kept as stored
+    d.unreadable |= layers.effective("ZSATURATION").is_some_and(|v| number_of(v).is_none());
     if let Some(v) = layers.effective("ZSATURATION").and_then(number_of) {
         d.saturation = Some(v.clamp(-100.0, 100.0)).filter(|v| slider_is_set(*v));
         handled.insert("ZSATURATION");
@@ -647,6 +732,9 @@ pub(crate) fn develop_of(layers: &Layers, size: [f64; 2], camera: (&str, &str)) 
         handled.insert("ZFILMCURVE");
     }
     for (column, channel) in CURVES {
+        // (an empty text is no curve)
+        let stored = layers.changed(column).filter(|v| v.as_str().is_none_or(|s| !s.trim().is_empty()));
+        d.unreadable |= stored.is_some_and(|v| curve_of(v).is_none());
         if let Some(points) = layers.changed(column).and_then(curve_of) {
             if !points.is_empty() {
                 d.curves.insert((*channel).to_string(), points);
@@ -661,6 +749,8 @@ pub(crate) fn develop_of(layers: &Layers, size: [f64; 2], camera: (&str, &str)) 
         None => d.levels_unreadable = true,
     }
     handled.extend(LEVELS);
+    // (which of two adjustment layers counts isn't known, so what one leaves at its default says nothing)
+    d.unreadable |= d.levels_unreadable || d.film_curve_unreadable || layers.extra_adjustment;
     d.levels_too_close = d.levels.values().any(|[black, _, white, ..]| (white - black).abs() < lcc_develop::LEVELS_MIN_GAP);
     let columns: HashSet<&String> = layers.adjustment.keys().chain(layers.styles.iter().flat_map(|(_, s)| s.keys())).collect();
     for column in columns {
@@ -670,6 +760,13 @@ pub(crate) fn develop_of(layers: &Layers, size: [f64; 2], camera: (&str, &str)) 
         {
             not_imported.insert(tool, ());
         }
+    }
+    if layers.extra_adjustment {
+        not_imported.insert("Second adjustment layer", ());
+    }
+    if layers.styles_left_out {
+        not_imported.insert("Style layers past the 64th", ());
+        d.unreadable = true;
     }
     if layers.local > 0 {
         not_imported.insert("Local adjustment layers", ());
@@ -755,11 +852,11 @@ pub fn partial_for(d: &CaptureOneDevelop, target: crate::crs::Target, as_shot: O
         let ev = if rendered { ev * RENDERED_EXPOSURE_FACTOR } else { ev };
         out.insert("light".into(), json!({"exposure": ev.clamp(-5.0, 5.0)}));
     }
-    for (key, v) in &d.sliders {
-        let Some((g, name)) = key.split_once('.') else { continue };
-        let v = if v.is_finite() { v.clamp(-100.0, 100.0) } else { continue };
-        if let Some(m) = group(&mut out, g) {
-            m.insert(name.to_string(), json!(v));
+    // (only the sliders this import reads, so that nothing is written that [`reset_to_baseline`] doesn't know)
+    for s in SLIDERS {
+        let Some(v) = d.sliders.get(&format!("{}.{}", s.group, s.name)).filter(|v| v.is_finite()) else { continue };
+        if let Some(m) = group(&mut out, s.group) {
+            m.insert(s.name.to_string(), json!(v.clamp(-100.0, 100.0)));
         }
     }
     // Saturation: negative one to one; positive as Vibrance on a raw, and not imported on a rendered file
@@ -825,6 +922,53 @@ pub fn partial_for(d: &CaptureOneDevelop, target: crate::crs::Target, as_shot: O
     skipped.sort();
     skipped.dedup();
     (Value::Object(out), skipped)
+}
+
+/// Puts one setting of the first argument back to its value in the second.
+type Reset = fn(&mut DevelopSettings, &DevelopSettings);
+
+/// Every develop setting this import writes, by its path in the partial settings, with how to put it back: what
+/// [`partial_for`] can put in its output, and the profile the import gives a raw with a film curve
+/// (`crate::lightroom_map`). A test holds [`partial_for`] to this list.
+const WRITTEN: &[(&str, Reset)] = &[
+    ("light.exposure", |s, b| s.light.exposure = b.light.exposure),
+    ("light.brightness", |s, b| s.light.brightness = b.light.brightness),
+    ("light.highlights", |s, b| s.light.highlights = b.light.highlights),
+    ("light.shadows", |s, b| s.light.shadows = b.light.shadows),
+    ("color.saturation", |s, b| s.color.saturation = b.color.saturation),
+    ("color.vibrance", |s, b| s.color.vibrance = b.color.vibrance),
+    ("curve.master", |s, b| s.curve.master.clone_from(&b.curve.master)),
+    ("curve.red", |s, b| s.curve.red.clone_from(&b.curve.red)),
+    ("curve.green", |s, b| s.curve.green.clone_from(&b.curve.green)),
+    ("curve.blue", |s, b| s.curve.blue.clone_from(&b.curve.blue)),
+    ("levels.master", |s, b| s.levels.master = b.levels.master),
+    ("levels.red", |s, b| s.levels.red = b.levels.red),
+    ("levels.green", |s, b| s.levels.green = b.levels.green),
+    ("levels.blue", |s, b| s.levels.blue = b.levels.blue),
+    ("wb", |s, b| s.wb = b.wb),
+    ("orientation", |s, b| s.orientation = b.orientation),
+    ("crop.geometry", |s, b| s.crop.geometry = b.crop.geometry),
+    ("crop.aspect", |s, b| s.crop.aspect = b.crop.aspect),
+    ("crop.flip_h", |s, b| s.crop.flip_h = b.crop.flip_h),
+    ("crop.flip_v", |s, b| s.crop.flip_v = b.crop.flip_v),
+    ("profile.camera", |s, b| s.profile.camera.clone_from(&b.profile.camera)),
+    ("profile.base_curve", |s, b| s.profile.base_curve.clone_from(&b.profile.base_curve)),
+];
+
+/// `current` with every setting this import can write ([`WRITTEN`]) as it is in `baseline`, and everything else
+/// (masks, spots, the other sliders, a camera profile chosen in the app) as it is. Updating a photo from the catalog starts from this, so that a setting
+/// reset in Capture One since the last import goes back to the default.
+pub(crate) fn reset_to_baseline(current: &DevelopSettings, baseline: &DevelopSettings) -> DevelopSettings {
+    let mut out = current.clone();
+    for (_, reset) in WRITTEN {
+        reset(&mut out, baseline);
+    }
+    // the import only ever sets the app's own colour with a base curve (a film curve): any other profile was chosen here
+    if !(current.profile.camera == "lc" && !current.profile.base_curve.is_empty()) {
+        out.profile.camera.clone_from(&current.profile.camera);
+        out.profile.base_curve.clone_from(&current.profile.base_curve);
+    }
+    out
 }
 
 /// The settings group `name` in `out`, made when missing.

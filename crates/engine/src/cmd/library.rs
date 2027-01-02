@@ -2673,6 +2673,7 @@ pub fn specs() -> Vec<CommandSpec> {
                             order: None,
                             creation: None,
                             photo_order: Vec::new(),
+                            label: None,
                         },
                     },
                 )?;
@@ -2831,6 +2832,33 @@ pub fn specs() -> Vec<CommandSpec> {
             s.commit("Rename Collection", Op::RenameAlbum { id, name })?;
             ok()
         }),
+        cmd!(
+            "album.label",
+            "Set Collection Color Label",
+            [],
+            None,
+            "{id, label: red|yellow|green|blue|purple|none}: give a collection, smart collection or collection set a colour label, or take it off; one undo step → {id, label}",
+            always,
+            |s, p| {
+                const C: &str = "album.label";
+                let id = album_param(p, "id", C)?;
+                let label = match str_param(p, "label").ok_or_else(|| bad(C, "missing `label` (red|yellow|green|blue|purple|none)"))? {
+                    "none" => None,
+                    x => Some(ColorLabel::parse(x).ok_or_else(|| bad(C, format!("unknown label {x:?}")))?),
+                };
+                let a = s.catalog.album(id).ok_or_else(|| bad(C, format!("no collection {}", id.0)))?;
+                if a.quick {
+                    return Err(bad(C, "the Quick Collection can't have a label"));
+                }
+                if a.label != label {
+                    s.commit(
+                        if label.is_some() { "Set Collection Color Label" } else { "Remove Collection Color Label" },
+                        Op::SetAlbumLabel { id, label },
+                    )?;
+                }
+                Ok(json!({"id": id.0, "label": label}))
+            }
+        ),
         cmd!(
             "album.delete",
             "Delete Collection",
@@ -3461,7 +3489,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import Lightroom Catalog",
             [],
             None,
-            "{path: .lrcat, updateExisting?: false, onInterrupted?: ask | continue | startOver, onRejected?: stop | skip, skipRecord?: {phase: masters | copies | albums | stacks, sourceId}, confirmImport?, confirmDiscard?, confirmSourceChanged?, confirmNotLive?, readOriginalsLater?} → {import: id, source, status: complete, added, updated, unchanged, skipped, albums, albumFolders, smartAlbums, stacks, firstPhoto, missingCount, originalsToRead, warnings, settingsWarnings, exceptionsFile?, exceptions, thisRun}: import paths, ratings, flags, metadata, keywords, collections, stacks, virtual copies, history, snapshots & mapped edits; the source catalog is read-only and no sidecar is written. With updateExisting off, a photo already in the library keeps what it has (edits, rating, flag, label, keywords, caption and the rest of its description) and the catalog fills in only what is empty; true replaces it. The photos come from the catalog alone: originalsToRead says how many originals are still to be read, with library.readOriginals. It is saved as it goes and is not an undo step. One that stops (cancelled, a full drive, a record the library refuses) is an error of the kind importStopped with the result so far in errorData; what it brought in stays, and until it is continued (onInterrupted: continue), taken back (library.startOverImport) or forgotten (library.forgetImport) no other can begin. onInterrupted=startOver takes back an unfinished import of the same catalog, then begins again. onRejected=skip leaves out records the library refuses; skipRecord leaves out the one errorData.rejected names. It asks (needsConfirmation, errorData.question) when an import is unfinished, the catalog has changed since (confirmSourceChanged), one is to be taken back (confirmDiscard), updateExisting is on or the drive looks too small (confirmImport), or the library can't be locked (confirmNotLive). A Capture One catalog is imported in one step instead ({path, updateExisting?, readOriginalsLater?: false}), with a report of its own: {photos, imported, collections, missing, mapping, …}",
+            "{path: .lrcat, updateExisting?: false, onInterrupted?: ask | continue | startOver, onRejected?: stop | skip, skipRecord?: {phase: masters | copies | albums | stacks, sourceId}, confirmImport?, confirmDiscard?, confirmSourceChanged?, confirmNotLive?, readOriginalsLater?, reviewLabels?: false, labelColors?: {name: red | yellow | green | blue | purple | null}, saveLabelSet?: name, replaceLabelSet?: false, useLabelNames?, labelNames?: {red: name, …}} → {import: id, source, status: complete, added, updated, unchanged, skipped, albums, albumFolders, smartAlbums, stacks, firstPhoto, missingCount, originalsToRead, warnings, settingsWarnings, labelNames?: [{label, name}], labelSet?, exceptionsFile?, exceptions, thisRun}: import paths, ratings, flags, metadata, keywords, collections, stacks, virtual copies, history, snapshots & mapped edits; the source catalog is read-only and no sidecar is written. With updateExisting off, a photo already in the library keeps what it has (edits, rating, flag, label, keywords, caption and the rest of its description) and the catalog fills in only what is empty; true replaces it. A library in a folder that has no photos and no label names of its own takes on the names of colour labels the catalog uses (German: Rot, Gelb…), which labelNames in the result lists. A colour label comes by its name, and one whose name means no colour here is left out: reviewLabels asks about those names first (question: labels, with the names, the photos that have each and the colour it would get), and labelColors gives a name its colour (null: no label), names that are recognised included. saveLabelSet saves the names as a label set (a set of that name is replaced only with replaceLabelSet), useLabelNames gives them to this library or keeps its own, and labelNames picks the one to keep for a colour that several stand for (else the most used). An import that is continued keeps the colours it began with. The photos come from the catalog alone: originalsToRead says how many originals are still to be read, with library.readOriginals. It is saved as it goes and is not an undo step. One that stops (cancelled, a full drive, a record the library refuses) is an error of the kind importStopped with the result so far in errorData; what it brought in stays, and until it is continued (onInterrupted: continue), taken back (library.startOverImport) or forgotten (library.forgetImport) no other can begin. onInterrupted=startOver takes back an unfinished import of the same catalog, then begins again. onRejected=skip leaves out records the library refuses; skipRecord leaves out the one errorData.rejected names. It asks (needsConfirmation, errorData.question) when an import is unfinished, the catalog has changed since (confirmSourceChanged), one is to be taken back (confirmDiscard), updateExisting is on or the drive looks too small (confirmImport), or the library can't be locked (confirmNotLive). A Capture One catalog is imported in one step instead ({path, updateExisting?}), which reads its originals as it goes, with a report of its own: {photos, imported, collections, missing, mapping, …}",
             always,
             |s, p| crate::lightroom_import::import(s, p)
         ),
@@ -3470,7 +3498,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Take Back Unfinished Import",
             [],
             None,
-            "{import: id, confirmDiscard?, confirmNotLive?} → {import, source, status: complete, thisRun, result}: take an unfinished catalog import back out of the library: the photos, albums and stacks it added are removed, the photos it updated go back to what they were unless they have changed since. Asks first (needsConfirmation, question discard) with what it would remove; goes on with one that was interrupted without asking again. The ids are in the question that a new import asks",
+            "{import: id, confirmDiscard?, confirmNotLive?} → {import, source, status: complete, thisRun, result}: take an unfinished catalog import back out of the library: the photos, albums and stacks it added are removed, the photos it updated, and the labels of folders and collections and the names of labels it set, go back to what they were unless they have changed since. Asks first (needsConfirmation, question discard) with what it would remove; goes on with one that was interrupted without asking again. The ids are in the question that a new import asks",
             always,
             |s, p| crate::lightroom_import::start_over(s, p)
         ),
@@ -4190,6 +4218,7 @@ fn copy_album(
             order: if depth == 0 { None } else { src.order },
             creation: None,
             photo_order,
+            label: src.label,
         },
     });
     if src.folder {

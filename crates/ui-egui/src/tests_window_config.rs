@@ -99,7 +99,11 @@ fn the_records_replace_the_older_keys() {
     assert_eq!(v["window"]["screenMode"], "fullScreenMenu");
     assert_eq!(v["secondDisplay"]["open"], true);
     assert_eq!(v["secondDisplay"]["view"], "grid");
-    assert_eq!(v["secondDisplay"]["screenMode"], "normal", "the Secondary has no full screen of its own yet");
+    assert_eq!(v["secondDisplay"]["screenMode"], "normal");
+    let full = file_of(&UiState { second_full_screen: true, ..ui });
+    assert_eq!(full["secondDisplay"]["screenMode"], "fullScreen");
+    assert!(full.get("secondFullScreen").is_none(), "only in its record: {full}");
+    assert!(read_file(full).second_full_screen);
 }
 
 /// Pre-records settings (top-level `screenMode`, `secondWindow`, `secondMode`, `fullscreen`) are read, except Full
@@ -628,6 +632,29 @@ fn a_window_the_system_moved_off_a_display_that_went_goes_back_when_the_set_is_w
     h.app.catalog_windows.set_displays(three());
     run_for(&mut h, 1.6);
     assert_eq!(h.app.ui.window, Some(home), "the whole set is back: the window returns to its place on the right display");
+}
+
+/// The Secondary's full screen is its record's: it ends with its display, and comes back with it.
+#[test]
+fn the_secondarys_full_screen_goes_and_returns_with_its_display() {
+    let s = Scratch::new("second-full");
+    let a = s.path("a");
+    let mut h = app_with(&a, three());
+    let second = place(700.0, 500.0, 2000.0, 80.0);
+    h.app.ui.window = Some(place(1300.0, 800.0, 100.0, 50.0));
+    h.app.ui.second_display = Some(second);
+    h.app.ui.second_window = true;
+    h.app.ui.second_full_screen = true;
+    run_for(&mut h, 1.1);
+    assert_eq!(windows_of(&a).unwrap()[0]["secondary"]["screenMode"], "fullScreen");
+    h.app.catalog_windows.set_displays(two());
+    run_for(&mut h, 1.6);
+    assert!(!h.app.ui.second_full_screen, "a window on a display that is there");
+    assert_ne!(h.app.ui.second_display, Some(second));
+    h.app.catalog_windows.set_displays(three());
+    run_for(&mut h, 1.6);
+    assert!(h.app.ui.second_full_screen);
+    assert_eq!(h.app.second_host.move_to.or(h.app.ui.second_display), Some(second));
 }
 
 /// A Secondary as wide as a display, left where it was when its display went: the system re-arranges the displays

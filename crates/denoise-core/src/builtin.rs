@@ -86,6 +86,10 @@ impl Builtin {
             return Err(Error::Runtime("the filter returned planes of the wrong size".into()));
         }
         let planes: Vec<Vec<f32>> = cleaned.iter().map(|p| p.iter().map(|&v| st.inverse(v)).collect()).collect();
+        // an error, not a picture: a caller running the filter elsewhere cleans this tile on the processor instead
+        if !cleaned.iter().chain(&planes).flatten().all(|v| v.is_finite()) {
+            return Err(Error::Runtime("the filter returned values that are not numbers".into()));
+        }
         Ok(demosaic(&planes, t))
     }
 
@@ -384,7 +388,8 @@ pub fn demosaic(planes: &[Vec<f32>], t: usize) -> Vec<f32> {
                 } else {
                     (gh + gv) / 2.0
                 };
-                est.clamp(l.min(r).min(u).min(d), l.max(r).max(u).max(d))
+                // (not `clamp`, which refuses bounds that are not numbers)
+                est.max(l.min(r).min(u).min(d)).min(l.max(r).max(u).max(d))
             };
             if let Some(dst) = g.get_mut(y as usize * s + x as usize) {
                 *dst = v;
@@ -421,6 +426,34 @@ pub fn demosaic(planes: &[Vec<f32>], t: usize) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A filter stage that gives back values that are not numbers is an error, and demosaicing such planes does not stop
+    /// the program.
+    #[test]
+    fn a_filter_stage_giving_no_numbers_is_an_error() {
+        let t = 16;
+        let input = vec![0.2f32; 4 * t * t];
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let got = Builtin::default().run_with(&input, &|planes, _, _| Ok(planes.iter().map(|p| vec![bad; p.len()]).collect()));
+            assert!(matches!(got, Err(Error::Runtime(_))), "{bad}: {got:?}");
+            // one value among good ones is enough
+            let got = Builtin::default().run_with(&input, &|planes, _, _| {
+                let mut out = planes.to_vec();
+                if let Some(v) = out.get_mut(1).and_then(|p| p.get_mut(5)) {
+                    *v = bad;
+                }
+                Ok(out)
+            });
+            assert!(matches!(got, Err(Error::Runtime(_))), "{bad}: {got:?}");
+        }
+        let nan = vec![vec![f32::NAN; t * t]; 4];
+        assert_eq!(demosaic(&nan, t).len(), 3 * 4 * t * t);
+        // very large finite values give an error or finite values, never a stop
+        let huge = vec![1e30f32; 4 * t * t];
+        if let Ok(out) = Builtin::default().run(&huge) {
+            assert!(out.iter().all(|v| v.is_finite()));
+        }
+    }
 
     /// Deterministic standard normal numbers.
     struct Noise(u64);

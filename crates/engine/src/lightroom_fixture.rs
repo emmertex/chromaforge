@@ -180,6 +180,14 @@ pub(crate) fn catalog_with(root: &Path, name: &str, n: i64, more: impl FnOnce(&m
     path
 }
 
+/// Give the photos of `tables` ([`catalog_with`]) these names of colour labels, in order; the others have none.
+pub(crate) fn label_photos(tables: &mut [Table], labels: &[&str]) {
+    tables[3].columns = "id_local INTEGER PRIMARY KEY, id_global UNIQUE NOT NULL, fileFormat NOT NULL DEFAULT 'unset', fileHeight, fileWidth, masterImage INTEGER, pick NOT NULL DEFAULT 0, rating, rootFile INTEGER NOT NULL DEFAULT 0, touchTime NOT NULL DEFAULT 0, colorLabels NOT NULL DEFAULT ''";
+    for (n, row) in tables[3].rows.iter_mut().enumerate() {
+        row.push(text(labels.get(n).copied().unwrap_or_default()));
+    }
+}
+
 /// The format header an import archive starts with (`lightroom_archive`'s), before its zlib-compressed JSON.
 pub(crate) const ARCHIVE_HEADER: &[u8] = b"LC-LRARCH\0\x01Z";
 

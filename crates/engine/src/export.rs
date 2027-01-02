@@ -124,6 +124,15 @@ fn per_file(name: &dyn std::fmt::Display, why: &dyn std::fmt::Display) -> String
     crate::said::message("{name}: {why}", &[("name", name), ("why", why)])
 }
 
+/// A render's reason `why` with the photo's file `name` before it, unless the reason already starts with that name (as
+/// Denoise's and the export's size refusals do).
+pub(crate) fn naming(name: &str, why: String) -> String {
+    match why.strip_prefix(name) {
+        Some(rest) if rest.starts_with(": ") => why,
+        _ => per_file(&name, &why),
+    }
+}
+
 /// The folder of `path`, made (with its parents) if it is not there: the one place a writer makes the folder of a file
 /// it is about to write. A path with no folder part (a bare file name, the root) needs none. A folder that can't be
 /// made (a file stands where a folder should, no permission) is an error naming the folder.
@@ -9141,6 +9150,18 @@ mod tests {
         let o = ExportOptions { resize: Some(enlarge(10_000.0)), ..Default::default() };
         let job = prepare_export(&mut s, id, &o, 1).unwrap();
         assert!(job.notes.iter().any(|n| n.contains("larger than can be written") && n.contains("512 megapixels")), "{:?}", job.notes);
+    }
+
+    #[test]
+    fn a_reason_is_named_once_and_stays_translatable() {
+        let named = super::naming("a.jpg", "a.jpg: no model".to_string());
+        assert_eq!(named, "a.jpg: no model", "already named");
+        for why in ["no model", "a.jpg is unreadable", "a.jpg.bak: gone", "b.jpg: gone"] {
+            let named = super::naming("a.jpg", why.to_string());
+            assert_eq!(named, format!("a.jpg: {why}"));
+            let said = crate::said::recall(&named).expect("kept for the frontend to translate");
+            assert_eq!(said.template, "{name}: {why}");
+        }
     }
 
     /// A saved spot with no room for its buffers fails the output, rather than be left out of it: nothing is written, a

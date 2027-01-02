@@ -84,6 +84,7 @@ pub mod right;
 pub mod rules_editor;
 pub mod rules_move;
 pub mod second;
+pub mod second_palette;
 pub mod settings;
 pub mod settings_cards;
 pub mod settings_develop;
@@ -229,7 +230,7 @@ pub fn toast(app: &mut LccApp, ctx: &egui::Context) {
     // where each sits is the stack's to say (a slideshow's messages go to the top there, clear of its controls; the
     // pill and the message with a button share the window with them)
     let rects = crate::stack::layout(app, ctx).messages();
-    let shown: Vec<_> = app.ui.toasts_shown().into_iter().filter(|t| t.until >= now).cloned().collect();
+    let shown: Vec<_> = crate::screen_modes::messages(app, now).into_iter().cloned().collect();
     for (toast, r) in shown.iter().zip(rects) {
         let Some(r) = r else { continue };
         let fade = ((toast.until - now) / 0.25).clamp(0.0, 1.0) as f32;
@@ -262,6 +263,19 @@ pub fn toast(app: &mut LccApp, ctx: &egui::Context) {
 /// centre of the canvas (top during a slideshow) with the others stacked past it. A click runs its
 /// command once. Its height is kept for the stack (`UiState::toast_action_h`), which makes room for it.
 fn toast_action(app: &mut LccApp, ctx: &egui::Context, now: f64) {
+    let alone = crate::screen_modes::photo_alone(app);
+    if let Some(a) = &mut app.ui.toast_action {
+        // it waits for the end of the preview, however long that draws no frame, then has time to be read and pressed
+        if alone {
+            a.until = f64::INFINITY;
+        } else if a.until.is_infinite() {
+            a.until = now + crate::toast::stay_seconds(crate::ToastKind::Action, &a.text, app.ui.settings.messages.info_seconds());
+        }
+    }
+    if alone {
+        app.ui.toast_action_h = 0.0;
+        return;
+    }
     if app.ui.toast_action.as_ref().is_some_and(|a| a.until < now) {
         app.ui.toast_action = None;
     }

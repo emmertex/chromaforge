@@ -2345,6 +2345,9 @@ pub struct UiState {
     pub fullscreen: bool,
     /// Window ▸ Show Secondary Display.
     pub second_window: bool,
+    /// The Secondary Display fills its display (macOS; kept, and without effect, elsewhere). In files it is its record's
+    /// screen mode ([`crate::window_config`]).
+    pub second_full_screen: bool,
     /// The Classic module on screen, the one before it (⌘⌥↑), and every other module's saved
     /// panel layout (see [`crate::module`]).
     pub module: crate::module::ModuleId,
@@ -2693,6 +2696,8 @@ pub enum Dialog {
         /// What the answer is added to, to run again. Empty: the question is of a library that was opened.
         command: String,
         params: serde_json::Value,
+        /// What has been chosen about the names of colour labels, when that is the question.
+        review: Option<Box<crate::lightroom_review::Review>>,
     },
     /// A catalog import that began and stopped, with the ways to go on.
     LightroomStopped {
@@ -3154,6 +3159,9 @@ pub enum Dialog {
         dont_ask: bool,
         /// `Session::library_generation` when the window opened.
         generation: u64,
+        /// What the command said about the names of colour labels.
+        #[serde(default)]
+        labels: serde_json::Map<String, serde_json::Value>,
     },
     /// Save the selected mask's sliders as a mask effect preset: which sliders (`FIELDS` names,
     /// the colour as `color_sat`), whether it carries Amount and the brush settings.
@@ -3621,6 +3629,7 @@ impl Default for UiState {
             slides: Default::default(),
             web: Default::default(),
             second_window: false,
+            second_full_screen: false,
             module: Default::default(),
             previous_module: None,
             layouts: Default::default(),

@@ -21,7 +21,8 @@
 //! held while the run waits, so a photo or an album the user deleted meanwhile is simply passed over. A phase that has nothing
 //! left is advanced by a turn of its own (zero ops), as an import's phases are.
 //!
-//! 1. `RemoveAlbums` (no cursor): the stacks the import added, and the albums it added, children before parents. An album with
+//! 1. `RemoveAlbums` (no cursor): the labels the import set (`before.labels`) back to what was there, where they are still the
+//!    ones it set ([`super::plan::labels_plan`]); the stacks the import added, and the albums it added, children before parents. An album with
 //!    a live album inside it that is not going stays, and so do the folders above it ([`super::plan::albums_plan`]). The list is
 //!    worked out again every turn from the rows and the live catalog, so it shrinks every turn and ends.
 //! 2. `StripAlbums { after }`: for every other album that has something to take out, one `SetAlbumPhotos` without the photos the
@@ -86,7 +87,7 @@ use lcc_catalog::{AlbumId, Catalog, CatalogError, Op, Photo, PhotoId};
 use super::begin::Cannot;
 use super::ending::{Closed, Core, Steps, ride_out};
 use super::plan::{
-    Ticker, added_photos, albums_plan, appended_members, before_ids, changed_since, newest_fps, removable_from, stacks_plan, stripped,
+    Ticker, added_photos, albums_plan, appended_members, before_ids, changed_since, labels_plan, newest_fps, removable_from, stacks_plan, stripped,
 };
 use super::{End, StatusWritten};
 use crate::Session;
@@ -127,6 +128,8 @@ pub struct OverCounts {
     pub photos_removed: u64,
     /// Added photos found gone from the library when their turn came.
     pub photos_already_gone: u64,
+    /// Labels of folders and collections put back to what they were.
+    pub labels_restored: u64,
     /// Photos put back (this run's turns).
     pub photos_restored: u64,
     /// Updated photos the turns of this run found changed since, which keep their current version.
@@ -142,6 +145,7 @@ impl OverCounts {
         self.albums_stripped = self.albums_stripped.saturating_add(t.albums_stripped);
         self.photos_removed = self.photos_removed.saturating_add(t.photos_removed);
         self.photos_already_gone = self.photos_already_gone.saturating_add(t.photos_already_gone);
+        self.labels_restored = self.labels_restored.saturating_add(t.labels_restored);
         self.photos_restored = self.photos_restored.saturating_add(t.restored);
         self.photos_kept_changed_since = self.photos_kept_changed_since.saturating_add(t.kept);
         self.photos_restore_gone = self.photos_restore_gone.saturating_add(t.restore_gone);
@@ -208,6 +212,7 @@ struct TurnTally {
     albums_stripped: u64,
     photos_removed: u64,
     photos_already_gone: u64,
+    labels_restored: u64,
     restored: u64,
     kept: u64,
     restore_gone: u64,
@@ -294,9 +299,10 @@ fn advance_from(cursor: Cursor) -> Option<Cursor> {
 fn plan_remove_albums(cat: &Catalog, rec: &ImportRecord, limit: usize) -> Result<Plan, Fault> {
     let stacks = stacks_plan(cat, rec);
     let albums = albums_plan(cat, rec, &mut Ticker::new(None)).ok_or_else(|| Fault::Internal("stopped".into()))?;
-    let mut ops = Vec::new();
-    let mut tally = TurnTally::default();
-    for s in stacks.live.iter().take(limit) {
+    let labels = labels_plan(cat, rec);
+    let mut ops: Vec<Op> = labels.iter().take(limit).cloned().collect();
+    let mut tally = TurnTally { labels_restored: ops.len() as u64, ..TurnTally::default() };
+    for s in stacks.live.iter().take(limit.saturating_sub(ops.len())) {
         ops.push(Op::RemoveStack { id: *s });
         tally.stacks_removed = tally.stacks_removed.saturating_add(1);
     }
@@ -306,7 +312,7 @@ fn plan_remove_albums(cat: &Catalog, rec: &ImportRecord, limit: usize) -> Result
         ops.push(Op::RemoveAlbum { id: *a });
         tally.albums_removed = tally.albums_removed.saturating_add(1);
     }
-    let exhausted = stacks.live.len().saturating_add(albums.going.len()) <= limit;
+    let exhausted = labels.len().saturating_add(stacks.live.len()).saturating_add(albums.going.len()) <= limit;
     Ok(Plan { ops, next: Cursor::RemoveAlbums, exhausted, tally })
 }
 
@@ -745,7 +751,7 @@ impl StartOverRun {
                 if bound.advanced {
                     return OverStep::Progress(OverProgress::Advanced { to: after.phase() });
                 }
-                let n = [ops.stacks_removed, ops.albums_removed, ops.albums_stripped, ops.photos_removed, ops.restored]
+                let n = [ops.labels_restored, ops.stacks_removed, ops.albums_removed, ops.albums_stripped, ops.photos_removed, ops.restored]
                     .iter()
                     .fold(0u64, |n, k| n.saturating_add(*k));
                 OverStep::Progress(OverProgress::Turn { phase, ops: usize::try_from(n).unwrap_or(usize::MAX) })

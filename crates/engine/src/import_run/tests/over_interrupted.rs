@@ -54,6 +54,7 @@ fn sum(a: &OverCounts, b: &OverCounts) -> OverCounts {
         albums_stripped: a.albums_stripped + b.albums_stripped,
         photos_removed: a.photos_removed + b.photos_removed,
         photos_already_gone: a.photos_already_gone + b.photos_already_gone,
+        labels_restored: a.labels_restored + b.labels_restored,
         photos_restored: a.photos_restored + b.photos_restored,
         photos_kept_changed_since: a.photos_kept_changed_since + b.photos_kept_changed_since,
         photos_restore_gone: a.photos_restore_gone + b.photos_restore_gone,

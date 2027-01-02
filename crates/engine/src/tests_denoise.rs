@@ -1509,6 +1509,29 @@ fn a_finished_picture_has_a_model_of_its_own_and_its_amount_mixes_in_the_denoise
     let _ = std::fs::remove_dir_all(&x.dir);
 }
 
+/// A raw whose pixels are not square: its denoised picture is stretched like the plain one, in previews and exports.
+#[test]
+fn a_raw_with_oblong_pixels_shows_and_exports_its_denoised_picture() {
+    let mut x = setup("oblong", true);
+    let mut raw = lcc_raw::decode(&ramp_dng(192, 160, "RGGB")).unwrap();
+    raw.pixel_aspect = 1.5;
+    let bytes = lcc_raw::write_dng(&raw, &lcc_raw::DngWriteOptions::default()).unwrap();
+    assert!((lcc_raw::decode(&bytes).unwrap().pixel_aspect - 1.5).abs() < 1e-3, "the file says so");
+    let path = x.dir.join("originals").join("oblong.dng");
+    std::fs::write(&path, bytes).unwrap();
+    x.s.execute("library.import", &json!({"paths": [path.to_string_lossy()]})).unwrap();
+    let id = x.s.catalog.photos().find(|p| p.file_name == "oblong.dng").unwrap().id;
+    x.s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    let plain = rendered_mean(&mut x.s, id);
+    set_amount(&mut x.s, 100.0);
+    pump_until_ready(&mut x.s, 1);
+    let denoised = rendered_mean(&mut x.s, id);
+    // (the ramp is bright, so halving the sensor's values shows as less than half in the rendered picture)
+    assert!(denoised < plain * 0.95, "the stand-in model halves every value: denoised {denoised} vs plain {plain}");
+    let out = export_photo(&mut x.s, id, &ExportOptions::from_json(&json!({"format": "png"})), 1).unwrap();
+    assert_eq!((out.width, out.height), (192, lcc_raw::stretched_height(160, 1.5)));
+}
+
 #[test]
 fn a_finished_pictures_denoised_picture_comes_back_in_the_plain_pictures_colours_and_on_white() {
     // with a model that changes nothing, Amount 100 must render the plain picture: the trip to sRGB for the model and

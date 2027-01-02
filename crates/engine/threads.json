@@ -1116,6 +1116,11 @@
       "sort": "row"
     },
     {
+      "file": "crates/ui-egui/src/lightroom_streamed.rs",
+      "thread": "lc-lightroom-labels",
+      "sort": "row"
+    },
+    {
       "file": "crates/ui-egui/src/machine_test.rs",
       "thread": "machine-test",
       "sort": "row"

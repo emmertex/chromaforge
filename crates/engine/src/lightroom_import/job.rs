@@ -17,10 +17,11 @@ use lcc_catalog::Catalog;
 use lcc_catalog::imports::{ImportId, ImportKind, SourceStamp};
 use serde_json::Value;
 
+use super::labels::{self, Library, Settled};
 use super::report::{ImportReport, Source, StartOverReport, Status};
 use super::run::{
-    Plan, cancelled, cannot, continue_refused, damaged, may_begin, named, over, plan, result, start_over_refused, to_confirm, unfinished, unknown,
-    update_existing_differs,
+    Plan, cancelled, cannot, continue_refused, damaged, labels_settled, may_begin, named, over, plan, result, start_over_refused, to_confirm,
+    unfinished, unknown, update_existing_differs,
 };
 use super::{IMPORT, Request, START_OVER};
 use crate::cmd::bad;
@@ -108,6 +109,7 @@ impl Order {
     /// The questions that come before the read, in the order of [`super::run`]. Nothing is changed.
     pub fn of(s: &mut Session, request: Request) -> Result<Asked<Order>> {
         may_begin(s, request.confirm_not_live)?;
+        labels::check_set(s, &request.labels)?;
         let plan = plan(&s.unfinished_imports(), &request)?;
         let source = request.path.to_string_lossy().into_owned();
         match plan {
@@ -122,6 +124,9 @@ impl Order {
                 if let Some(asked) = request.update_existing.filter(|asked| *asked != header.update_existing) {
                     return Err(update_existing_differs(import, header.update_existing, asked));
                 }
+                if request.labels.any() {
+                    return Err(labels_settled(import));
+                }
                 // (looked at now, before the long read; the run compares what was read once more)
                 let now = lightroom_catalog::source_stamp(&request.path).map_err(|e| bad(IMPORT, e))?;
                 if now != header.source_stamp && !request.confirm_source_changed {
@@ -132,11 +137,6 @@ impl Order {
         Ok(Asked::Go(Order { request, plan, source }))
     }
 
-    /// The call it is of.
-    pub fn request(&self) -> &Request {
-        &self.request
-    }
-
     pub fn preparation(&self, s: &Session) -> Preparation {
         Preparation::of(s, &self.request.path)
     }
@@ -145,9 +145,37 @@ impl Order {
         self.request.update_existing.unwrap_or(false)
     }
 
-    /// The question that needs the catalog's size (`import`). Not asked for one that is continued.
+    /// The library's label names when the import begins: after another one is taken back, if that is to be.
+    fn library(&self, s: &Session) -> Library {
+        let back = match self.plan {
+            Plan::Again { import, .. } => Some(import),
+            Plan::New | Plan::Continue(_) => None,
+        };
+        Library::of(&s.catalog, back)
+    }
+
+    /// The same order with the answers of `request`: what was read for it is still good when the two differ in nothing else.
+    /// `None`: they do, or nothing is answered.
+    pub fn answered(&self, request: &Request) -> Option<Order> {
+        let same = Request { confirm_import: request.confirm_import, labels: request.labels.clone(), ..self.request.clone() };
+        (same == *request && *request != self.request).then(|| Order { request: same, plan: self.plan, source: self.source.clone() })
+    }
+
+    /// The questions that need what was read: the names of colour labels (`labels`), then the catalog's size (`import`). Not
+    /// asked for one that is continued.
     pub fn check(&self, s: &Session, prepared: &Prepared) -> Result<()> {
-        if matches!(self.plan, Plan::Continue(_)) || self.request.confirm_import {
+        if matches!(self.plan, Plan::Continue(_)) {
+            return Ok(());
+        }
+        // (the set could have been made since)
+        labels::check_set(s, &self.request.labels)?;
+        if self.request.labels.review
+            && self.request.labels.colors.is_none()
+            && let Some(question) = labels::question(&self.source, prepared.stream.found_labels(), &self.library(s))
+        {
+            return Err(question.ask());
+        }
+        if self.request.confirm_import {
             return Ok(());
         }
         let (source_photos, library_photos) = (prepared.stream.images() as u64, s.catalog.photos().count() as u64);
@@ -162,21 +190,30 @@ impl Order {
 
     /// Begin. The library is changed by the steps of the job, not here. `cancel`: set, the job ends between two turns.
     pub fn begin(self, s: &mut Session, prepared: Prepared, cancel: Arc<AtomicBool>) -> Result<Job> {
+        let settled = match self.plan {
+            Plan::Continue(_) => None,
+            Plan::New | Plan::Again { .. } => labels::settle(&self.request.labels, prepared.stream.found_labels(), &self.library(s)),
+        };
+        // (before anything else, so that an import whose set can't be saved does not begin)
+        if let Some(set) = settled.as_ref().and_then(|l| l.set.clone()) {
+            labels::save_set(s, set)?;
+        }
         let photos = [("photos", lcc_diag::Val::U64(prepared.stream.images() as u64))];
         let span = lcc_diag::span_at(lcc_diag::Level::Critical, lcc_diag::Subsystem::Commit, "lightroom_commit", lcc_diag::Class::Top, &photos);
         let source = self.source.clone();
         let stage = match self.plan {
             Plan::Again { import, begun } => {
                 let (run, total) = begin_taking_back(s, import, begun)?;
-                Stage::TakingBack { run, total, then: Some(Box::new((self, prepared))) }
+                Stage::TakingBack { run, total, then: Some(Box::new((self, prepared, settled))) }
             }
-            Plan::New | Plan::Continue(_) => self.importing(s, prepared)?,
+            Plan::New | Plan::Continue(_) => self.importing(s, prepared, settled)?,
         };
         Ok(Job { stage, source, cancel, span: Some(span) })
     }
 
-    fn importing(self, s: &mut Session, prepared: Prepared) -> Result<Stage> {
-        let Prepared { stream, stamp, missing, started } = prepared;
+    fn importing(self, s: &mut Session, prepared: Prepared, settled: Option<Settled>) -> Result<Stage> {
+        let Prepared { mut stream, stamp, missing, started } = prepared;
+        let (mut told, mut label_set) = (Vec::new(), None);
         let request = &self.request;
         let options = RunOptions {
             on_rejected: if request.skip_rejected { OnRejected::Skip } else { OnRejected::Stop },
@@ -184,20 +221,30 @@ impl Order {
         };
         let mut run = match self.plan {
             Plan::New | Plan::Again { .. } => {
-                let begin = BeginSource { source: stream.source().into(), stamp, update_existing: self.update_new(), started };
+                let (mut labels, mut label_names) = (None, None);
+                if let Some(Settled { colors, names, set, warnings }) = settled {
+                    stream.settle_labels(colors.clone());
+                    (labels, label_names, told, label_set) = (Some(colors), names, warnings, set.map(|s| s.name));
+                }
+                let begin = BeginSource { source: stream.source().into(), stamp, update_existing: self.update_new(), started, labels, label_names };
                 s.begin_import(begin, options).map_err(|why| match why {
                     BeginRefusal::Cannot(why) => cannot(why),
                     BeginRefusal::Unfinished(imports) => unfinished(&imports, &request.path),
                 })?
             }
             Plan::Continue(import) => {
-                let stored = s.catalog.import(import).map(|rec| rec.header.update_existing).ok_or_else(|| unknown(IMPORT, import))?;
-                let again = ContinueSource { stamp, update_existing: stored, confirmed_source_changed: request.confirm_source_changed };
+                let header = s.catalog.import(import).map(|rec| rec.header.clone()).ok_or_else(|| unknown(IMPORT, import))?;
+                if let Some(colors) = &header.labels {
+                    stream.settle_labels(colors.clone());
+                }
+                let again =
+                    ContinueSource { stamp, update_existing: header.update_existing, confirmed_source_changed: request.confirm_source_changed };
                 s.continue_import(import, again, options).map_err(|why| continue_refused(import, &self.source, why))?
             }
         };
+        stream.add_warnings(told);
         run.set_warnings(stream.warnings());
-        Ok(Stage::Importing { run: Box::new(run), stream: Box::new(stream), missing })
+        Ok(Stage::Importing { run: Box::new(run), stream: Box::new(stream), missing, label_set })
     }
 }
 
@@ -230,12 +277,14 @@ enum Stage {
         run: Box<StartOverRun>,
         total: u64,
         /// The import that begins once the other one is taken back.
-        then: Option<Box<(Order, Prepared)>>,
+        then: Option<Box<(Order, Prepared, Option<Settled>)>>,
     },
     Importing {
         run: Box<Run>,
         stream: Box<LightroomStream>,
         missing: u64,
+        /// The label set that was saved for it.
+        label_set: Option<String>,
     },
     Over,
 }
@@ -308,8 +357,8 @@ impl Job {
                         match then.take() {
                             None => JobStep::Done(result(report.status, &report, || report.stopped_message())),
                             Some(next) if report.status == Status::Complete => {
-                                let (order, prepared) = *next;
-                                match order.importing(s, prepared) {
+                                let (order, prepared, settled) = *next;
+                                match order.importing(s, prepared, settled) {
                                     Ok(stage) => {
                                         self.stage = stage;
                                         JobStep::Working
@@ -324,7 +373,7 @@ impl Job {
                     }
                 }
             }
-            Stage::Importing { run, stream, missing } => {
+            Stage::Importing { run, stream, missing, label_set } => {
                 if stop {
                     run.cancel();
                 }
@@ -338,6 +387,8 @@ impl Job {
                             missing: *missing,
                             warnings: stream.warnings(),
                             settings_warnings: stream.settings_warnings(),
+                            label_names: run.label_names().to_vec(),
+                            label_set: label_set.take(),
                         };
                         let report = ImportReport::of(s, ended, told);
                         JobStep::Done(result(report.status, &report, || report.stopped_message()))

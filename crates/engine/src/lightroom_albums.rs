@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use lcc_catalog::{Album, AlbumId, Catalog, Filter, PhotoId, RuleSet};
+use lcc_catalog::{Album, AlbumId, Catalog, ColorLabel, Filter, PhotoId, RuleSet};
 use serde_json::Value;
 
 use crate::lightroom_catalog::{CatalogImport, Row, id_of, image_of, number, text};
@@ -59,6 +59,7 @@ pub(crate) struct Collection {
     pub system_only: bool,
     /// Its images, in Lightroom's custom order.
     pub images: Vec<i64>,
+    pub label: Option<ColorLabel>,
     /// A smart collection's rules, as Lightroom writes them.
     rules: Option<String>,
     /// A saved print's layout, as Lightroom writes it.
@@ -99,6 +100,7 @@ impl Collections {
                 .collect()
         };
         let (rules, layouts) = (content("ag.library.smart_collection"), content("com.adobe.ag.print"));
+        let labels: HashMap<i64, ColorLabel> = data.collection_labels.iter().map(|l| (l.collection, l.label)).collect();
         let mut first: HashMap<i64, &Row> = HashMap::new();
         for r in &data.collections {
             let (id, name, kind) = (number(r, "id_local"), text(r, "name"), CollectionKind::of(r));
@@ -121,6 +123,7 @@ impl Collections {
                 kind,
                 system_only: number(r, "systemOnly") != 0,
                 images: Vec::new(),
+                label: labels.get(&id).copied(),
                 rules: rules.get(&id).map(|c| (*c).into()),
                 layout: layouts.get(&id).map(|c| (*c).into()),
             });
@@ -290,18 +293,33 @@ fn leads_to(cat: &Catalog, queued: &HashMap<AlbumId, Vec<AlbumId>>, from: Vec<Al
     false
 }
 
-/// The smart albums an import is adding, each with the albums it tests: what the library doesn't know yet.
+/// The most conditions all the smart albums of one import may come to together: each is capped on its own
+/// ([`crate::lightroom_smart::MAX_CONDITIONS`]), and a catalog can hold any number of them.
+pub(crate) const MAX_IMPORT_CONDITIONS: usize = 100_000;
+
+/// The smart albums an import is adding: what each tests, which the library doesn't know yet, and how many conditions
+/// they come to together.
 #[derive(Default)]
-pub(crate) struct NewSmartAlbums(HashMap<AlbumId, Vec<AlbumId>>);
+pub(crate) struct NewSmartAlbums {
+    tested: HashMap<AlbumId, Vec<AlbumId>>,
+    conditions: usize,
+}
 
 impl NewSmartAlbums {
-    /// The filter of the new smart album `id` with `rules`, unless they would make it include itself.
+    /// The filter of the new smart album `id` with `rules`, unless they would make it include itself or take the
+    /// import past its conditions.
     pub fn filter(&mut self, cat: &Catalog, id: AlbumId, rules: RuleSet) -> Result<Box<Filter>, String> {
         let tested = rules.albums_tested();
-        if leads_to(cat, &self.0, tested.clone(), id) {
+        if leads_to(cat, &self.tested, tested.clone(), id) {
             return Err("its rules would make it include itself through the albums they test".into());
         }
-        self.0.insert(id, tested);
+        let more = rules.rules.iter().map(crate::lightroom_smart::conditions).fold(0, usize::saturating_add);
+        let conditions = self.conditions.saturating_add(more);
+        if conditions > MAX_IMPORT_CONDITIONS {
+            return Err(format!("the catalog's smart collections come to more than {MAX_IMPORT_CONDITIONS} conditions together"));
+        }
+        self.conditions = conditions;
+        self.tested.insert(id, tested);
         Ok(Box::new(Filter { rule_set: Some(rules), ..Default::default() }))
     }
 }

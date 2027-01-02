@@ -12,7 +12,7 @@
 
 use std::collections::HashSet;
 
-use lcc_catalog::imports::{Cursor, FailKind, ImportBegin, ImportId, ImportKind, ImportStatus, SourceStamp};
+use lcc_catalog::imports::{Cursor, FailKind, ImportBegin, ImportId, ImportKind, ImportStatus, LabelColors, SourceStamp};
 
 use super::ending::Core;
 use super::{Counts, FileOutcome, Run, RunOptions, State};
@@ -69,6 +69,10 @@ pub struct BeginSource {
     pub update_existing: bool,
     /// When it begins (ISO 8601).
     pub started: String,
+    /// What the names of colour labels stand for, where the user said so.
+    pub labels: Option<LabelColors>,
+    /// The library's names of its five colour labels from then on (`None` for a colour: its English name).
+    pub label_names: Option<[Option<String>; 5]>,
 }
 
 /// The source of the import that is continued, as it is now.
@@ -164,6 +168,8 @@ impl Session {
             cancel: false,
             replans: 0,
             end: None,
+            names_to_set: None,
+            label_names: Vec::new(),
             file: FileOutcome::NotAttempted,
             chunk_rows: super::CHUNK_ROWS,
             pack: PackLimits::default(),
@@ -180,9 +186,17 @@ impl Session {
             return Err(BeginRefusal::Unfinished(blocking));
         }
         let id = ImportId::random().map_err(|_| BeginRefusal::Cannot(Cannot::NoId))?;
-        let begin =
-            ImportBegin { source: source.source, source_stamp: source.stamp, update_existing: source.update_existing, started: source.started };
-        self.new_run(id, Some(begin), source.update_existing, Cursor::Masters { after: None }, State::Plan, options).map_err(BeginRefusal::Cannot)
+        let begin = ImportBegin {
+            source: source.source,
+            source_stamp: source.stamp,
+            update_existing: source.update_existing,
+            started: source.started,
+            labels: source.labels,
+        };
+        let run = self.new_run(id, Some(begin), source.update_existing, Cursor::Masters { after: None }, State::Plan, options);
+        let mut run = run.map_err(BeginRefusal::Cannot)?;
+        run.names_to_set = source.label_names;
+        Ok(run)
     }
 
     /// Continue an import that is not over, from its stored cursor. The run begins with a logged `ImportStatus(Running)`, a

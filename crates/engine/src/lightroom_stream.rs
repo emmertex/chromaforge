@@ -35,15 +35,16 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use lcc_catalog::imports::{AlbumRow, ChunkNo, ChunkRows, Cursor, ExceptionKind, ExceptionLine, FailKind, ImportId, PhotoRow};
+use lcc_catalog::imports::{AlbumRow, ChunkNo, ChunkRows, Cursor, ExceptionKind, ExceptionLine, FailKind, ImportId, LabelColors, PhotoRow};
 use lcc_catalog::record::{is_unchanged, updated};
-use lcc_catalog::{AlbumId, Catalog, MediaKind, Photo, PhotoId, StackId};
+use lcc_catalog::{AlbumId, Catalog, ColorLabel, MediaKind, Photo, PhotoId, StackId};
 use rayon::prelude::*;
 
 use crate::import::{ImportDefaults, ImportWarning, NewPhotoLook};
-use crate::import_run::{Ask, Count, Planned, Planner, Record, Supply, Unit, UnitSource};
+use crate::import_run::{Ask, Count, Planned, Planner, Record, Supply, Unit, UnitSource, takes_label_names};
 use crate::lightroom_albums::{Collections, Stacks, stacks_of, unkeyed_members_line, unkeyed_stacks_line};
-use crate::lightroom_catalog::{CatalogImport, CatalogPhoto, ImportIndex, Original, SkipReason, identity, key, number, source_path};
+use crate::lightroom_catalog::{CatalogImport, CatalogPhoto, ImportIndex, Original, SkipReason, identity, key, number, source_path, text};
+use crate::lightroom_import::labels::{self, NameCount};
 use crate::lightroom_map::{CaptureOneTally, MapContext, MapNote, Mapped, StartFrom, keep_unsettable_capture_time, map_photo, start_photo};
 
 /// The program's name in the lines of the report.
@@ -130,6 +131,12 @@ pub(crate) struct LightroomStream {
     /// By the image's id: its saved settings that could not all be read (an image that is asked for again says it again).
     settings_warnings: Mutex<BTreeMap<i64, ImportWarning>>,
     passed: Passed,
+    /// The names of colour labels that an empty library takes on with its first photo.
+    label_names: Vec<(ColorLabel, String)>,
+    /// The names of colour labels of the images that are imported.
+    found_labels: Vec<NameCount>,
+    /// What they stand for, where the user said so.
+    label_colors: Option<LabelColors>,
 }
 
 /// The catalog is let go of on a thread of its own: freeing the records of 680,000 photos takes three seconds, and the stream
@@ -227,7 +234,18 @@ impl LightroomStream {
             .chain(book.list.iter().flat_map(|c| c.images.iter().copied().chain(c.print_images())))
             .chain(stacks.by_id.values().flatten().map(|m| m.image))
             .collect();
+        // (those of the images that are left out say nothing about the library's)
+        let imported = masters.values().chain(copies.values()).filter_map(|i| match i {
+            Image::Photo(at) => data.photos.get(*at),
+            Image::LeftOut(_) => None,
+        });
+        let found_labels = labels::count(imported.map(|p| text(&p.image, "colorLabels")));
+        let label_names = lcc_catalog::names_to_adopt(found_labels.iter().map(|f| (f.name.as_str(), f.photos)));
+        let label_names = label_names.into_iter().map(|(l, n)| (l, n.to_string())).collect();
         Ok(LightroomStream {
+            label_names,
+            found_labels,
+            label_colors: None,
             masters,
             copies,
             named,
@@ -246,6 +264,17 @@ impl LightroomStream {
     /// The catalog's path.
     pub fn source(&self) -> &str {
         &self.data.source
+    }
+
+    /// The names of colour labels in it, the most used first.
+    pub fn found_labels(&self) -> &[NameCount] {
+        &self.found_labels
+    }
+
+    /// What was settled about them for this import, when something was: the library takes on no names by itself then.
+    pub fn settle_labels(&mut self, colors: LabelColors) {
+        self.label_names = Vec::new();
+        self.label_colors = Some(colors);
     }
 
     /// Leave the stream with nothing, for its end.
@@ -299,6 +328,11 @@ impl LightroomStream {
         self.data.warnings.iter().cloned().chain(unkeyed_members_line(self.book.unkeyed_members)).chain(unkeyed_stacks_line(stacks)).collect()
     }
 
+    /// Something else to say of the import as a whole.
+    pub fn add_warnings(&mut self, lines: Vec<String>) {
+        self.data.warnings.extend(lines);
+    }
+
     /// The lookups for the import of `ask`, with the library as it is now.
     fn lookups(&mut self, ask: &Ask<'_>, ids: &Planner<'_>) {
         let lookups = match &mut self.lookups {
@@ -311,7 +345,22 @@ impl LightroomStream {
     /// The units of the photo phase `copies` (or of the masters) after the image `after`.
     fn photos(&mut self, ask: &Ask<'_>, ids: &mut Planner<'_>, copies: bool, after: Option<i64>) -> Supply {
         self.lookups(ask, ids);
-        let Self { data, masters, copies: copies_of, named, index, look, now, lookups: Some(lookups), settings_warnings, passed, .. } = self else {
+        let Self {
+            data,
+            masters,
+            copies: copies_of,
+            named,
+            index,
+            look,
+            now,
+            lookups: Some(lookups),
+            settings_warnings,
+            passed,
+            label_names,
+            label_colors,
+            ..
+        } = self
+        else {
             return Supply::Failed(FailKind::Internal);
         };
         let cursor_at = |after| if copies { Cursor::Copies { after } } else { Cursor::Masters { after } };
@@ -338,7 +387,17 @@ impl LightroomStream {
                     if live.as_ref().is_some_and(|p| !seen.insert(p.id)) {
                         break;
                     }
-                    let one = One { ask, src, identity, after, look, now, named: named.contains(&source_id), settings_warnings };
+                    let one = One {
+                        ask,
+                        src,
+                        identity,
+                        after,
+                        look,
+                        now,
+                        named: named.contains(&source_id),
+                        settings_warnings,
+                        label_colors: label_colors.as_ref(),
+                    };
                     match live {
                         Some(live) => Piece::There(one, live),
                         None => one.new_photo(ids, lookups),
@@ -357,9 +416,20 @@ impl LightroomStream {
         passed.images.fetch_add(pieces.len(), Ordering::Relaxed);
         passed.at = Some((copies, at));
         let (catalog, lookups) = (ids.catalog(), &*lookups);
+        // (what the import set is not set again in a library that was emptied since)
+        let adds = || catalog.import(ask.import).is_some_and(|rec| rec.chunks.values().any(|c| c.photos.iter().any(|p| p.added)));
+        let names = !label_names.is_empty() && takes_label_names(catalog) && !adds();
         let units: Result<Vec<Option<Unit>>, FailKind> = on_threads(|| pieces.into_par_iter().map(|p| p.unit(catalog, lookups)).collect());
         match units {
-            Ok(units) => Supply::Ready(Planned { units: units.into_iter().flatten().collect(), cursor: cursor_at(at), done, exempt: false }),
+            Ok(units) => {
+                let mut units: Vec<Unit> = units.into_iter().flatten().collect();
+                // (a record that is to be left out would take them with it)
+                let comes = |u: &&mut Unit| !ask.skipped.iter().any(|s| s.phase == ask.cursor.phase() && s.source_id == u.source_id);
+                if names && let Some(first) = units.iter_mut().filter(comes).find_map(names_of_new) {
+                    first.clone_from(label_names);
+                }
+                Supply::Ready(Planned { units, cursor: cursor_at(at), done, exempt: false })
+            }
             Err(kind) => Supply::Failed(kind),
         }
     }
@@ -374,6 +444,14 @@ impl UnitSource for LightroomStream {
             Cursor::Stacks { after } => self.stacks(ask, ids, after),
             _ => Supply::Failed(FailKind::Internal),
         }
+    }
+}
+
+/// The label names to set with the photo that a unit adds.
+fn names_of_new(unit: &mut Unit) -> Option<&mut Vec<(ColorLabel, String)>> {
+    match &mut unit.record {
+        Record::AddPhoto { label_names, .. } => Some(label_names),
+        _ => None,
     }
 }
 
@@ -416,6 +494,7 @@ struct One<'a> {
     /// Something looks it up by its id.
     named: bool,
     settings_warnings: &'a Mutex<BTreeMap<i64, ImportWarning>>,
+    label_colors: Option<&'a LabelColors>,
 }
 
 /// An image whose photo is known (and has its id, if it is new), and which is still to be mapped.
@@ -443,7 +522,16 @@ impl Piece<'_> {
 
 impl<'a> One<'a> {
     fn map(&self, catalog: &Catalog, from: StartFrom<'_>) -> Mapped {
-        let ctx = MapContext { catalog, look: self.look.borrow(), now: self.now, update_existing: self.ask.update_existing, capture_one: false };
+        let ctx = MapContext {
+            catalog,
+            look: self.look.borrow(),
+            now: self.now,
+            update_existing: self.ask.update_existing,
+            capture_one: false,
+            develop_read: false,
+            synced: false,
+            labels: self.label_colors,
+        };
         let started = start_photo(&ctx, self.src, from);
         // (nothing of a Lightroom image is tallied there)
         map_photo(&ctx, self.src, started, &mut CaptureOneTally::default())
@@ -471,7 +559,7 @@ impl<'a> One<'a> {
     fn added(self, catalog: &Catalog, from: StartFrom<'_>) -> Unit {
         let mapped = self.map(catalog, from);
         let (lines, counts) = self.report(&mapped, None);
-        let record = Record::AddPhoto { identity: self.identity, photo: Box::new(mapped.photo) };
+        let record = Record::AddPhoto { identity: self.identity, photo: Box::new(mapped.photo), label_names: Vec::new() };
         Unit { source_id: self.src.source_id, name: name_of(self.src), record, lines, counts, after: self.after }
     }
 
@@ -906,6 +994,7 @@ mod tests {
                     source_stamp: SourceStamp { len: 1, head: Packed(vec![1]), wal: None },
                     update_existing: false,
                     started: "2026-01-01T00:00:00".into(),
+                    labels: None,
                 }),
                 kind: ImportKind::Import,
                 cursor: Cursor::Masters { after: None },

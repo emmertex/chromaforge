@@ -7,8 +7,11 @@
 //! 2. another import is not finished (`unfinished`), unless the call says what to do and it can be done;
 //! 3. an import is to be taken back (`discard`), with the counts, which only the unconfirmed call works out;
 //! 4. the catalog has changed since the import that is continued began (`sourceChanged`);
-//! 5. the import updates photos, or may not fit (`import`): after the catalog has been read, which says how large it is. Not
-//!    asked for a Continue, which was answered when the import began.
+//! 5. photos have colour labels by names that mean nothing here (`labels`), only if the call says `reviewLabels`;
+//! 6. the import updates photos, or may not fit (`import`).
+//!
+//! The last two come after the catalog has been read, which says what its names are and how large it is. They are not asked for a
+//! Continue: they were answered when the import began.
 //!
 //! **The catalog is read whole and checked before the import begins** ([`super::job::Preparation::run`]), so one that cannot be read, or
 //! whose records contradict each other, is an ordinary error of the command: there is no import then, and with `startOver`
@@ -227,6 +230,17 @@ pub(super) fn update_existing_differs(import: ImportId, stored: bool, asked: boo
         format!(
             "import {import} began with `updateExisting`: {stored} and goes on as it began, so {asked} can't be given. Leave it out to \
              continue, or use `onInterrupted`: \"startOver\" to begin again"
+        ),
+    )
+}
+
+pub(super) fn labels_settled(import: ImportId) -> EngineError {
+    bad(
+        IMPORT,
+        format!(
+            "what the names of color labels stand for was settled when import {import} began, and it goes on so. Leave {} out to continue, \
+             or use `onInterrupted`: \"startOver\" to begin again",
+            super::LABEL_ANSWERS.map(|key| format!("`{key}`")).join(", ")
         ),
     )
 }

@@ -11,7 +11,7 @@ Off-UI-thread work >a moment registers in **one** place: `lcc_engine::activity` 
   - **Classic**: replaces module-bar identity plate (`activity:plate`). 1 task: name, bar, `activity:cancel:<id>`; multiple: `"N operations in progress…"` + thin `activity:bar:<id>` (no `✕`, batches = 1 row). Click or `view.activityList {open?}` opens `activity:list` (`activity:row:<id>`). Hidden if module bar or Identity Plate Status/Activity is off.
   - **Compact** (`view.compactLayout`): same module bar; keeps `Tokens::radius`; list stays open across Classic↔Compact toggle.
   - **Modern**: floating card under Library/Develop switch, 3 rows + `activity:more` (`+N more`).
-  - **Full-screen preview (`F`)**: top-right card (`activity:fullscreen`, `activity:fullscreen:bar:<id>`), suppressed during slideshow.
+  - **Full-screen preview (`F`)**: nothing; the photo is alone on screen.
 
 ## Adding a task
 

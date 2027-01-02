@@ -314,7 +314,7 @@ impl Session {
     ///
     /// and with this added: `applied` is set the moment the catalog has taken the op, before any cache is
     /// refreshed, so that whatever fails after that is told from a refusal; and undo is cleared when the op touches photos,
-    /// albums or stacks that were there (an older undo step would put back a state without what the chunk did to them: undoing
+    /// albums, stacks or folder labels that were there (an older undo step would put back a state without what the chunk did to them: undoing
     /// an older `SetAlbumPhotos` would drop the members the import appended), or an undo step is at odds with what it adds
     /// ([`at_odds`]); redo is drained, as `commit` does.
     pub(crate) fn commit_unrecorded_chunk(&mut self, op: Op, applied: &mut bool) -> Result<()> {

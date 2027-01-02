@@ -229,9 +229,23 @@ pub(crate) fn stop_for_reopen(app: &mut LccApp) -> bool {
     true
 }
 
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn busy(_: &LccApp) -> Result<(), String> {
+    unsupported_wasm().map(|_| ())
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn busy(app: &LccApp) -> Result<(), String> {
-    if app.lightroom.is_some() || app.tasks.is_running(crate::lightroom_publish::LABEL) {
+    if app.lightroom.is_some() {
+        return Err("a Lightroom catalog task is already running".into());
+    }
+    busy_besides_import(app)
+}
+
+/// Whether anything but a Lightroom import keeps one from starting.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn busy_besides_import(app: &LccApp) -> Result<(), String> {
+    if app.tasks.is_running(crate::lightroom_publish::LABEL) {
         return Err("a Lightroom catalog task is already running".into());
     }
     if app.import.is_some() || app.scan.is_some() {
@@ -338,6 +352,12 @@ pub(crate) fn terminal(app: &mut LccApp, ctx: &egui::Context, task: &LightroomTa
     if matches!(kind, Kind::Import) && value.get("cancelled") != Some(&Value::Bool(true)) {
         app.lightroom_result = Some(result_dialog(&value, &message, task.capture_one));
         show_result(app);
+    }
+    // a caller that waits gets a failure as one, as from the command without a window (one already typed is kept)
+    if app.lightroom_error.is_none() {
+        let cancelled =
+            || (value.get("cancelled") == Some(&Value::Bool(true))).then(|| CommandError::new("cancelled", lcc_engine::ErrorKind::Cancelled));
+        app.lightroom_error = value.get("error").and_then(Value::as_str).map(|e| CommandError::from(e.to_string())).or_else(cancelled);
     }
     app.lightroom_last = Some(value);
     app.lightroom = None;
@@ -463,6 +483,10 @@ fn result_dialog(value: &Value, summary: &str, capture_one: bool) -> crate::stat
             skipped = skipped
         ));
     }
+    let kept = report["preservedExistingEdits"].as_u64().unwrap_or(0);
+    if kept > 0 {
+        details.push(crate::i18n::tr_format!("{count} photos kept what this library already had where the catalog says otherwise.", count = kept));
+    }
     if let Some(warning) = value.get("indexWarning").and_then(Value::as_str) {
         details.push(warning.to_string());
     }
@@ -497,10 +521,10 @@ fn start_inspect(app: &mut LccApp, path: PathBuf, ctx: &egui::Context) -> Result
 
 /// An import in one step (Capture One, or a library that is not in a folder).
 #[cfg(not(target_arch = "wasm32"))]
-fn start_import(app: &mut LccApp, path: PathBuf, update_existing: bool, ctx: &egui::Context) -> Result<Value, CommandError> {
+fn start_import(app: &mut LccApp, path: PathBuf, update_existing: bool, later: bool, ctx: &egui::Context) -> Result<Value, CommandError> {
     busy(app)?;
 
-    let job = lcc_engine::lightroom_job::LightroomJob::new(&mut app.session, path.clone(), update_existing)?.read_originals_later(true);
+    let job = lcc_engine::lightroom_job::LightroomJob::new(&mut app.session, path.clone(), update_existing)?.read_originals_later(later);
     let cancel = Arc::new(AtomicBool::new(false));
     let progress = job.progress();
     let (tx, rx) = mpsc::channel();
@@ -526,6 +550,10 @@ pub fn command(app: &mut LccApp, id: &str, p: &Value, ctx: &egui::Context) -> Re
         let flag = |key| p.get(key).and_then(Value::as_bool).unwrap_or(false);
         let path = p.get("path").and_then(Value::as_str).map(PathBuf::from);
         let (wait, names) = (flag("wait"), path.is_some() || matches!(id, START_OVER | FORGET));
+        // (`wait` alone doesn't ask for the status: a misspelled `path` beside it must not read as a finished import)
+        if !names && !(flag("status") || flag("cancel")) {
+            return Err("missing `path`".into());
+        }
         if flag("status") || !names {
             if flag("cancel")
                 && let Some(task) = app.lightroom.as_mut()
@@ -542,7 +570,12 @@ pub fn command(app: &mut LccApp, id: &str, p: &Value, ctx: &egui::Context) -> Re
             (FORGET, _) => return streamed::forget(app, p),
             ("library.inspectLightroom", Some(path)) => start_inspect(app, path, ctx)?,
             (_, Some(path)) => match route(&app.session, p)? {
-                (request, Route::OneStep) => start_import(app, path, request.update_existing.unwrap_or(false), ctx)?,
+                // (the app reads a Lightroom catalog's originals afterwards unless the call says otherwise; the job
+                // reads a Capture One catalog's with the import whatever it says)
+                (request, Route::OneStep) => {
+                    let later = p.get("readOriginalsLater").and_then(Value::as_bool).unwrap_or(true);
+                    start_import(app, path, request.update_existing.unwrap_or(false), later, ctx)?
+                }
                 (request, Route::Streamed) => streamed::start_import(app, request, p, wait, ctx)?,
             },
             (_, None) => return Err("missing `path`".into()),
@@ -728,6 +761,28 @@ mod tests {
     }
 
     #[test]
+    fn an_import_prepared_for_another_library_is_not_committed() {
+        let dir = lcc_testkit::TempDir::new("c1-other-library");
+        std::fs::create_dir_all(&dir).unwrap();
+        let catalog = dir.join("Example.cocatalogdb");
+        std::fs::write(&catalog, include_bytes!("../../../docs/manual-site/scripts/fixtures/capture-one/Example.cocatalogdb")).unwrap();
+        let mut h = demo();
+        let mut job = lcc_engine::lightroom_job::LightroomJob::new(&mut h.app.session, catalog, false).unwrap();
+        let prepared = job.prepare(&Arc::new(AtomicBool::new(false))).unwrap();
+        assert!(prepared.photo_count() > 0);
+        // another library is opened while the catalog is being read
+        h.app.session = lcc_engine::Session::with_demo();
+        let photos = h.app.session.catalog.len();
+        let (task, tx, _, _) = fake_import(&h);
+        h.app.lightroom = Some(task);
+        tx.send(Message::Prepared(Ok(Box::new(prepared)))).unwrap();
+        h.step();
+        assert_eq!(h.app.session.catalog.len(), photos, "nothing was added to the library that is open now");
+        let last = h.app.lightroom_last.clone().unwrap_or_default();
+        assert!(last["error"].as_str().is_some_and(|e| e.contains("different open catalog")), "{last}");
+    }
+
+    #[test]
     fn lightroom_row_cancels_the_read_not_the_commit_and_cancel_is_the_flag_not_the_words() {
         let mut h = demo();
         let (task, tx, cancel, progress) = fake_import(&h);
@@ -779,6 +834,56 @@ mod tests {
             let last = h.app.lightroom_last.clone().unwrap_or_default();
             assert!(last.get("cancelled").is_none() && last["error"].as_str().is_some_and(|e| e.contains("cancelled")), "{last}");
         }
+    }
+
+    #[test]
+    fn a_call_without_a_path_is_refused_unless_it_asks_for_the_status() {
+        let mut h = demo();
+        let ctx = h.view.ctx.clone();
+        for id in ["library.importLightroom", "library.inspectLightroom"] {
+            for p in [json!({}), json!({"paht": "fixture.lrcat"}), json!({"updateExisting": true})] {
+                let refused = command(&mut h.app, id, &p, &ctx);
+                assert!(refused.as_ref().is_err_and(|e| e.to_string().contains("missing `path`")), "{id} {p}: {refused:?}");
+            }
+        }
+        let refused = command(&mut h.app, "library.importLightroom", &json!({"paht": "fixture.lrcat", "wait": true}), &ctx);
+        assert!(refused.is_err(), "{refused:?}");
+        for p in [json!({"status": true}), json!({"cancel": true}), json!({"status": true, "wait": true})] {
+            assert_eq!(command(&mut h.app, "library.importLightroom", &p, &ctx).unwrap(), Value::Null, "{p}");
+        }
+    }
+
+    fn app_forget_error(h: &mut crate::headless::Headless) {
+        h.app.lightroom_error = None;
+    }
+
+    #[test]
+    fn a_waited_for_import_that_fails_is_an_error() {
+        let mut h = demo();
+        let ctx = h.view.ctx.clone();
+        let (task, tx, _, _) = fake_import(&h);
+        h.app.lightroom = Some(task);
+        tx.send(Message::Prepared(Err("the catalog is damaged".into()))).unwrap();
+        let waited = wait_for(&mut h.app, &ctx, std::time::Duration::from_secs(20));
+        assert!(waited.as_ref().is_err_and(|e| e.to_string().contains("damaged")), "{waited:?}");
+        // a cancelled one keeps its kind
+        app_forget_error(&mut h);
+        let (task, tx, cancel, _) = fake_import(&h);
+        h.app.lightroom = Some(task);
+        cancel.store(true, Ordering::Relaxed);
+        tx.send(Message::Prepared(Err("stopped".into()))).unwrap();
+        let waited = wait_for(&mut h.app, &ctx, std::time::Duration::from_secs(20));
+        assert!(waited.as_ref().is_err_and(|e| e.kind == lcc_engine::ErrorKind::Cancelled), "{waited:?}");
+    }
+
+    #[test]
+    fn the_result_says_how_many_photos_kept_what_the_library_had() {
+        let details = |kept: u64| match result_dialog(&json!({"imported": 0, "preservedExistingEdits": kept}), "done", false) {
+            crate::state::Dialog::LightroomResult { details, .. } => details.join("\n"),
+            _ => String::new(),
+        };
+        assert!(details(3).contains("3 photos kept what this library already had"), "{}", details(3));
+        assert!(!details(0).contains("kept"), "{}", details(0));
     }
 
     #[test]
@@ -924,6 +1029,8 @@ mod tests {
     #[test]
     fn inspect_report_keeps_empty_catalog_shape() {
         let report = inspect_report(CatalogImport {
+            kind: Default::default(),
+            develop_read: false,
             source: "synthetic.lrcat".into(),
             photos: Vec::new(),
             collections: Vec::new(),
@@ -932,6 +1039,8 @@ mod tests {
             stacks: Vec::new(),
             warnings: vec!["warning".into()],
             skipped: Vec::new(),
+            folder_labels: Vec::new(),
+            collection_labels: Vec::new(),
             not_media: Vec::new(),
         });
         assert_eq!(report["photos"], 0);

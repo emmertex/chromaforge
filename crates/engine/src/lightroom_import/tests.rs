@@ -1,5 +1,7 @@
 //! The commands through [`Session::execute`], on real (synthetic) catalogs and libraries in folders.
 
+mod label_review;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 
@@ -12,7 +14,7 @@ use super::test_support::leave_unfinished;
 use super::{job, *};
 use crate::EngineError;
 use crate::import_question::{ImportQuestion, Question, StoppedHow, UnfinishedState};
-use crate::lightroom_fixture::{Field, Table, catalog, catalog_with, text};
+use crate::lightroom_fixture::{Field, Table, catalog, catalog_with, label_photos, text};
 
 struct Lib {
     root: lcc_testkit::TempDir,
@@ -531,7 +533,14 @@ fn how_far_it_is_counts_the_images_gone_past_also_when_it_goes_on() {
             let again = crate::import_run::ContinueSource { stamp: p.stamp, update_existing: false, confirmed_source_changed: false };
             l.s.continue_import(id, again, options).unwrap()
         } else {
-            let begin = crate::import_run::BeginSource { source, stamp: p.stamp, update_existing: false, started: p.started };
+            let begin = crate::import_run::BeginSource {
+                source,
+                stamp: p.stamp,
+                update_existing: false,
+                started: p.started,
+                labels: None,
+                label_names: None,
+            };
             l.s.begin_import(begin, options).unwrap()
         };
         run.set_chunk_rows(2);
@@ -1384,4 +1393,47 @@ fn an_unfinished_import_without_a_source_is_still_named() {
         failure: None,
     };
     assert!(blocking.text().contains("name can't be read"), "{}", blocking.text());
+}
+
+/// A record made from the catalog alone is named as a read file is, so reading its original later changes nothing and
+/// rules on the format match it.
+#[test]
+fn a_catalog_only_record_has_the_format_a_read_file_gets() {
+    let mut l = lib("format-names");
+    let lr = catalog_with(&l.root, "f", 3, |t| {
+        for (i, (file, ext, format)) in [("1.RAF", "RAF", "RAW"), ("2.jpg", "jpg", "JPG"), ("3.tif", "tif", "TIFF")].iter().enumerate() {
+            t[2].rows[i][3] = text(ext);
+            t[2].rows[i][5] = text(file);
+            t[3].rows[i][2] = text(format);
+        }
+    });
+    import(&mut l.s, &lr, json!({})).unwrap();
+    let mut got: Vec<(String, String, bool)> =
+        l.s.catalog.photos().map(|p| (p.file_name.clone(), p.format.clone(), p.kind == lcc_catalog::MediaKind::Raw)).collect();
+    got.sort();
+    assert_eq!(got, [("1.RAF".into(), "RAF".into(), true), ("2.jpg".into(), "JPEG".into(), false), ("3.tif".into(), "TIF".into(), false)]);
+}
+
+#[test]
+fn an_import_into_an_empty_library_reports_the_label_names_it_took_on_and_files_are_written_with_them() {
+    let mut l = lib("label-names");
+    let german = catalog_with(&l.root, "german", 3, |t| label_photos(t, &["Rot", "Lila"]));
+    let report = import(&mut l.s, &german, json!({})).unwrap();
+    let told = ["Rot", "Gelb", "Grün", "Blau", "Lila"];
+    let names: Vec<&str> = report["labelNames"].as_array().unwrap().iter().map(|n| n["name"].as_str().unwrap()).collect();
+    assert_eq!(names, told, "{report}");
+    assert_eq!(report["labelNames"][4]["label"], "purple");
+
+    // the original that is there, labelled afterwards
+    let id = l.s.catalog.photos().find(|p| name(p) == "1.ARW").unwrap().id;
+    l.s.execute("photo.label", &json!({"ids": [id.0], "label": "green"})).unwrap();
+    l.s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    l.s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    let sidecar = std::fs::read_to_string(l.root.join("originals-german/Photos/1.xmp")).unwrap();
+    assert!(sidecar.contains("Grün") && !sidecar.contains("Green"), "{sidecar}");
+
+    // another one changes no names, and says nothing about them
+    let french = catalog_with(&l.root, "french", 1, |t| label_photos(t, &["Rouge"]));
+    let report = import(&mut l.s, &french, json!({})).unwrap();
+    assert_eq!(report.get("labelNames"), None, "{report}");
 }

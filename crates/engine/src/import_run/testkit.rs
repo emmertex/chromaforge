@@ -320,7 +320,7 @@ impl Synth {
                     let mut p = base_photo(id, &m.path, file_name(&m.path));
                     p.rating = m.rating;
                     p.meta.title = m.title.clone();
-                    Record::AddPhoto { identity, photo: Box::new(p) }
+                    Record::AddPhoto { identity, photo: Box::new(p), label_names: Vec::new() }
                 }
             };
             let counts = if m.title.is_empty() {
@@ -367,7 +367,7 @@ impl Synth {
                     p.copy_of = Some(master);
                     p.copy_name = Some(name.clone());
                     p.rating = c.rating;
-                    Record::AddPhoto { identity, photo: Box::new(p) }
+                    Record::AddPhoto { identity, photo: Box::new(p), label_names: Vec::new() }
                 }
             };
             units.push(Unit { source_id: c.id, name, record, lines: vec![], counts: vec![], after });
@@ -532,7 +532,7 @@ pub fn canonical(cat: &Catalog) -> Value {
     let albums: BTreeMap<String, Value> = cat
         .albums()
         .map(|a| {
-            (album_path(cat, a), json!({"folder": a.folder, "photos": a.photos.iter().map(|p| key(cat, *p)).collect::<Vec<_>>(), "order": a.photo_order.iter().map(|p| key(cat, *p)).collect::<Vec<_>>()}))
+            (album_path(cat, a), json!({"folder": a.folder, "label": a.label, "photos": a.photos.iter().map(|p| key(cat, *p)).collect::<Vec<_>>(), "order": a.photo_order.iter().map(|p| key(cat, *p)).collect::<Vec<_>>()}))
         })
         .collect();
     let mut stacks: Vec<Value> = cat.stacks().map(|k| json!(k.photos.iter().map(|p| key(cat, *p)).collect::<Vec<_>>())).collect();
@@ -630,7 +630,7 @@ pub fn expected(src: &Src, before: &Before, update_existing: bool, left_out: &BT
         let was_there = |m: &i64| before.masters.get(m).is_some_and(|w| *w != Was::New);
         let mut list: Vec<String> = members.iter().filter(|m| was_there(m)).filter_map(|m| master_in(*m)).map(|m| format!("{}#", m.path)).collect();
         list.push("/user/mine.jpg#".into());
-        albums.insert(name.clone(), json!({"folder": false, "photos": list, "order": Vec::<String>::new()}));
+        albums.insert(name.clone(), json!({"folder": false, "label": null, "photos": list, "order": Vec::<String>::new()}));
     }
     for c in &src.colls {
         if left_out.contains(&('a', c.id)) {
@@ -638,9 +638,9 @@ pub fn expected(src: &Src, before: &Before, update_existing: bool, left_out: &BT
         }
         let path = path_of(c, left_out);
         let members: Vec<String> = c.members.iter().filter_map(|m| master_in(*m)).map(|m| format!("{}#", m.path)).collect();
-        let entry = albums
-            .entry(path)
-            .or_insert_with(|| json!({"folder": c.kind == CollKind::Set, "photos": Vec::<String>::new(), "order": Vec::<String>::new()}));
+        let entry = albums.entry(path).or_insert_with(
+            || json!({"folder": c.kind == CollKind::Set, "label": null, "photos": Vec::<String>::new(), "order": Vec::<String>::new()}),
+        );
         // (a set holds no photos: the catalog refuses them, and the collection is left out of the model's photos)
         if c.kind == CollKind::Collection
             && let Some(list) = entry.get_mut("photos").and_then(Value::as_array_mut)
@@ -690,7 +690,14 @@ pub fn stamp(len: u64) -> lcc_catalog::imports::SourceStamp {
 }
 
 pub fn begin_source(update_existing: bool) -> super::BeginSource {
-    super::BeginSource { source: "/lr/cat.lrcat".into(), stamp: stamp(1000), update_existing, started: "2026-12-22T10:00:00".into() }
+    super::BeginSource {
+        source: "/lr/cat.lrcat".into(),
+        stamp: stamp(1000),
+        update_existing,
+        started: "2026-12-22T10:00:00".into(),
+        labels: None,
+        label_names: None,
+    }
 }
 
 pub fn continue_source(update_existing: bool) -> super::ContinueSource {

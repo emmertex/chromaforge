@@ -933,10 +933,15 @@ impl ImportPlan {
         // the other catalog can share one path (nothing makes names unique), and each adds to the same one here
         let mut holds: HashMap<AlbumId, Vec<PhotoId>> = HashMap::new();
         let mut ordered: HashSet<AlbumId> = HashSet::new();
+        let mut labelled: HashSet<AlbumId> = HashSet::new();
         for (a, place) in placed {
             match place {
                 Place::Found(h) => {
                     let Some(h) = cat.album(h) else { continue };
+                    // its colour label comes along when this one has none
+                    if h.label.is_none() && !h.quick && a.label.is_some() && labelled.insert(h.id) {
+                        ops.push(Op::SetAlbumLabel { id: h.id, label: a.label });
+                    }
                     if !h.folder && !h.is_smart() && !a.is_smart() {
                         let so_far = holds.get(&h.id).unwrap_or(&h.photos);
                         let have: HashSet<PhotoId> = so_far.iter().copied().collect();
@@ -1125,6 +1130,28 @@ mod k3_tests {
         here.apply(op).unwrap();
         let held: Vec<String> = here.album(trip).unwrap().photos.iter().map(|p| here.photo(*p).unwrap().file_name.clone()).collect();
         assert_eq!(held, ["x.jpg", "a.jpg", "b.jpg", "c.jpg", "d.jpg"], "the second collection did not overwrite the first");
+    }
+
+    #[test]
+    fn a_collection_both_have_takes_the_other_s_label_only_when_it_has_none() {
+        for mine in [None, Some(crate::ColorLabel::Blue)] {
+            let mut here = Catalog::new();
+            let x = photo(&mut here, "/here/x.jpg");
+            let trip = album(&mut here, "Trip", &[x]);
+            here.apply(Op::SetAlbumLabel { id: trip, label: mine }).unwrap();
+            let mut other = Catalog::new();
+            let y = photo(&mut other, "/other/y.jpg");
+            for (name, label) in [("Trip", crate::ColorLabel::Red), ("Trip", crate::ColorLabel::Green), ("New", crate::ColorLabel::Yellow)] {
+                let id = album(&mut other, name, &[y]);
+                other.apply(Op::SetAlbumLabel { id, label: Some(label) }).unwrap();
+            }
+            let plan = plan_import(&here, &other);
+            let (op, _) = plan.ops_counted(&mut here, &other, ConflictRule::Keep);
+            here.apply(op).unwrap();
+            assert_eq!(here.album(trip).unwrap().label, mine.or(Some(crate::ColorLabel::Red)));
+            let new = here.albums().find(|a| a.name == "New").unwrap();
+            assert_eq!(new.label, Some(crate::ColorLabel::Yellow), "a new one brings its own");
+        }
     }
 
     /// #179: the Custom Order of the first of several collections that share a path is the one that is kept; the

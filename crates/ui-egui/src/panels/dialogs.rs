@@ -482,6 +482,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         Dialog::ConfirmRemoval { .. } => lcc_brand::msgid("Remove Masked Area"),
         Dialog::MovePhotos { .. } => lcc_brand::msgid("Move Photos"),
         Dialog::MoveFolder { .. } => lcc_brand::msgid("Move Folder"),
+        Dialog::LightroomCatalog { folder, catalog } if refused_capture_one(folder, catalog.as_deref()) => lcc_brand::msgid("Capture One Catalog"),
         Dialog::LightroomCatalog { .. } => lcc_brand::msgid("Lightroom Classic Catalog"),
         Dialog::LightroomDestination { catalog, .. } if crate::lightroom_import::is_capture_one(std::path::Path::new(catalog)) => {
             lcc_brand::msgid("Import Capture One Catalog")
@@ -1410,17 +1411,12 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                 }
                 Dialog::DenoiseModel { info, accepted } => crate::panels::denoise::model_dialog(app, ui, &t, info, accepted),
                 Dialog::FaceModel { info, accepted, .. } => crate::panels::faces::model_dialog(app, ui, &t, info, accepted),
-                Dialog::LightroomResult { summary, library, details, capture_one, .. } => {
+                Dialog::LightroomResult { summary, library, details, .. } => {
                     ui.label(summary.as_str());
                     ui.add_space(8.0);
                     if let Some(library) = library {
                         ui.label(crate::i18n::tr("Destination catalog"));
                         ui.add(egui::Label::new(library.as_str()).wrap().selectable(true));
-                        ui.label(crate::i18n::tr(if *capture_one {
-                            "Capture One catalogs import into the open catalog; no new catalog folder is created."
-                        } else {
-                            "Lightroom catalogs import into the open catalog; no new catalog folder is created."
-                        }));
                     } else {
                         ui.label(crate::i18n::tr("These photos are only in memory. Open a catalog on disk and import again to save them."));
                     }
@@ -2274,7 +2270,11 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     }
                 }
                 Dialog::LightroomCatalog { folder, catalog } => {
-                    ui.label(crate::i18n::tr("This is a Lightroom catalog, not a {app} catalog. Import it into a {app} catalog instead?"));
+                    ui.label(crate::i18n::tr(if refused_capture_one(folder, catalog.as_deref()) {
+                        "This is a Capture One catalog, not a {app} catalog. Import it into a {app} catalog instead?"
+                    } else {
+                        "This is a Lightroom catalog, not a {app} catalog. Import it into a {app} catalog instead?"
+                    }));
                     crate::dialog_frame::note(ui, egui::RichText::new(catalog.as_deref().unwrap_or(folder.as_str())).color(t.text_dim));
                     // (the import then asks where the catalog goes, unless Settings says to merge, #2672)
                     let asks = app.ui.settings.lightroom_import == crate::state::LightroomImport::Ask
@@ -2668,6 +2668,9 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     Dialog::StopWaiting { .. } => "Stop Waiting",
                     Dialog::VignettingCreateAnyway { .. } => "Create Anyway",
                     Dialog::VignettingReplace { .. } => "Replace",
+                    Dialog::LightroomCatalog { folder, catalog } if refused_capture_one(folder, catalog.as_deref()) => {
+                        "Import Lightroom or Capture One Catalog…"
+                    }
                     Dialog::LightroomCatalog { .. } => "Import Lightroom Catalog…",
                     d @ Dialog::LightroomDestination { .. } => crate::lightroom_destination::ok_label(d),
                     Dialog::SynchronizeFolder { .. } if informational => "Close",
@@ -2885,6 +2888,8 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     }
     if confirm {
         match confirm_dialog(app, &dlg) {
+            // (the label names of a Lightroom catalog: a label set that is there already, say)
+            Err(e) if crate::lightroom_review::keeps_open_on_error(app, &dlg) => app.toast_error(ctx, e),
             // a job that fails after the yes says why (the question itself is answered)
             Err(e)
                 if matches!(
@@ -4187,7 +4192,7 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
         }
         // the catalog found: no file dialog; none: File ▸ Import Lightroom or Capture One Catalog… asks for it
         Dialog::LightroomCatalog { catalog, .. } => {
-            app.run("file.importLightroom", catalog.as_ref().map_or_else(|| json!({}), |c| json!({"path": c})))
+            app.run("file.importLightroom", catalog.as_ref().map_or_else(|| json!({}), |c| json!({"path": c, "reviewLabels": true})))
         }
         d @ Dialog::LightroomDestination { .. } => crate::lightroom_destination::confirm(app, d),
         Dialog::SaveEffect { name, group, fields, amount, brush } => {
@@ -6632,6 +6637,11 @@ pub(crate) fn job_refusal_lines(refusal: &lcc_engine::refusal::Refusal) -> Vec<S
         lines.push(crate::i18n::tr_format!("To allow more, set {var} to a number of gigabytes before starting the app.", var = var));
     }
     lines
+}
+
+/// Whether what Open Catalog refused ([`Dialog::LightroomCatalog`]) is Capture One's rather than Lightroom's.
+fn refused_capture_one(folder: &str, catalog: Option<&str>) -> bool {
+    lcc_engine::lightroom_folder::is_capture_one_refusal(std::path::Path::new(folder), catalog.map(std::path::Path::new))
 }
 
 fn job_refusal_body(ui: &mut egui::Ui, refusal: &lcc_engine::refusal::Refusal) {

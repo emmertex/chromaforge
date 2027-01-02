@@ -6,7 +6,8 @@
 //! - **the ops**, unit by unit (kept apart so that the search for a rejected record can apply a prefix of them);
 //! - **the rows** of the chunk, with `fp` taken from the record each row stands for;
 //! - **the before-images**: the live record of each photo that is replaced *for the first time* by this import, in groups
-//!   ([`pack_groups_with`]), and the members appended to albums that were there;
+//!   ([`pack_groups_with`]), the members appended to albums that were there, and
+//!   the labels that were where it sets one;
 //! - **the exceptions**: every unit's lines, and its counts folded into counters under the caps of the journal.
 //!
 //! A unit is **stale** when the record it was planned from is not the live one any more (`Arc::ptr_eq`): it is not applied as
@@ -24,14 +25,15 @@ use std::sync::Arc;
 
 use lcc_catalog::imports::{
     BeforeChunk, BeforeGroup, COUNTER_EXAMPLE_BYTES_MAX, COUNTER_EXAMPLES_MAX, COUNTER_KEYS_MAX, ChunkRows, ExceptionChunk, ExceptionCounter,
-    ExceptionKind, GROUP_MAX, ImportRecord, PhotoRow,
+    ExceptionKind, GROUP_MAX, ImportRecord, LabelMark, PhotoRow,
 };
 use lcc_catalog::record::{fp, fp_when_added};
-use lcc_catalog::{AlbumId, Catalog, Op, Photo, PhotoId};
+use lcc_catalog::{AlbumId, Catalog, ColorLabel, Op, Photo, PhotoId};
 
 use super::plan::{Ticker, changed_since, newest_fps};
 use super::unit::{Record, Unit};
 use crate::before_group::{GroupError, PackLimits, pack_group_with, pack_groups_with};
+use crate::lightroom_labels::wanted as wanted_label;
 
 /// Why the units could not be bound as they are.
 #[derive(Debug, PartialEq)]
@@ -57,17 +59,59 @@ pub(super) struct Ops {
     pub per_unit: Vec<Vec<Op>>,
     /// The members each `Append` unit actually appended, by unit (index into the units), for the before-images.
     pub appended: Vec<(usize, AlbumId, Vec<PhotoId>)>,
+    /// The labels set, with what was there.
+    pub labels: Vec<LabelMark>,
     pub notes: Notes,
+}
+
+/// Whether an import may give the library names of colour labels: it has no photo yet (recently deleted ones and those of a
+/// folder that was only browsed count) and no such name of its own.
+pub(crate) fn takes_label_names(cat: &Catalog) -> bool {
+    cat.photos().next().is_none() && ColorLabel::ALL.into_iter().all(|l| cat.custom_label_name(l).is_none())
+}
+
+/// The names of colour labels that the import `rec` has set.
+pub(crate) fn label_names_set(rec: &ImportRecord) -> Vec<(ColorLabel, String)> {
+    let marks = rec.before.values().flat_map(|b| &b.labels);
+    marks
+        .filter_map(|m| match m {
+            LabelMark::Name { label, set, .. } => Some((*label, set.clone().unwrap_or_else(|| format!("{label:?}")))),
+            LabelMark::Folder { .. } | LabelMark::Album { .. } => None,
+        })
+        .collect()
+}
+
+/// The ops that give the library these `names` of its five colour labels; each that changes one is noted in `ops`.
+pub(super) fn name_labels(cat: &Catalog, names: &[Option<String>; 5], ops: &mut Ops) -> Vec<Op> {
+    let mut out = Vec::new();
+    for (label, set) in ColorLabel::ALL.into_iter().zip(names) {
+        let before = cat.custom_label_name(label).map(str::to_string);
+        if before != *set {
+            ops.labels.push(LabelMark::Name { label, before, set: set.clone() });
+            out.push(Op::SetLabelName { label, name: set.clone() });
+        }
+    }
+    out
 }
 
 /// The ops of `units` against the live catalog `cat`.
 pub(super) fn unit_ops(cat: &Catalog, units: &[Unit]) -> Result<Ops, Unfit> {
     // the member lists as they stand after the earlier units of this chunk: an album made earlier in it, or appended twice
     let mut lists: BTreeMap<AlbumId, Vec<PhotoId>> = BTreeMap::new();
-    let mut out = Ops { per_unit: Vec::with_capacity(units.len()), appended: Vec::new(), notes: Notes::default() };
+    let mut out = Ops { per_unit: Vec::with_capacity(units.len()), appended: Vec::new(), labels: Vec::new(), notes: Notes::default() };
     for (n, unit) in units.iter().enumerate() {
         let ops = match &unit.record {
-            Record::AddPhoto { photo, .. } => vec![Op::AddPhoto { photo: photo.clone() }],
+            Record::AddPhoto { photo, label_names, .. } => {
+                let mut ops = Vec::new();
+                if !label_names.is_empty() && takes_label_names(cat) {
+                    for (label, name) in label_names {
+                        out.labels.push(LabelMark::Name { label: *label, before: None, set: Some(name.clone()) });
+                        ops.push(Op::SetLabelName { label: *label, name: Some(name.clone()) });
+                    }
+                }
+                ops.push(Op::AddPhoto { photo: photo.clone() });
+                ops
+            }
             Record::ReplacePhoto { merged, live, .. } => {
                 if !cat.photo(live.id).is_some_and(|now| Arc::ptr_eq(now, live)) {
                     return Err(Unfit::Stale);
@@ -114,6 +158,22 @@ pub(super) fn unit_ops(cat: &Catalog, units: &[Unit]) -> Result<Ops, Unfit> {
                 }
                 vec![Op::SetAlbumPhotos { id: *album, photos: list }]
             }
+            Record::FolderLabel { folder, label, replace } => {
+                let before = cat.folder_color_label(folder);
+                if wanted_label(before, *label, *replace) {
+                    out.labels.push(LabelMark::Folder { folder: folder.clone(), before, set: *label });
+                    vec![cat.folder_label_op(folder, Some(*label))]
+                } else {
+                    Vec::new()
+                }
+            }
+            Record::AlbumLabel { album, label, replace } => match cat.album(*album) {
+                Some(a) if wanted_label(a.label, *label, *replace) => {
+                    out.labels.push(LabelMark::Album { album: *album, before: a.label, set: *label });
+                    vec![Op::SetAlbumLabel { id: *album, label: Some(*label) }]
+                }
+                _ => Vec::new(),
+            },
         };
         out.per_unit.push(ops);
     }
@@ -178,7 +238,7 @@ pub(super) fn rows_of(units: &[Unit], changed: &HashMap<PhotoId, u64>) -> Result
     let mut rows = ChunkRows::default();
     for u in units {
         match &u.record {
-            Record::AddPhoto { identity, photo } => {
+            Record::AddPhoto { identity, photo, .. } => {
                 let fp = fp_when_added(photo).map_err(|e| Unfit::Internal(e.to_string()))?;
                 rows.photos.push(PhotoRow {
                     identity: identity.clone(),
@@ -222,7 +282,7 @@ pub(super) fn rows_of(units: &[Unit], changed: &HashMap<PhotoId, u64>) -> Result
             }
             Record::Album { row, .. } => rows.albums.extend(row.iter().cloned()),
             Record::Stack { row, .. } => rows.stacks.extend(row.iter().cloned()),
-            Record::Append { .. } => {}
+            Record::Append { .. } | Record::FolderLabel { .. } | Record::AlbumLabel { .. } => {}
         }
     }
     Ok(rows)
@@ -312,7 +372,7 @@ pub(super) fn before_of(groups: Vec<BeforeGroup>, ops: &Ops) -> BeforeChunk {
             None => albums.push((*album, appended.clone())),
         }
     }
-    BeforeChunk { groups, albums }
+    BeforeChunk { groups, albums, labels: ops.labels.clone() }
 }
 
 // ---- exceptions

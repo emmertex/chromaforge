@@ -187,7 +187,7 @@ Its own page (General keeps none of it): every editor Photo ▸ Edit In offers, 
   installs) makes the first click, a context-click (right-click) included, just bring the window to the front, as
   Lightroom Classic does on the Mac. **Bring to front and click** also acts on what is under the pointer, and a
   context-click then opens its menu at once. A choice you made earlier is kept. Applies at once; agents use
-  `app.backgroundClicks`. Windows and Linux always pass the click on, so the setting isn't shown there.
+  `app.backgroundClicks`. The Secondary Display takes every click whatever you choose here. Windows and Linux always pass the click on, so the setting isn't shown there.
 
 ### Filmstrip, grid, keywords and presets
 - Filmstrip file names and badges; when the grid shows ratings and flags; **Double-click opens the photo in Develop**;

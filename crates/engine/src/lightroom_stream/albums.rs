@@ -3,21 +3,24 @@
 //! **Albums, in two goes.** First every album that the import has no row for yet is made, empty, in one chunk: sets, parents
 //! before what is in them, then the collections, then the smart albums, so that a row refers only to rows before it. A chunk
 //! that is cut short at a record the catalog refuses is gone on with: the cursor enters the collections only once all are made.
-//! Then their photos, one unit for a collection.
+//! Then the color labels of albums that were there (one that is made has its label from the start), then their photos, one unit
+//! for a collection.
 //!
 //! - **Which album a collection is** ([`Standing::of`]): the one in this import's row; else in the newest row of an earlier
 //!   import of the same catalog that names one; else in the index an import in one step wrote. It counts only while the library
 //!   has it, and for one collection.
 //! - **A row** is written for every album made, and for one that was there unless the newest row an earlier import has for the
 //!   collection names it already.
-//! - **An album that was there** keeps its name, place, rules and layout, and gains the photos it doesn't have; one that is a
+//! - **An album that was there** keeps its name, place, rules and layout (and its label, unless the import updates), and gains the photos it doesn't have; one that is a
 //!   folder or a smart album by now can't, and is named in the report.
 //!
-//! **Stacks** come after them, one unit each, of the photos that are in no stack yet.
+//! **Folder labels** come after them, in chunks of their own before the stacks, of the folders whose label is to be set.
+//!
+//! **Stacks** come last, one unit each, of the photos that are in no stack yet.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use lcc_catalog::imports::{AlbumRow, Cursor, ExceptionKind, ExceptionLine, Phase, StackRow};
+use lcc_catalog::imports::{AlbumRow, Cursor, ExceptionKind, ExceptionLine, ImportRecord, LabelMark, Phase, StackRow};
 use lcc_catalog::{Album, AlbumId, Catalog, Creation, Op, PhotoId, Stack};
 
 use super::{Image, LightroomStream, Lookups, SOURCE};
@@ -26,6 +29,7 @@ use crate::lightroom_albums::{
     Collection, CollectionKind, CollectionNote, Collections, Duplicate, NewSmartAlbums, ToStack, takes_no_photos, to_stack, too_few_line,
 };
 use crate::lightroom_catalog::{ImportIndex, collection_key};
+use crate::lightroom_labels::{FolderLabel, album_to_set, to_set};
 
 /// An ask ends once its albums hold this many photos together, those of the source included (an album with more is one by
 /// itself): an album that gains a photo is written whole.
@@ -109,6 +113,10 @@ impl LightroomStream {
             if !units.is_empty() {
                 return Supply::Ready(Planned { units, cursor: ask.cursor, done: false, exempt: true });
             }
+            let units = album_labels(ask, ids.catalog(), book, lookups, &standing);
+            if !units.is_empty() {
+                return Supply::Ready(Planned { units, cursor: ask.cursor, done: false, exempt: false });
+            }
         }
         members(ask, &Photos { cat: ids.catalog(), lookups, images: [masters, copies] }, book, &standing, after)
     }
@@ -116,9 +124,15 @@ impl LightroomStream {
     pub(super) fn stacks(&mut self, ask: &Ask<'_>, ids: &mut Planner<'_>, after: Option<i64>) -> Supply {
         use std::ops::Bound;
         self.lookups(ask, ids);
-        let Self { stacks, masters, copies, lookups: Some(lookups), .. } = self else {
+        let Self { data, stacks, masters, copies, lookups: Some(lookups), .. } = self else {
             return Supply::Failed(lcc_catalog::imports::FailKind::Internal);
         };
+        if after.is_none() {
+            let units = folder_labels(ask, ids.catalog(), &data.folder_labels);
+            if !units.is_empty() {
+                return Supply::Ready(Planned { units, cursor: ask.cursor, done: false, exempt: false });
+            }
+        }
         let (mut units, mut taken, mut at) = (Vec::new(), HashSet::new(), after);
         let mut left = stacks.by_id.range((after.map_or(Bound::Unbounded, Bound::Excluded), Bound::Unbounded));
         for (source_id, members) in left.by_ref().take(ask.limit) {
@@ -157,6 +171,25 @@ impl LightroomStream {
         let done = left.next().is_none();
         Supply::Ready(Planned { units, cursor: Cursor::Stacks { after: at }, done, exempt: false })
     }
+}
+
+/// A unit for each folder label that is still to be set, as many as a chunk takes. Once they have landed, none of them is
+/// asked for again ([`to_set`]), so the phase goes on to the stacks.
+fn folder_labels(ask: &Ask<'_>, cat: &Catalog, labels: &[FolderLabel]) -> Vec<Unit> {
+    let refused = |id: i64| ask.skipped.iter().any(|s| s.phase == Phase::Stacks && s.source_id == id);
+    to_set(cat, labels, ask.update_existing, cat.import(ask.import).map(|rec| &**rec))
+        .into_iter()
+        .filter(|l| !refused(l.folder))
+        .take(ask.limit)
+        .map(|l| Unit {
+            source_id: l.folder,
+            name: l.path.clone(),
+            record: Record::FolderLabel { folder: l.path.clone(), label: l.label, replace: ask.update_existing },
+            lines: Vec::new(),
+            counts: Vec::new(),
+            after: ask.cursor,
+        })
+        .collect()
 }
 
 /// A unit for every collection that this import has no row for and needs one: an album that is made (empty), and one that was
@@ -216,6 +249,7 @@ fn new_albums(
         let mut notes = Vec::new();
         let mut album = Album::new(id, c.name.clone());
         album.folder = c.kind == CollectionKind::Set;
+        album.label = c.label;
         if let Some(rules) = c.rules(&named) {
             let lost = book.rules_lost(c, &is_lost);
             if !lost.is_empty() {
@@ -246,6 +280,40 @@ fn new_albums(
         units.push(unit(c, row, vec![Op::AddAlbum { album }], notes.iter().map(|n| line(c, n)).collect()));
     }
     units
+}
+
+/// The albums whose label an import has set so far.
+fn albums_marked(import: Option<&ImportRecord>) -> HashSet<AlbumId> {
+    let marks = import.into_iter().flat_map(|rec| rec.before.values()).flat_map(|b| &b.labels);
+    marks
+        .filter_map(|m| match m {
+            LabelMark::Album { album, .. } => Some(*album),
+            LabelMark::Folder { .. } | LabelMark::Name { .. } => None,
+        })
+        .collect()
+}
+
+/// A unit for each label that is still to be set on an album that was there, as many as a chunk takes; as [`folder_labels`].
+fn album_labels(ask: &Ask<'_>, cat: &Catalog, book: &Collections, lookups: &Lookups, standing: &Standing) -> Vec<Unit> {
+    let refused = |id: i64| ask.skipped.iter().any(|s| s.phase == Phase::Albums && s.source_id == id);
+    // (an album this import made got its label then; what it has now is the user's)
+    let mine = |id: i64| lookups.my_albums.get(&id).is_some_and(|row| row.added);
+    let marked = albums_marked(cat.import(ask.import).map(|rec| &**rec));
+    book.list
+        .iter()
+        .filter(|c| !mine(c.id) && !refused(c.id))
+        .filter_map(|c| Some((c, c.label?, standing.albums.get(&c.id).copied()?)))
+        .filter(|(_, label, album)| album_to_set(cat, *album, *label, ask.update_existing, &marked))
+        .take(ask.limit)
+        .map(|(c, label, album)| Unit {
+            source_id: c.id,
+            name: c.name.clone(),
+            record: Record::AlbumLabel { album, label, replace: ask.update_existing },
+            lines: Vec::new(),
+            counts: Vec::new(),
+            after: ask.cursor,
+        })
+        .collect()
 }
 
 /// The photos of the collections after `after`, and what is to be said of an album that was there: a unit for a collection

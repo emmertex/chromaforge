@@ -49,7 +49,7 @@ pub const LABEL: &str = lcc_brand::msgid("Importing Lightroom publish services")
 /// The publish tables [`prepare`] reads before the catalog import's own, for the row's count.
 const PUBLISH_TABLES: usize = 5;
 /// The tables (and validation stage) the catalog import counts (`lightroom_catalog::read_with_progress`).
-const CATALOG_TABLES: usize = 15;
+const CATALOG_TABLES: usize = 17;
 /// `AgLibraryPublishedCollection.creationId` of a publish service (its collections sit below it).
 const SERVICE_ROW: &str = "com.adobe.ag.export.service.connection";
 /// `AgLibraryPublishedCollectionContent.owningModule` of a smart published collection's rules.
@@ -561,6 +561,7 @@ fn fill_service(
     // Unicode form, a folder named differently) would otherwise take those photos off the service on the first run.
     // Tried without making the album (`Catalog::smart_photos`); a collection that fails holds the photos published in it.
     let mut kept_rules: HashMap<i64, Value> = HashMap::new();
+    let mut conditions = 0usize;
     for c in plan.collections.iter().filter(|c| c.smart && !c.set) {
         let fallback = |why: String| format!("collection `{}`: {why}; it holds the photos published in it", c.name);
         let rs = match c.rules.as_deref().map(|r| crate::lightroom_smart::smart_rules(r, &named)) {
@@ -574,6 +575,12 @@ fn fill_service(
                 continue;
             }
         };
+        // (capped for the whole import too, as a catalog import's smart collections are)
+        conditions = conditions.saturating_add(rs.rules.iter().map(crate::lightroom_smart::conditions).fold(0, usize::saturating_add));
+        if conditions > crate::lightroom_albums::MAX_IMPORT_CONDITIONS {
+            warnings.push(fallback("the smart collections come to too many conditions together".into()));
+            continue;
+        }
         let rules = match serde_json::to_value(&rs) {
             Ok(v) => json!({"ruleSet": v}),
             Err(e) => {

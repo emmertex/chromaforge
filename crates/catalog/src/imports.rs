@@ -32,7 +32,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{AlbumId, Catalog, CatalogError, Op, PhotoId, Result, StackId};
+use crate::{AlbumId, Catalog, CatalogError, ColorLabel, Op, PhotoId, Result, StackId, label_key};
 
 /// The number of a chunk within its import: 0, 1, 2, ... in the order they were applied.
 pub type ChunkNo = u64;
@@ -249,11 +249,31 @@ pub struct ImportHeader {
     pub update_existing: bool,
     /// When it began (ISO 8601).
     pub started: String,
+    /// The user said what the source's names of colour labels stand for. Never changes. `None`: they mean what they mean in
+    /// the library.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub labels: Option<LabelColors>,
     /// Orders the imports of a library: each is one more than the largest before it.
     pub ordinal: u64,
     pub kind: ImportKind,
     pub status: ImportStatus,
     pub cursor: Cursor,
+}
+
+/// The colours that the names of colour labels in an import's source stand for, as settled when it began.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct LabelColors(pub BTreeMap<String, Option<ColorLabel>>);
+
+impl LabelColors {
+    /// What was settled for `name`: a colour, or `Some(None)` for no label. `None`: nothing was.
+    pub fn of(&self, name: &str) -> Option<Option<ColorLabel>> {
+        self.0.get(&label_key(name)).copied()
+    }
+
+    pub fn set(&mut self, name: &str, color: Option<ColorLabel>) {
+        self.0.insert(label_key(name), color);
+    }
 }
 
 impl ImportHeader {
@@ -273,6 +293,7 @@ impl ImportHeader {
             source_stamp: SourceStamp { len: 0, head: Packed::default(), wal: None },
             update_existing: false,
             started: String::new(),
+            labels: None,
             ordinal: 0,
             kind: ImportKind::Import,
             status: ImportStatus::Running,
@@ -371,18 +392,33 @@ pub struct BeforeGroup {
 }
 
 /// What a start over needs to put back after one chunk: the whole prior record of each photo the chunk updated (in
-/// groups), and for each album that was already there the photos the import appended to it.
+/// groups), for each album that was already there the photos the import appended to it, and the labels it set.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BeforeChunk {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<BeforeGroup>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub albums: Vec<(AlbumId, Vec<PhotoId>)>,
+    /// The colour labels it set of things that aren't photos, and the names of labels.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<LabelMark>,
+}
+
+/// A colour label that an import set, and what was there.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LabelMark {
+    /// Of the folder at this path.
+    Folder { folder: String, before: Option<ColorLabel>, set: ColorLabel },
+    /// Of an album that was there. (One the import made has its label from the start and goes with it.)
+    Album { album: AlbumId, before: Option<ColorLabel>, set: ColorLabel },
+    /// Not a label: the catalog's own name for the colour `label` (`None`: it has none).
+    Name { label: ColorLabel, before: Option<String>, set: Option<String> },
 }
 
 impl BeforeChunk {
     pub fn is_empty(&self) -> bool {
-        self.groups.is_empty() && self.albums.is_empty()
+        self.groups.is_empty() && self.albums.is_empty() && self.labels.is_empty()
     }
 
     /// How many photos have a before-image in this chunk.
@@ -567,6 +603,8 @@ pub struct ImportBegin {
     pub source_stamp: SourceStamp,
     pub update_existing: bool,
     pub started: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub labels: Option<LabelColors>,
 }
 
 /// What [`Op::ImportChunk`] adds: the rows, before-images and exceptions of one chunk, and where the import stands after
@@ -780,6 +818,7 @@ impl Catalog {
                     source_stamp: b.source_stamp,
                     update_existing: b.update_existing,
                     started: b.started,
+                    labels: b.labels,
                     ordinal,
                     kind,
                     status: ImportStatus::Running,

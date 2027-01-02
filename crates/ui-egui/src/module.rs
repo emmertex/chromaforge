@@ -436,6 +436,14 @@ impl ScreenMode {
         }
     }
 
+    pub fn previous(self) -> ScreenMode {
+        match self {
+            ScreenMode::Normal => ScreenMode::FullScreen,
+            ScreenMode::FullScreenMenu => ScreenMode::Normal,
+            ScreenMode::FullScreen | ScreenMode::FullScreenHidePanels => ScreenMode::FullScreenMenu,
+        }
+    }
+
     pub fn window_fullscreen(self) -> bool {
         self != ScreenMode::Normal
     }
@@ -1366,7 +1374,11 @@ pub const SHELL_COMMANDS: &[crate::menus::UiCommand] = &[
     ("panel.state", "Panel State", None, ""),
     ("view.loupe", "Loupe", None, "Window>Modules"),
     ("view.screenMode", "Next Screen Mode", None, "Window>Screen Mode"),
-    ("view.screenModeNormal", "Normal", None, "Window>Screen Mode"),
+    ("view.screenModePrevious", "Previous Screen Mode", None, "Window>Screen Mode"),
+    // (a key in every key set on macOS: Full Screen hides the menu bar)
+    ("view.screenModeNormal", "Normal", if cfg!(target_os = "macos") { Some("Cmd+Alt+F") } else { None }, "Window>Screen Mode"),
+    ("view.screenModeMenubar", "Full Screen with Menubar", None, "Window>Screen Mode"),
+    ("view.screenModeFull", "Full Screen", None, "Window>Screen Mode"),
     ("view.lightsOut", "Next Lights Out Mode", None, "Window>Lights Out"),
     ("view.identityPlate", "Identity Plate", None, ""),
     ("view.activityList", "Show Running Tasks", None, ""),
@@ -1380,6 +1392,8 @@ pub const SHELL_COMMANDS: &[crate::menus::UiCommand] = &[
     ("second.survey", "Secondary Survey", None, "Window>Secondary Display"),
     ("second.slideshow", "Secondary Slideshow", None, "Window>Secondary Display"),
     ("second.filmstrip", "Secondary Filmstrip", None, "Window>Secondary Display"),
+    // (only macOS has it; a key in every key set, as Show Secondary Display's)
+    ("second.fullScreen", "Secondary Full Screen", if cfg!(target_os = "macos") { Some("Cmd+Shift+F11") } else { None }, "Window>Secondary Display"),
     ("photo.flagToggle", "Toggle Flagged Status", None, "Photo>Set Flag"),
     ("slideshow.get", "Slideshow Settings", None, ""),
     ("slideshow.set", "Set Slideshow Settings", None, ""),
@@ -1492,6 +1506,7 @@ pub fn enabled(app: &LccApp, id: &str) -> Option<bool> {
         }
         "module.previous" => app.ui.previous_module.is_some(),
         "panel.solo" | "panel.expandAll" | "panel.collapseAll" => !columns_here(app).is_empty(),
+        "second.fullScreen" => crate::panels::second_palette::on(app),
         _ => true,
     })
 }
@@ -1548,6 +1563,7 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             app.activity_list = open;
             Ok(json!({"open": open}))
         }
+        "second.fullScreen" => crate::panels::second_palette::full_screen(app, bool_param(p, "on")),
         "second.filmstrip" => {
             app.ui.second_filmstrip = bool_param(p, "show").unwrap_or(!app.ui.second_filmstrip);
             Ok(json!({"filmstrip": app.ui.second_filmstrip}))
@@ -1754,7 +1770,10 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             };
             Ok(set_screen_mode(app, mode))
         }
+        "view.screenModePrevious" => Ok(set_screen_mode(app, app.ui.screen_mode.previous())),
         "view.screenModeNormal" => Ok(set_screen_mode(app, ScreenMode::Normal)),
+        "view.screenModeMenubar" => Ok(set_screen_mode(app, ScreenMode::FullScreenMenu)),
+        "view.screenModeFull" => Ok(set_screen_mode(app, ScreenMode::FullScreen)),
         "view.lightsOut" => {
             app.ui.lights_out = match p.get("mode").and_then(Value::as_str) {
                 Some(m) => serde_json::from_value(json!(m)).map_err(|_| format!("unknown lights-out mode: {m} (off|dim|black)"))?,
@@ -1841,6 +1860,7 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
 fn set_screen_mode(app: &mut LccApp, mode: ScreenMode) -> Value {
     let was = app.ui.screen_mode;
     app.ui.screen_mode = mode;
+    crate::screen_modes::chosen(app);
     if was.window_fullscreen() != mode.window_fullscreen() {
         app.ui.window_fullscreen = Some(mode.window_fullscreen());
     }

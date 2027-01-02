@@ -58,6 +58,8 @@ mod video_gpu;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod wayland_hdr;
 mod window_gpu;
+#[cfg(target_os = "macos")]
+mod window_modes;
 
 use dialog_filter::FileDialogExt as _;
 use lcc_engine::Session;
@@ -691,6 +693,8 @@ impl PrefsWriter {
         // (asked for before the input is read: the context is not asked from inside its own lock)
         let zoom = ctx.zoom_factor();
         let (now, seen) = ctx.input(|i| (i.time, lcc_ui_egui::window_place::Seen::of(i.viewport(), i.content_rect(), zoom)));
+        // (in a screen mode in place, which the system doesn't call full screen, the frame is the display's)
+        let in_mode = lcc_ui_egui::screen_modes::covers(app);
         // how the window is, to open like that next time (written with the settings below). What
         // the settings hold is checked first: a script may have set it (`ui.set`)
         let remembered = app.ui.window.and_then(lcc_ui_egui::window_place::WindowPlace::checked);
@@ -716,6 +720,7 @@ impl PrefsWriter {
         // need be asked for meanwhile
         if !seen.full_screen
             && !app.window_is_fullscreen
+            && !lcc_ui_egui::screen_modes::applied(app)
             && let Some(place) = self.move_to.take()
         {
             for command in lcc_ui_egui::window_place::moved_to(place, zoom) {
@@ -748,16 +753,25 @@ impl PrefsWriter {
                 ctx.request_repaint_after(std::time::Duration::from_secs_f64(FULL_SCREEN_AFTER_SECONDS - at));
             }
         }
+        let hold = placing || self.full_screen_at_start;
+        if std::mem::replace(&mut app.screen_modes.hold, hold) && !hold {
+            // (a mode that waited is applied at the start of a frame, and an idle app draws none by itself)
+            ctx.request_repaint();
+        }
         if let Some(start) = &mut self.start {
             for command in start.step(&seen, at, zoom) {
                 ctx.send_viewport_cmd(command);
             }
             match start.waits() {
                 Some(wait) => ctx.request_repaint_after(wait),
-                None => self.start = None,
+                None => {
+                    self.start = None;
+                    ctx.request_repaint();
+                }
             }
         }
         if !placing {
+            let seen = lcc_ui_egui::window_place::Seen { full_screen: seen.full_screen || in_mode, ..seen };
             app.ui.window = self.window.note(remembered, &seen, at);
         }
         if let Some(wait) = self.window.waits(at) {
@@ -1099,6 +1113,15 @@ fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::path::Path>
         background_clicks: Some(Box::new(|accept| lcc_firstclick::set_accept_background_clicks(accept).map_err(|e| e.to_string()))),
         #[cfg(not(target_os = "macos"))]
         background_clicks: None,
+        // Window ▸ Screen Mode and Full Screen Preview, with no Space of their own
+        #[cfg(target_os = "macos")]
+        window_modes: window_modes::Window::main().map(|w| Box::new(w) as Box<dyn lcc_ui_egui::screen_modes::WindowModes>),
+        #[cfg(not(target_os = "macos"))]
+        window_modes: None,
+        #[cfg(target_os = "macos")]
+        second_palette: window_modes::SecondWindow::of_main().map(|w| Box::new(w) as Box<dyn lcc_ui_egui::panels::second_palette::Palette>),
+        #[cfg(not(target_os = "macos"))]
+        second_palette: None,
         pick_display_profile: picker!(|| {
             let mut d = file_dialog()
                 .set_title(lcc_ui_egui::i18n::tr("Choose Monitor Profile"))
@@ -2069,6 +2092,7 @@ fn run() -> eframe::Result {
                     app.catalog_windows.set_displays(list);
                 }
                 lcc_ui_egui::window_config::CatalogWindows::watch(&mut app);
+                app.screen_modes.hold = app.ui.screen_mode.window_fullscreen();
                 // what's on disk now: only changes are written
                 let writer = PrefsWriter {
                     path: if in_memory { None } else { prefs_path() },
@@ -3175,6 +3199,82 @@ mod tests {
         assert_eq!(app.ui.window, Some(WindowPlace { size: [1300.0, 800.0], position: None }));
         let asked = pass(&mut |ctx| writer.tick(&mut app, ctx));
         assert!(asked.is_none_or(|wait| wait > std::time::Duration::from_secs(3600)), "at rest and remembered: {asked:?}");
+    }
+
+    /// A window covering its display in place is not full screen to the system: its frame is never taken for the one to
+    /// open at, a place another catalog has for it waits until it is a window again, and a saved mode waits until the
+    /// window is where it belongs.
+    #[test]
+    fn a_screen_mode_in_place_waits_for_the_window_and_its_frame_is_never_remembered() {
+        use lcc_ui_egui::module::ScreenMode;
+        use lcc_ui_egui::screen_modes::{Plan, WindowModes};
+        use lcc_ui_egui::window_place::WindowPlace;
+        struct Fake(std::rc::Rc<std::cell::RefCell<Vec<Plan>>>);
+        impl WindowModes for Fake {
+            fn apply(&mut self, plan: Plan) -> Result<bool, String> {
+                self.0.borrow_mut().push(plan);
+                Ok(true)
+            }
+            fn state(&self) -> serde_json::Value {
+                serde_json::Value::Null
+            }
+        }
+        let plans = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let services = Services { window_modes: Some(Box::new(Fake(plans.clone()))), ..Default::default() };
+        let mut app = LccApp::new(lcc_engine::Session::with_demo(), services);
+        app.ui.screen_mode = ScreenMode::FullScreen;
+        app.screen_modes.hold = true;
+        let mine = WindowPlace { size: [1000.0, 700.0], position: Some([10.0, 20.0]) };
+        app.ui.window = Some(mine);
+        // launched in full screen, and its catalog has just opened with a place for the window
+        let mut writer = PrefsWriter { full_screen_at_start: true, move_to: Some(mine), ..Default::default() };
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        let mut frame = |app: &mut LccApp, writer: &mut PrefsWriter, size: [f32; 2]| {
+            time += 2.0;
+            let mut raw = egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size[0], size[1]))),
+                ..Default::default()
+            };
+            raw.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(true);
+            let held = app.screen_modes.hold;
+            let mut out = ctx.run_ui(raw, |ui| {
+                app.logic(ui.ctx());
+                writer.tick(app, ui.ctx());
+            });
+            out.textures_delta.clear();
+            let soon = out.viewport_output.get(&egui::ViewportId::ROOT).is_some_and(|v| v.repaint_delay.is_zero());
+            assert!(!held || app.screen_modes.hold || soon, "a mode that waited is applied without another event");
+            writer.window_since = writer.window_since.and_then(|since| since.checked_sub(std::time::Duration::from_secs(2)));
+        };
+        frame(&mut app, &mut writer, mine.size);
+        assert_eq!(writer.move_to, None, "a mode still to come doesn't stop the move");
+        assert!(plans.borrow().is_empty(), "the mode waits for the move");
+        for _ in 0..3 {
+            frame(&mut app, &mut writer, mine.size);
+        }
+        assert_eq!(*plans.borrow(), [Plan::Full], "applied once the window is there");
+        // covering the display, frame after frame, with another place waiting
+        let other = WindowPlace { size: [900.0, 600.0], position: Some([50.0, 60.0]) };
+        writer.move_to = Some(other);
+        for _ in 0..3 {
+            frame(&mut app, &mut writer, [1512.0, 950.0]);
+        }
+        assert_eq!(writer.move_to, Some(other), "not moved while it covers the display");
+        writer.move_to = None;
+        for _ in 0..3 {
+            frame(&mut app, &mut writer, [1512.0, 950.0]);
+        }
+        assert_eq!(app.ui.window.map(|w| w.size), Some(mine.size), "the display's size is not the window's");
+        // the preview over a plain window is no different
+        app.ui.screen_mode = ScreenMode::Normal;
+        app.ui.fullscreen = true;
+        for _ in 0..3 {
+            frame(&mut app, &mut writer, [1512.0, 950.0]);
+        }
+        assert_eq!(plans.borrow().last(), Some(&Plan::Preview));
+        assert_eq!(app.ui.window.map(|w| w.size), Some(mine.size));
     }
 
     /// #1331: on macOS the process ends inside `on_exit`, before eframe would tear the window down.

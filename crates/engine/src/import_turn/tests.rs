@@ -79,6 +79,7 @@ pub(super) fn begin() -> ImportBegin {
         source_stamp: SourceStamp { len: 10, head: lcc_catalog::imports::Packed(vec![1; 10]), wal: None },
         update_existing: true,
         started: "2026-12-22T10:00:00".into(),
+        labels: None,
     }
 }
 

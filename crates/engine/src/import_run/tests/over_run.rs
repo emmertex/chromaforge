@@ -325,6 +325,7 @@ fn a_row_that_is_skipped_or_not_added_is_not_removed() {
             source_stamp: stamp(1),
             update_existing: false,
             started: "2026-12-22T10:00:00".into(),
+            labels: None,
         }),
         kind: lcc_catalog::imports::ImportKind::Import,
         cursor: Cursor::Masters { after: Some(3) },

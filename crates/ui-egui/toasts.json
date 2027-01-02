@@ -1294,6 +1294,10 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#9",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast::Reset",
    "class": "result"
   },
@@ -1314,11 +1318,11 @@
    "class": "progress"
   },
   {
-   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#9",
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#10",
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#10",
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#11",
    "class": "failure"
   },
   {
@@ -1330,7 +1334,7 @@
    "class": "result"
   },
   {
-   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#11",
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#12",
    "class": "failure"
   },
   {
@@ -1762,6 +1766,10 @@
   },
   {
    "key": "crates/ui-egui/src/panels/left.rs::folder_label_menu::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/left.rs::album_label_menu::toast_error::<e>",
    "class": "failure"
   },
   {
@@ -2350,6 +2358,14 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/panels/second_palette.rs::follow::toast_error::<crate::i18n::tr(SAME_DISPLAY).to_string()>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/second_palette.rs::follow::toast_error::{}: {e}",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/panels/settings.rs::general_tab::toast_error::{}: {e}",
    "class": "failure"
   },
@@ -2648,6 +2664,10 @@
   },
   {
    "key": "crates/ui-egui/src/restore_ui.rs::ended::toast_error::<why>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/screen_modes.rs::follow::toast_error::{}: {e}",
    "class": "failure"
   },
   {

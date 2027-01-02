@@ -1438,9 +1438,13 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
         }
         "view.enterFullScreen" => {
             // applied by the host's frame logic (it knows the window's current state)
-            let on = p.get("on").and_then(Value::as_bool);
-            app.ui.window_fullscreen = Some(on.unwrap_or(!app.window_is_fullscreen));
-            Ok(json!({"windowFullscreen": app.ui.window_fullscreen}))
+            let on = p.get("on").and_then(Value::as_bool).unwrap_or(!app.window_is_fullscreen);
+            if crate::screen_modes::in_place(app) {
+                crate::screen_modes::request_native(app, on);
+            } else {
+                app.ui.window_fullscreen = Some(on);
+            }
+            Ok(json!({"windowFullscreen": on}))
         }
         "view.infoOverlay" => {
             app.ui.info_overlay = match p.get("mode").and_then(Value::as_str) {
@@ -3232,6 +3236,14 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             import_into_album(app, p, r)
         }
         "file.importLightroom" => {
+            // (chosen at the window: whoever chose it is there to be asked about its label names)
+            let mut p = p.clone();
+            if p.get("path").is_none()
+                && let Some(o) = p.as_object_mut()
+            {
+                o.entry("reviewLabels").or_insert(Value::Bool(true));
+            }
+            let p = &p;
             // where the catalog goes (#2672): checked before a file dialog opens
             let req = match crate::lightroom_destination::Request::parse(p) {
                 Ok(req) => req,

@@ -46,7 +46,7 @@ fn stage_archive(archive_dir: Option<&Path>, data: &mut CatalogImport) -> crate:
     let limit_bytes = crate::lightroom_archive::archive_limit_for(dir);
     let limit = size_text(limit_bytes);
     // the warning names the program the catalog comes from
-    let program = if crate::capture_one_catalog::is_capture_one(Path::new(&data.source)) { "Capture One" } else { "Lightroom" };
+    let program = if data.kind == lightroom_catalog::CatalogKind::CaptureOne { "Capture One" } else { "Lightroom" };
     let kept = match crate::lightroom_archive::store_best_effort(dir, data, limit_bytes) {
         Ok(kept) => kept,
         Err(e) => {
@@ -104,15 +104,26 @@ fn require_index_folder(dir: &Path) -> Result<(), String> {
     for slot in 0..64 {
         let probe = dir.join(format!(".lightroom-index-probe-{pid}-{slot}.tmp"));
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&probe) {
-            Ok(file) => {
+            Ok(mut file) => {
+                // a byte, not only the name: a full drive still creates an empty file
+                let written = write_probe(&mut file);
                 drop(file);
-                return std::fs::remove_file(&probe).map_err(unwritable);
+                let removed = std::fs::remove_file(&probe);
+                return written.and(removed).map_err(unwritable);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(unwritable(e)),
         }
     }
     Err(format!("no free name to check that {} is writable", dir.display()))
+}
+
+fn write_probe(file: &mut std::fs::File) -> std::io::Result<()> {
+    #[cfg(test)]
+    if tests::PROBE_FINDS_A_FULL_DRIVE.get() {
+        return Err(std::io::ErrorKind::StorageFull.into());
+    }
+    std::io::Write::write_all(file, b"x")
 }
 
 /// Memory identity of the library which owns a prepared completion.
@@ -288,6 +299,8 @@ pub struct LightroomJob {
     archive_dir: Option<PathBuf>,
     progress: LightroomProgress,
     read_originals_later: bool,
+    /// A Capture One catalog: its originals are always read with the import.
+    capture_one: bool,
 }
 
 impl LightroomJob {
@@ -319,15 +332,29 @@ impl LightroomJob {
             add_done: Arc::clone(&import.done),
             ..LightroomProgress::default()
         };
-        Ok(Self { path, update_existing, import, token: LightroomLibraryToken::capture(s), archive_dir, progress, read_originals_later: false })
+        let capture_one = crate::capture_one_catalog::is_capture_one(&path);
+        Ok(Self {
+            path,
+            update_existing,
+            import,
+            token: LightroomLibraryToken::capture(s),
+            archive_dir,
+            progress,
+            read_originals_later: false,
+            capture_one,
+        })
     }
 
     /// Commit the catalog's photos without reading their originals first (issue #1303): each is added from the
     /// catalog alone, marked "original not yet read" (no content hash), and the originals are read afterwards by
     /// [`crate::cmd::read_originals`] (the app does it in the background). Without this, every original is read and
     /// hashed before anything is committed.
+    ///
+    /// Not for a Capture One catalog, whose originals are always read with the import: its white balance is a change
+    /// from each file's own, and a virtual copy takes the file's capture time, place and lens data from that reading.
+    /// Neither is made up for when the file is read afterwards.
     pub fn read_originals_later(mut self, later: bool) -> Self {
-        self.read_originals_later = later;
+        self.read_originals_later = later && !self.capture_one;
         self
     }
 
@@ -372,7 +399,7 @@ impl LightroomJob {
             return Err(cancelled());
         }
         let archive_path = stage_archive(self.archive_dir.as_deref(), &mut data)?;
-        let index_path = self.archive_dir.as_ref().map(|dir| dir.join("lightroom-index.json"));
+        let index_path = self.token.library_dir().map(|dir| dir.join(lcc_catalog::library_files::LIGHTROOM_INDEX));
         let index = lightroom_catalog::load_index(index_path.as_deref())?;
         Ok(PreparedLightroom {
             data,
@@ -435,7 +462,7 @@ fn commit_prepared_inner(s: &mut crate::Session, mut prepared: PreparedLightroom
         mode: ImportMode::Add,
         on_deleted: crate::import::OnDeleted::Skip,
         keep_sidecars: true,
-        ignore_xmp: crate::capture_one_catalog::is_capture_one(Path::new(&prepared.data.source)),
+        ignore_xmp: prepared.data.kind == lightroom_catalog::CatalogKind::CaptureOne,
         ..ImportOptions::default()
     };
     let now = prepared.now.clone();
@@ -508,7 +535,7 @@ fn original_paths(data: &CatalogImport, cancel: &AtomicBool) -> crate::Result<(V
         if lightroom_catalog::number_for_job(&photo.image, "masterImage") != 0 {
             continue;
         }
-        let key = normalize(&photo.path);
+        let key = lightroom_catalog::key(&photo.path);
         if !seen.insert(key.clone()) {
             continue;
         }
@@ -523,17 +550,35 @@ fn original_paths(data: &CatalogImport, cancel: &AtomicBool) -> crate::Result<(V
     Ok((paths, missing))
 }
 
-fn normalize(path: &str) -> String {
-    let path = path.replace('\\', "/");
-    if cfg!(windows) { path.to_lowercase() } else { path }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    thread_local! {
+        /// Makes the byte written to check the index folder fail, as on a full drive.
+        pub(super) static PROBE_FINDS_A_FULL_DRIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// A full drive still creates an empty file: the check before an import writes a byte, says why it failed and
+    /// leaves no probe behind.
+    #[test]
+    fn a_full_drive_is_found_before_the_import() {
+        let root = lcc_testkit::TempDir::new("lc-engine-lrjob-full");
+        let dir = root.join("Interop");
+        PROBE_FINDS_A_FULL_DRIVE.set(true);
+        let result = require_index_folder(&dir);
+        PROBE_FINDS_A_FULL_DRIVE.set(false);
+        let why = result.unwrap_err();
+        assert!(why.contains("the import index can't be written in") && why.contains("make the folder writable"), "{why}");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "no probe left");
+        require_index_folder(&dir).unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    }
+
     fn empty_data() -> CatalogImport {
         CatalogImport {
+            kind: Default::default(),
+            develop_read: false,
             source: "fixture.lrcat".into(),
             photos: Vec::new(),
             collections: Vec::new(),
@@ -542,6 +587,8 @@ mod tests {
             stacks: Vec::new(),
             warnings: Vec::new(),
             skipped: Vec::new(),
+            folder_labels: Vec::new(),
+            collection_labels: Vec::new(),
             not_media: Vec::new(),
         }
     }
@@ -571,6 +618,8 @@ mod tests {
         image.insert("fileHeight".into(), serde_json::json!(1));
         PreparedLightroom {
             data: CatalogImport {
+                kind: Default::default(),
+                develop_read: false,
                 source: "fixture.lrcat".into(),
                 photos: vec![lightroom_catalog::CatalogPhoto {
                     source_id: 1,
@@ -594,13 +643,15 @@ mod tests {
                 stacks: Vec::new(),
                 warnings: Vec::new(),
                 skipped: Vec::new(),
+                folder_labels: Vec::new(),
+                collection_labels: Vec::new(),
                 not_media: Vec::new(),
             },
             normal: Prepared::default(),
             index: ImportIndex::default(),
             archive_path: None,
             token: LightroomLibraryToken::capture(s),
-            missing_sources: [normalize(path)].into_iter().collect(),
+            missing_sources: [lightroom_catalog::key(path)].into_iter().collect(),
             update_existing: false,
             now: "2026-01-01T00:00:00".into(),
             cancelled: false,
@@ -970,21 +1021,96 @@ mod tests {
     #[test]
     fn execute_fn_import_does_not_rewrite_source_sidecar() {
         let dir = std::env::temp_dir().join(format!("app-lr-job-sidecar-{}", std::process::id()));
-        let path = dir.join("source.jpg");
+        let path = dir.join("source.arw");
         let sidecar = dir.join("source.xmp");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(&path, b"fixture").unwrap();
-        std::fs::write(&sidecar, b"original sidecar").unwrap();
+        let mut session = crate::Session::new().with_fs();
+        // the photo is in the library with its original read: one still waiting to be read gets no automatic write,
+        // and an import that only adds a photo writes no sidecar whatever it asks
+        session.media.file_probe = Some(Arc::new(|_: &str| {
+            Ok(crate::media::ProbeInfo { format: "ARW".into(), width: 1, height: 1, content_hash: Some("source".into()), ..Default::default() })
+        }));
+        session.execute("library.import", &serde_json::json!({"paths": [path.to_string_lossy()]})).unwrap();
+        let id = session.catalog.photos().next().unwrap().id;
+        // a sidecar the app would write over once the import has changed the rating: one it can't read, or one that says
+        // something else than the library then does, an automatic write leaves alone by itself
+        let xmp = lcc_meta::write_xmp(&lcc_meta::Metadata { rating: Some(5), ..Default::default() }, None);
+        std::fs::write(&sidecar, xmp).unwrap();
         let original = std::fs::read(&sidecar).unwrap();
-        let mut session = crate::Session::new();
         session.xmp.auto_write = true;
-        let result = session.execute_fn("library.importLightroom", |s| {
-            let prepared = prepared_for(s, &path.to_string_lossy(), 5);
-            let completion = commit_prepared(s, prepared)?;
-            Ok(completion.report)
-        });
-        assert!(result.is_ok());
+        session
+            .execute_fn("library.importLightroom", |s| {
+                let mut prepared = prepared_for(s, &path.to_string_lossy(), 5);
+                (prepared.update_existing, prepared.missing_sources) = (true, HashSet::new());
+                Ok(commit_prepared(s, prepared)?.report)
+            })
+            .unwrap();
+        assert_eq!(session.catalog.photo(id).unwrap().rating, 5, "the import changed the photo");
         assert_eq!(std::fs::read(&sidecar).unwrap(), original);
+        // and the sidecar is one this session writes: another command's change goes into it
+        session.execute("photo.label", &serde_json::json!({"ids": [id.0], "label": "red"})).unwrap();
+        assert_ne!(std::fs::read(&sidecar).unwrap(), original);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A catalog prepared for one library is refused by another: nothing is added to it.
+    #[test]
+    fn a_prepared_import_is_not_committed_into_another_library() {
+        let root = lcc_testkit::TempDir::new("lc-engine-lrjob-other");
+        let mut s = crate::Session::new().with_fs();
+        s.open_library(root.join("one"), false).unwrap();
+        let prepared = prepared_for(&s, &root.join("a.arw").to_string_lossy(), 5);
+        s.close_library().unwrap();
+        s.open_library(root.join("two"), false).unwrap();
+        let Err(e) = commit_prepared(&mut s, prepared) else { panic!("committed into another library") };
+        assert!(e.to_string().contains("belongs to a different open catalog"), "{e}");
+        assert!(s.catalog.is_empty());
+    }
+
+    /// A cancel that arrives while the originals are read ends the preparation: it stages no archive, and so retires none.
+    #[test]
+    fn a_cancel_while_the_originals_are_read_stages_no_archive() {
+        let root = lcc_testkit::TempDir::new("lc-engine-lrjob-cancel");
+        let catalog = crate::lightroom_fixture::catalog(&root, "c", 1);
+        let library = root.join("lib");
+        let mut s = crate::Session::new().with_fs();
+        s.open_library(&library, false).unwrap();
+        let interop = library.join(lcc_catalog::library_files::INTEROP_DIR);
+        std::fs::create_dir_all(&interop).unwrap();
+        std::fs::write(interop.join("lightroom-import-0.lca"), b"an earlier import's").unwrap();
+        let listing = || {
+            let mut names: Vec<_> = std::fs::read_dir(&interop).unwrap().map(|e| e.unwrap().file_name()).collect();
+            names.sort();
+            names
+        };
+        let before = listing();
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let stop = cancel.clone();
+        s.media.file_probe = Some(std::sync::Arc::new(move |_: &str| {
+            stop.store(true, Ordering::Relaxed);
+            Ok(crate::media::ProbeInfo { format: "ARW".into(), width: 20, height: 10, ..Default::default() })
+        }));
+        let mut job = LightroomJob::new(&mut s, catalog, false).unwrap();
+        let Err(e) = job.prepare(&cancel) else { panic!("prepared after a cancel") };
+        assert!(cancel.load(Ordering::Relaxed), "the original was read");
+        assert_eq!(e.kind(), crate::ErrorKind::Cancelled, "{e}");
+        assert_eq!(listing(), before);
+    }
+
+    /// The index a preparation reads is the file the import writes: a damaged one stops it.
+    #[test]
+    fn preparation_reads_the_librarys_import_index() {
+        let root = lcc_testkit::TempDir::new("lc-engine-lrjob-index");
+        let catalog = crate::lightroom_fixture::catalog(&root, "i", 1);
+        let library = root.join("lib");
+        let mut s = crate::Session::new().with_fs();
+        s.open_library(&library, false).unwrap();
+        let index = library.join(lcc_catalog::library_files::LIGHTROOM_INDEX);
+        std::fs::create_dir_all(index.parent().unwrap()).unwrap();
+        std::fs::write(&index, b"not an index").unwrap();
+        let mut job = LightroomJob::new(&mut s, catalog, false).unwrap();
+        let Err(e) = job.prepare(&std::sync::Arc::new(AtomicBool::new(false))) else { panic!("prepared over a damaged index") };
+        assert!(e.to_string().contains("import index"), "{e}");
     }
 }

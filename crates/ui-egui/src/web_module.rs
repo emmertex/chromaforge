@@ -678,7 +678,7 @@ pub(crate) fn result_text(r: Result<Value, String>) -> String {
             // what an image's render left out without failing
             text + &crate::export_task::warnings_note(&lcc_engine::export_warnings::warnings_of(&v))
         }
-        Err(e) => e,
+        Err(e) => crate::command_error::in_language(&e),
     }
 }
 
@@ -723,6 +723,18 @@ mod tests {
         assert_eq!(warned, format!("{clean} · 2 warnings: a.jpg: left out"));
         let shared = super::result_text(Ok(json!({"url": "https://h/s", "uploaded": 1, "warnings": ["a.jpg: left out"]})));
         assert!(shared.ends_with(" · 1 warning: a.jpg: left out"), "{shared}");
+    }
+
+    /// The panel's status line shows an error in the person's language, as the notice does.
+    #[test]
+    fn an_error_on_the_status_line_is_translated() {
+        let english = "Choose a folder…";
+        crate::i18n::set_language(crate::i18n::Locale::De);
+        let (shown, german) = (super::result_text(Err(english.into())), crate::i18n::tr(english).to_string());
+        crate::i18n::set_language(crate::i18n::Locale::En);
+        assert_ne!(german, english);
+        assert_eq!(shown, german);
+        assert_eq!(super::result_text(Err(english.into())), english);
     }
 
     use crate::LccApp;

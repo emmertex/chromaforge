@@ -16,6 +16,7 @@ fn album(id: u64, parent: Option<u64>, folder: bool, photos: Vec<PhotoId>) -> Al
         order: None,
         creation: None,
         photo_order: Vec::new(),
+        label: None,
     }
 }
 

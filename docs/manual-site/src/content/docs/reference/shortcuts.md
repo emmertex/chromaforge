@@ -42,6 +42,7 @@ sidebar:
 | `Ctrl+Alt+6` | Print |
 | `Ctrl+F11` | Show Secondary Display |
 | `Shift+C` | Secondary Compare |
+| `Ctrl+Shift+F11` | Secondary Full Screen (macOS only) |
 | `Shift+G` | Secondary Grid |
 | `Shift+E` | Secondary Loupe |
 | `Ctrl+Shift+Enter` | Secondary Loupe – Locked |

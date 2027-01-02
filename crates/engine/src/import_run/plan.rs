@@ -11,9 +11,10 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use lcc_catalog::imports::{ChunkNo, ImportRecord};
+use crate::lightroom_import::labels::names_put_back;
+use lcc_catalog::imports::{ChunkNo, ImportRecord, LabelMark};
 use lcc_catalog::record::fp;
-use lcc_catalog::{Album, AlbumId, Catalog, Photo, PhotoId, StackId};
+use lcc_catalog::{Album, AlbumId, Catalog, Op, Photo, PhotoId, StackId};
 
 /// How many items a loop goes through between two looks at the cancel flag.
 pub(super) const CHECK_EVERY: usize = 2_048;
@@ -225,6 +226,27 @@ pub(super) fn stacks_plan(cat: &Catalog, rec: &ImportRecord) -> StacksPlan {
     added.dedup();
     let (live, gone): (Vec<StackId>, Vec<StackId>) = added.into_iter().partition(|s| cat.stack(*s).is_some());
     StacksPlan { live, gone: gone.len() as u64 }
+}
+
+/// The ops that put back the labels and names of labels that are still the ones the import set; one that was changed since
+/// stays. What was put back is not in the next plan, so this can be worked out again every turn.
+pub(super) fn labels_plan(cat: &Catalog, rec: &ImportRecord) -> Vec<Op> {
+    rec.before
+        .values()
+        .flat_map(|b| &b.labels)
+        .filter_map(|m| match m {
+            LabelMark::Folder { folder, before, set } => {
+                let as_set = *before != Some(*set) && cat.folder_color_label(folder) == Some(*set);
+                as_set.then(|| cat.folder_label_op(folder, *before))
+            }
+            LabelMark::Album { album, before, set } => {
+                let as_set = *before != Some(*set) && cat.album(*album).is_some_and(|a| a.label == Some(*set));
+                as_set.then_some(Op::SetAlbumLabel { id: *album, label: *before })
+            }
+            LabelMark::Name { .. } => None,
+        })
+        .chain(names_put_back(cat, rec).into_iter().map(|(label, name)| Op::SetLabelName { label, name }))
+        .collect()
 }
 
 /// What `album` would hold without the photos that go (`going`) and the members the import appended to it (`appended`): `None`

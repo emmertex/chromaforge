@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use lcc_catalog::imports::{AlbumRow, Cursor, ExceptionKind, ExceptionLine, ImportId, Phase, StackRow};
-use lcc_catalog::{AlbumId, Catalog, Op, Photo, PhotoId, StackId};
+use lcc_catalog::{AlbumId, Catalog, ColorLabel, Op, Photo, PhotoId, StackId};
 
 /// What one source record does to the library.
 #[derive(Clone, Debug)]
@@ -18,6 +18,9 @@ pub enum Record {
         /// The exact identity text of the source photo, kept in the row.
         identity: String,
         photo: Box<Photo>,
+        /// The names of colour labels to set with it, if it is the first photo of a library that has none of its own. What was
+        /// there is saved in the chunk's before-images.
+        label_names: Vec<(ColorLabel, String)>,
     },
     /// A photo that is already there and is replaced by `merged` (`RemovePhoto` + `AddPhoto`, one record: [`Catalog::replace_photo_ops`]).
     /// `live` is the record the plan was made from: at bind it must still be the live one (`Arc::ptr_eq`), or the unit is
@@ -42,6 +45,11 @@ pub enum Record {
     /// start over, so it needs none). A member that is no longer in the library, or an album that is gone, is left out and
     /// counted ([`crate::import_run::Counts`]), never a failure.
     Append { album: AlbumId, members: Vec<PhotoId>, keep_before: bool },
+    /// The colour label of a folder, set at bind on the folder's live record (what else that holds stays). `replace`: also where
+    /// the folder has another one. What was there is saved in the chunk's before-images.
+    FolderLabel { folder: String, label: ColorLabel, replace: bool },
+    /// The colour label of an album that was there, likewise.
+    AlbumLabel { album: AlbumId, label: ColorLabel, replace: bool },
 }
 
 /// One occurrence to count in the chunk's aggregate counters, by `(kind, field)`: a field of a record that was changed or

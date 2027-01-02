@@ -15,16 +15,21 @@
 //! Sources: own design, from the database's own table and column names (`sqlite_schema`) observed in
 //! catalogs written by Capture One 16.9; no Capture One code or documentation was used.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use serde_json::{Value, json};
 
-use crate::lightroom_catalog::{CatalogImport, CatalogPhoto, Original, Row, SkipReason, SkippedImage, ensure_read_active, open_catalog};
+use crate::lightroom_catalog::{
+    CatalogImport, CatalogPhoto, Original, Reader, Row, SkipReason, SkippedImage, SourceGuard, ensure_read_active, is_absolute_part, open_catalog,
+};
+use crate::lightroom_folder::SCAN_LIMIT;
 
-/// Deepest collection or keyword chain followed; deeper (or cyclic) chains are cut there.
+/// Deepest collection chain followed; a deeper (or cyclic) one is left out and reported.
 const MAX_DEPTH: usize = 64;
+/// Most levels of one keyword, as the library keeps them; a deeper one is cut and reported.
+const MAX_LEVELS: usize = lcc_catalog::keywords::MAX_TREE_LEVELS;
 /// Most keywords kept for one photo; a longer keyword field is cut there.
 const MAX_KEYWORDS: usize = 10_000;
 
@@ -51,13 +56,50 @@ pub fn database_file(path: &Path) -> Option<PathBuf> {
     if let Some(named) = named.filter(|p| p.is_file()) {
         return Some(named);
     }
-    let mut found: Vec<PathBuf> = std::fs::read_dir(path)
-        .ok()?
-        .filter_map(|entry| entry.ok().map(|e| e.path()))
-        .filter(|p| p.is_file() && has_extension(p, "cocatalogdb"))
+    databases_in(path, SCAN_LIMIT).0.into_iter().next()
+}
+
+/// The `.cocatalogdb` files at the top level of `dir`, by name, looking at no more than `limit` entries, and
+/// whether the folder holds more than that.
+fn databases_in(dir: &Path, limit: usize) -> (Vec<PathBuf>, bool) {
+    let Ok(listing) = lcc_readcap::list_dir_capped(dir, limit) else { return (Vec::new(), false) };
+    if listing.unreadable > 0 {
+        log::warn!("Capture One: {} entries of {} could not be read while looking for a catalog", listing.unreadable, dir.display());
+    }
+    let mut found: Vec<PathBuf> = listing
+        .entries
+        .into_iter()
+        // (not the AppleDouble files, `._name`, that macOS leaves beside a file on some drives)
+        .filter(|entry| !entry.file_name().to_string_lossy().starts_with("._"))
+        .map(|entry| entry.path())
+        .filter(|p| has_extension(p, "cocatalogdb") && p.is_file())
         .collect();
     found.sort();
-    found.into_iter().next()
+    if listing.truncated {
+        log::warn!("Capture One: {} holds more than {limit} entries; only the first of them were looked at for a catalog", dir.display());
+    }
+    (found, listing.truncated)
+}
+
+/// What to say when the folder `dir`, from which `chosen` was read, holds other catalog databases too (or
+/// holds too much to tell), looking at no more than `limit` entries.
+fn other_databases_line(dir: &Path, chosen: &Path, limit: usize) -> Option<String> {
+    let (found, truncated) = databases_in(dir, limit);
+    let others = found.iter().filter(|p| p.file_name() != chosen.file_name()).count();
+    let name = chosen.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    if others > 0 {
+        Some(format!(
+            "Capture One: this folder holds {others} other catalog database(s); only {name} was imported. To import another one, choose its \
+             .cocatalogdb file"
+        ))
+    } else if truncated {
+        Some(format!(
+            "Capture One: this folder holds more than {limit} files, so not all were looked at; {name} was imported. If another catalog \
+             database is in it, choose that .cocatalogdb file"
+        ))
+    } else {
+        None
+    }
 }
 
 /// [`ensure_read_active`], saying the Capture One import was cancelled.
@@ -78,8 +120,40 @@ fn number(r: &Row, k: &str) -> i64 {
     int(r, k).unwrap_or(0)
 }
 
+/// A record number as stored: a whole number. Text, a fraction or a number past what `i64` holds is none:
+/// rounding it (or reading it as 0) would attach the record to another one.
+fn whole(v: &Value) -> Option<i64> {
+    v.as_i64().or_else(|| v.as_f64().filter(|f| f.is_finite() && f.fract() == 0.0 && f.abs() < 9.0e15).map(|f| f as i64))
+}
+
+/// The record number in `r`'s column `k` ([`whole`]).
+fn id(r: &Row, k: &str) -> Option<i64> {
+    r.get(k).and_then(whole)
+}
+
+/// A column that names another record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Link {
+    /// NULL or no column: it names none.
+    Absent,
+    To(i64),
+    /// Something that isn't a record number: the link can't be followed, and that is reported.
+    Unreadable,
+}
+
+fn link(r: &Row, k: &str) -> Link {
+    match r.get(k) {
+        None | Some(Value::Null) => Link::Absent,
+        Some(v) => whole(v).map_or(Link::Unreadable, Link::To),
+    }
+}
+
 fn by_pk(rows: Vec<Row>) -> HashMap<i64, Row> {
-    rows.into_iter().filter_map(|r| int(&r, "Z_PK").map(|pk| (pk, r))).collect()
+    rows.into_iter().filter_map(|r| id(&r, "Z_PK").map(|pk| (pk, r))).collect()
+}
+
+fn add(n: &mut usize) {
+    *n = n.saturating_add(1);
 }
 
 /// Capture One's colour tags, by `ZCOLOR_TAG_INDEX`, as the library's label names. Orange (2) and pink
@@ -136,12 +210,48 @@ fn location_path(loc: &Row, catalog_dir: &Path) -> Option<String> {
         }
         return Some(dir.to_string_lossy().into());
     }
-    // An absolute location: the root on the system this runs on first, then the other one, then the
-    // volume (macOS).
-    let roots = if cfg!(windows) { ["ZWINROOT", "ZMACROOT", "ZVOLUME"] } else { ["ZMACROOT", "ZWINROOT", "ZVOLUME"] };
-    let root = roots.iter().map(|k| text(loc, k)).find(|r| !r.is_empty())?;
+    let root = root_of(loc)?;
     let relative = relative.trim_start_matches(std::path::MAIN_SEPARATOR);
     Some(if relative.is_empty() { root.to_string() } else { Path::new(root).join(relative).to_string_lossy().into() })
+}
+
+/// An absolute location's root: the one for the system this runs on first, then the other one, then the
+/// volume (macOS).
+fn root_of(loc: &Row) -> Option<&str> {
+    let roots = if cfg!(windows) { ["ZWINROOT", "ZMACROOT", "ZVOLUME"] } else { ["ZMACROOT", "ZWINROOT", "ZVOLUME"] };
+    roots.iter().map(|k| text(loc, k)).find(|r| !r.is_empty())
+}
+
+/// Whether the location has only a volume's name to start from, which is no path: resolving it would look
+/// for the photos under the catalog's own folder.
+fn only_a_volume_name(loc: &Row) -> bool {
+    number(loc, "ZISRELATIVE") == 0 && root_of(loc).is_some_and(|root| !is_absolute_part(root))
+}
+
+/// `part` is written as a drive (`C:…`).
+fn has_drive_form(part: &str) -> bool {
+    part.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) && part.as_bytes().get(1) == Some(&b':')
+}
+
+/// Whether joining `part` to a folder would put a drive in the folder's place. Only Windows has drives: elsewhere `B:W`
+/// is an ordinary name (what the Finder stores for "B/W").
+fn names_a_drive(part: &str) -> bool {
+    cfg!(windows) && has_drive_form(part)
+}
+
+/// Whether a part of the location's folder names a drive.
+fn folder_names_a_drive(loc: &Row) -> bool {
+    let relative = text(loc, "ZRELATIVEPATH");
+    if number(loc, "ZISRELATIVE") != 0 {
+        relative.split(['/', '\\']).any(names_a_drive)
+    } else {
+        names_a_drive(relative.trim_start_matches(['/', '\\']))
+    }
+}
+
+/// A file name the catalog can't have meant as a name in its folder.
+fn is_not_a_plain_name(name: &str) -> bool {
+    name.contains(['/', '\\']) || names_a_drive(name)
 }
 
 fn xml_escape(s: &str) -> String {
@@ -152,50 +262,81 @@ fn xml_escape(s: &str) -> String {
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
-            // XML 1.0 has no other control characters
-            c if (c as u32) < 0x20 && !matches!(c, '\t' | '\n' | '\r') => {}
+            // a literal carriage return reads back as a line feed (XML end-of-line handling)
+            '\r' => out.push_str("&#13;"),
+            // XML 1.0 has no other control characters, nor U+FFFE and U+FFFF, even as references
+            c if (c < '\u{20}' && !matches!(c, '\t' | '\n')) || matches!(c, '\u{FFFE}' | '\u{FFFF}') => {}
             c => out.push(c),
         }
     }
     out
 }
 
+/// The variant's IPTC columns that become an XMP text property, and that property.
+const IPTC_SIMPLE: &[(&str, &str)] = &[
+    ("photoshop:Headline", "ZCONTENT_HEADLINE"),
+    ("photoshop:CaptionWriter", "ZCONTENT_DESCRIPTIONWRITER"),
+    ("photoshop:City", "ZIMAGE_CITY"),
+    ("photoshop:State", "ZIMAGE_STATE"),
+    ("photoshop:Country", "ZIMAGE_COUNTRY"),
+    ("photoshop:Instructions", "ZSTATUS_INSTRUCTIONS"),
+    ("photoshop:TransmissionReference", "ZSTATUS_JOBIDENTIFIER"),
+    ("photoshop:Credit", "ZSTATUS_PROVIDER"),
+    ("photoshop:Source", "ZSTATUS_SOURCE"),
+    ("photoshop:Category", "ZCONTENT_CATEGORY"),
+    ("photoshop:AuthorsPosition", "ZCONTACT_CREATORSTITLE"),
+    ("Iptc4xmpCore:Location", "ZIMAGE_LOCATION"),
+    ("Iptc4xmpCore:CountryCode", "ZIMAGE_ISOCOUNTRYCODE"),
+    ("Iptc4xmpCore:IntellectualGenre", "ZIMAGE_INTELLECTUALGENRE"),
+];
+/// The ones that become a language alternative.
+const IPTC_ALT: &[(&str, &str)] = &[
+    ("dc:title", "ZSTATUS_TITLE"),
+    ("dc:description", "ZCONTENT_DESCRIPTION"),
+    ("dc:rights", "ZSTATUS_COPYRIGHTNOTICE"),
+    ("xmpRights:UsageTerms", "ZSTATUS_USAGETERMS"),
+];
+const IPTC_CREATOR: &str = "ZCONTACT_CREATOR";
+const KEYWORDS: &str = "ZCONTENT_KEYWORDS";
+/// Columns kept in the packet (and so in the import's archive) that the library has no field for, with the
+/// names Capture One shows.
+const NO_LIBRARY_FIELD: &[(&str, &str)] = &[
+    ("ZSTATUS_PROVIDER", "Credit"),
+    ("ZSTATUS_SOURCE", "Source"),
+    ("ZSTATUS_INSTRUCTIONS", "Instructions"),
+    ("ZSTATUS_JOBIDENTIFIER", "Job ID"),
+    ("ZIMAGE_INTELLECTUALGENRE", "Genre"),
+];
+/// The column prefixes of the IPTC groups (Contact, Content, Image, Status): text in one of these that isn't
+/// mapped is something the person typed that doesn't come across.
+const IPTC_GROUPS: &[&str] = &["ZCONTACT_", "ZCONTENT_", "ZIMAGE_", "ZSTATUS_"];
+
+fn is_unmapped_iptc(column: &str) -> bool {
+    IPTC_GROUPS.iter().any(|g| column.starts_with(g))
+        && column != IPTC_CREATOR
+        && column != KEYWORDS
+        && !IPTC_SIMPLE.iter().chain(IPTC_ALT).any(|(_, c)| *c == column)
+}
+
+/// `ZCONTACT_EMAIL` as `contact email`.
+fn column_words(column: &str) -> String {
+    column.strip_prefix('Z').unwrap_or(column).replace('_', " ").to_lowercase()
+}
+
 /// IPTC fields of a variant as an XMP packet, which the sidecar reader merges like any other XMP.
 fn iptc_xmp(meta: &dyn Fn(&str) -> Option<String>) -> String {
-    let simple = [
-        ("photoshop:Headline", "ZCONTENT_HEADLINE"),
-        ("photoshop:CaptionWriter", "ZCONTENT_DESCRIPTIONWRITER"),
-        ("photoshop:City", "ZIMAGE_CITY"),
-        ("photoshop:State", "ZIMAGE_STATE"),
-        ("photoshop:Country", "ZIMAGE_COUNTRY"),
-        ("photoshop:Instructions", "ZSTATUS_INSTRUCTIONS"),
-        ("photoshop:TransmissionReference", "ZSTATUS_JOBIDENTIFIER"),
-        ("photoshop:Credit", "ZSTATUS_PROVIDER"),
-        ("photoshop:Source", "ZSTATUS_SOURCE"),
-        ("photoshop:Category", "ZCONTENT_CATEGORY"),
-        ("photoshop:AuthorsPosition", "ZCONTACT_CREATORSTITLE"),
-        ("Iptc4xmpCore:Location", "ZIMAGE_LOCATION"),
-        ("Iptc4xmpCore:CountryCode", "ZIMAGE_ISOCOUNTRYCODE"),
-        ("Iptc4xmpCore:IntellectualGenre", "ZIMAGE_INTELLECTUALGENRE"),
-    ];
-    let alt = [
-        ("dc:title", "ZSTATUS_TITLE"),
-        ("dc:description", "ZCONTENT_DESCRIPTION"),
-        ("dc:rights", "ZSTATUS_COPYRIGHTNOTICE"),
-        ("xmpRights:UsageTerms", "ZSTATUS_USAGETERMS"),
-    ];
     let mut body = String::new();
-    for (tag, col) in simple {
+    for (tag, col) in IPTC_SIMPLE {
         if let Some(v) = meta(col) {
             body.push_str(&format!("<{tag}>{}</{tag}>", xml_escape(&v)));
         }
     }
-    for (tag, col) in alt {
+    for (tag, col) in IPTC_ALT {
         if let Some(v) = meta(col) {
             body.push_str(&format!("<{tag}><rdf:Alt><rdf:li xml:lang=\"x-default\">{}</rdf:li></rdf:Alt></{tag}>", xml_escape(&v)));
         }
     }
-    if let Some(v) = meta("ZCONTACT_CREATOR") {
+    if let Some(v) = meta(IPTC_CREATOR) {
         let names: String =
             v.split([';', '\n']).map(str::trim).filter(|n| !n.is_empty()).map(|n| format!("<rdf:li>{}</rdf:li>", xml_escape(n))).collect();
         if !names.is_empty() {
@@ -222,58 +363,199 @@ fn without_order(entry: &str) -> &str {
     }
 }
 
+/// What was cut from one photo's keywords.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct KeywordCuts {
+    /// The field held more than [`MAX_KEYWORDS`].
+    too_many: bool,
+    /// A keyword was more than [`MAX_LEVELS`] deep.
+    too_deep: bool,
+    /// A keyword's parents in the tree loop back on each other.
+    looped: bool,
+}
+
 /// Keyword paths (`a|b|c`) for a variant's keyword field (`ZCONTENT_KEYWORDS`). Capture One lists
 /// every keyword with its full path, and the parents of an assigned keyword as entries of their own;
 /// those parents are dropped, as the library implies them from the path. A bare name that is one
 /// keyword of the catalog's keyword tree gets its parents from the tree; anything else is kept as
-/// written. The flag says the field held more than [`MAX_KEYWORDS`] and was cut there.
-fn keyword_paths(field: &str, tree: &HashMap<i64, Row>, by_name: &HashMap<String, Vec<i64>>) -> (Vec<String>, bool) {
+/// written. Keywords that differ only in case are one, as everywhere in the library (the first
+/// spelling stays). `charge` is told the bytes of each keyword kept, and fails past the read's budget.
+fn keyword_paths(
+    field: &str,
+    tree: &HashMap<i64, Row>,
+    by_name: &HashMap<String, Vec<i64>>,
+    charge: &dyn Fn(usize) -> Result<(), String>,
+) -> Result<(Vec<String>, KeywordCuts), String> {
     // (in time linear in the field: a hostile field can hold millions of entries)
     let mut out: Vec<String> = Vec::new();
+    let mut entries: HashSet<String> = HashSet::new();
     let mut seen: HashSet<String> = HashSet::new();
-    let mut cut = false;
+    let mut cuts = KeywordCuts::default();
     for entry in field.split([',', '\n', '\r']).map(without_order).map(str::trim).filter(|n| !n.is_empty()) {
         if out.len() >= MAX_KEYWORDS {
-            cut = true;
+            cuts.too_many = true;
             break;
         }
+        // (a repeated entry is not looked up in the tree again)
+        if !entries.insert(entry.to_lowercase()) {
+            continue;
+        }
         let path = if entry.contains('|') {
-            entry.split('|').map(str::trim).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("|")
+            let parts: Vec<&str> = entry.split('|').map(str::trim).filter(|p| !p.is_empty()).collect();
+            let skip = parts.len().saturating_sub(MAX_LEVELS);
+            cuts.too_deep |= skip > 0;
+            parts.get(skip..).unwrap_or_default().join("|")
         } else {
-            tree_path(entry, tree, by_name)
+            tree_path(entry, tree, by_name, &mut cuts)
         };
-        if !path.is_empty() && seen.insert(path.clone()) {
+        if !path.is_empty() && seen.insert(path.to_lowercase()) {
+            charge(path.len().saturating_add(24))?;
             out.push(path);
         }
     }
     // keep only the deepest keywords: `Animals` goes when `Animals|Birds` is there too
-    let parents: HashSet<String> = out.iter().flat_map(|p| p.match_indices('|').filter_map(|(i, _)| p.get(..i)).map(str::to_string)).collect();
-    out.retain(|p| !parents.contains(p));
-    (out, cut)
+    let lower: Vec<String> = out.iter().map(|p| p.to_lowercase()).collect();
+    let parents: HashSet<&str> = lower.iter().flat_map(|p| p.match_indices('|').filter_map(|(i, _)| p.get(..i))).collect();
+    let mut deepest = lower.iter().map(|p| !parents.contains(p.as_str()));
+    out.retain(|_| deepest.next().unwrap_or(true));
+    Ok((out, cuts))
 }
 
 /// The path of a bare keyword name through the catalog's keyword tree, or the name itself when the
 /// tree doesn't hold exactly one keyword of that name.
-fn tree_path(name: &str, tree: &HashMap<i64, Row>, by_name: &HashMap<String, Vec<i64>>) -> String {
+fn tree_path(name: &str, tree: &HashMap<i64, Row>, by_name: &HashMap<String, Vec<i64>>, cuts: &mut KeywordCuts) -> String {
     let Some([only]) = by_name.get(&name.to_lowercase()).map(Vec::as_slice) else { return name.to_string() };
     let mut parts = Vec::new();
     let mut seen = HashSet::new();
-    let mut at = *only;
-    while let Some(k) = tree.get(&at) {
-        if parts.len() >= MAX_DEPTH || !seen.insert(at) {
+    let mut at = Some(*only);
+    while let Some(here) = at
+        && let Some(k) = tree.get(&here)
+    {
+        if !seen.insert(here) {
+            cuts.looped = true;
+            break;
+        }
+        if seen.len() > MAX_LEVELS {
+            cuts.too_deep = true;
             break;
         }
         let part = text(k, "ZNAME").trim();
         if !part.is_empty() {
-            parts.push(part.to_string());
+            parts.push(part);
         }
-        at = number(k, "ZPARENT");
+        at = id(k, "ZPARENT");
     }
     if parts.is_empty() {
         return name.to_string();
     }
     parts.reverse();
     parts.join("|")
+}
+
+/// Columns the reader takes values or links from, by table. A catalog written by another version of
+/// Capture One may name them differently; what such a column holds then reads as unset.
+const EXPECTED_COLUMNS: &[(&str, &[&str])] = &[
+    ("ZENTITIES", &["Z_ENT", "ZNAME"]),
+    ("ZVARIANTMETADATA", &["ZLAYER", "ZBASIC_RATING", "ZCOLOR_TAG_INDEX", KEYWORDS]),
+    ("ZKEYWORD", &["ZNAME", "ZPARENT"]),
+    ("ZCOLLECTION", &["Z_PK", "Z_ENT", "ZNAME", "ZPARENT"]),
+    ("ZDOCUMENTCONTENT", &["ZROOTCOLLECTION"]),
+    ("ZIMAGEINCOLLECTION", &["ZCOLLECTION", "ZIMAGE"]),
+    ("ZVARIANTINCOLLECTION", &["ZCOLLECTION", "ZVARIANT"]),
+    (LAYERS, &["Z_ENT", "ZVARIANT", "ZEXPOSURE", "ZROTATION", "ZCROP", "ZWHITEBALANCE"]),
+];
+const LAYERS: &str = "ZVARIANTLAYER";
+
+/// The expected columns of `table` that none of its rows have (`present`), as `TABLE.COLUMN`; nothing for a
+/// table with no rows.
+fn missing_columns(table: &str, present: &HashSet<&str>) -> Vec<String> {
+    if present.is_empty() {
+        return Vec::new();
+    }
+    EXPECTED_COLUMNS
+        .iter()
+        .filter(|(name, _)| *name == table)
+        .flat_map(|(_, columns)| columns.iter())
+        .filter(|c| !present.contains(**c))
+        .map(|c| format!("{table}.{c}"))
+        .collect()
+}
+
+/// A table the catalog may lack: its rows, whether it is there at all, and what the reader left out of it.
+struct Table {
+    rows: Vec<Row>,
+    present: bool,
+    notes: Vec<String>,
+}
+
+/// What `ZVARIANTLAYER` says about itself, apart from the settings ([`crate::capture_one_develop::read_layers`]).
+#[derive(Default)]
+struct LayerTable {
+    /// Whether the table is there, and whether it has any row.
+    present: bool,
+    rows: bool,
+    columns: HashSet<String>,
+    /// What the reader left out of it.
+    notes: Vec<String>,
+    /// Each variant's camera orientation in quarter turns clockwise (the default layer's `ZROTATION`).
+    camera_turns: HashMap<i64, i64>,
+    /// Layers whose entity or variant number can't be read, and so are no variant's settings.
+    unreadable: usize,
+}
+
+fn read_layer_table(reader: &Reader, default: &HashSet<i64>, cancel: &AtomicBool) -> Result<LayerTable, String> {
+    let mut out = LayerTable::default();
+    reader.each_row(LAYERS, false, false, cancel, |row, _| {
+        out.rows = true;
+        for column in row.keys() {
+            if !out.columns.contains(column) {
+                out.columns.insert(column.clone());
+            }
+        }
+        // (as `read_layers` takes these two: integers only)
+        let unreadable = |k: &str| row.get(k).is_some_and(|v| !v.is_null() && v.as_i64().is_none());
+        if unreadable("Z_ENT") || unreadable("ZVARIANT") {
+            add(&mut out.unreadable);
+        }
+        if let (Some(ent), Some(variant), Some(degrees)) = (
+            row.get("Z_ENT").and_then(Value::as_i64),
+            row.get("ZVARIANT").and_then(Value::as_i64),
+            row.get("ZROTATION").and_then(crate::capture_one_develop::number_of),
+        ) && default.contains(&ent)
+            && degrees.is_finite()
+        {
+            let turns = ((crate::capture_one_develop::ROTATION_SIGN * degrees / 90.0).round() as i64).rem_euclid(4);
+            if turns != 0 {
+                reader.charge(LAYERS, 32)?;
+                out.camera_turns.insert(variant, turns);
+            }
+        }
+        Ok(())
+    })?;
+    out.notes = reader.take_notes();
+    // (a table with no rows is there or not: asked for as a required one, only an absent table fails)
+    out.present = out.rows || !out.notes.is_empty() || reader.each_row(LAYERS, true, false, cancel, |_, _| Ok(())).is_ok();
+    Ok(out)
+}
+
+/// Where a collection stands under the catalog's root.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    /// A user's album or group, with only groups above it.
+    Wanted,
+    /// Not one: a system folder or something under it, or a smart album.
+    LeftOut,
+    /// A record above it is missing or unreadable, or its parents loop: where it belongs can't be told.
+    Lost,
+}
+
+/// Up to five of `names`, quoted, and how many more there are.
+fn named(names: &[String]) -> String {
+    let shown: Vec<String> = names.iter().take(5).map(|n| format!("“{n}”")).collect();
+    match names.len().saturating_sub(shown.len()) {
+        0 => shown.join(", "),
+        more => format!("{} and {more} more", shown.join(", ")),
+    }
 }
 
 /// Read a Capture One catalog for import, counting the tables read in `total` / `done` and stopping
@@ -285,63 +567,160 @@ pub fn read_with_progress(path: &Path, cancel: &AtomicBool, total: &AtomicUsize,
     // absolute: originals inside the catalog are found relative to its folder, and resolving that folder's path
     // against the catalog again (`doc_path::resolve`) would join a relative one twice
     let db_path = std::path::absolute(&db_path).unwrap_or(db_path);
-    let catalog_dir = db_path.parent().map(Path::to_path_buf).unwrap_or_default();
     let (reader, guard) = open_catalog(&db_path, cancel).map_err(|e| e.replace("Lightroom", "Capture One"))?;
-    let table = |name: &str, required: bool| -> Result<Vec<Row>, String> {
+    let mut out = read_opened(&db_path, &reader, &guard, cancel, done)?;
+    if path.is_dir()
+        && let Some(line) = other_databases_line(path, &db_path, SCAN_LIMIT)
+    {
+        out.warnings.push(line);
+    }
+    done.store(total.load(Ordering::Relaxed), Ordering::Relaxed);
+    Ok(out)
+}
+
+/// [`read_with_progress`] of the opened catalog at `db_path`.
+fn read_opened(db_path: &Path, reader: &Reader, guard: &SourceGuard, cancel: &AtomicBool, done: &AtomicUsize) -> Result<CatalogImport, String> {
+    let catalog_dir = db_path.parent().map(Path::to_path_buf).unwrap_or_default();
+    let capture_one = |e: String| e.replace("Lightroom", "Capture One");
+    // what the reader left out of the tables record by record
+    let mut notes: Vec<String> = Vec::new();
+    // expected columns that no row of their table has
+    let mut absent_columns: Vec<String> = Vec::new();
+    let mut table = |name: &str, required: bool| -> Result<Table, String> {
         active(cancel)?;
-        let rows = reader.table(name, required, cancel).map_err(|e| e.replace("Lightroom", "Capture One"))?;
+        let rows = reader.table(name, required, cancel).map_err(capture_one)?;
+        let notes = reader.take_notes();
+        // (a table with no rows is there or not: asked for as a required one, only an absent table fails)
+        let present = required || !rows.is_empty() || !notes.is_empty() || reader.table(name, true, cancel).is_ok();
+        let columns: HashSet<&str> = rows.iter().flat_map(|r| r.keys().map(String::as_str)).collect();
+        absent_columns.extend(missing_columns(name, &columns));
         done.fetch_add(1, Ordering::Relaxed);
-        Ok(rows)
+        Ok(Table { rows, present, notes })
     };
-    let mut warnings = Vec::new();
-    let entities: HashMap<i64, String> =
-        table("ZENTITIES", false)?.iter().filter_map(|r| Some((int(r, "Z_ENT")?, text(r, "ZNAME").to_string()))).collect();
-    let images = table("ZIMAGE", true)?;
-    let locations = by_pk(table("ZPATHLOCATION", true)?);
-    let variants = table("ZVARIANT", true)?;
-    let metadata: HashMap<i64, Row> = table("ZVARIANTMETADATA", false)?.into_iter().filter_map(|r| Some((int(&r, "ZLAYER")?, r))).collect();
-    let keyword_tree = by_pk(table("ZKEYWORD", false)?);
-    let collections = table("ZCOLLECTION", false)?;
-    let image_members = table("ZIMAGEINCOLLECTION", false)?;
-    let variant_members = table("ZVARIANTINCOLLECTION", false)?;
-    let positions = table("ZIMAGEINCOLLECTIONPROPERTIES", false)?;
-    let documents = table("ZDOCUMENTCONTENT", false)?;
+    let entity_table = table("ZENTITIES", false)?;
+    let entities_unread = !entity_table.notes.is_empty();
+    let entities: HashMap<i64, String> = entity_table.rows.iter().filter_map(|r| Some((id(r, "Z_ENT")?, text(r, "ZNAME").to_string()))).collect();
+    let image_table = table("ZIMAGE", true)?;
+    let location_table = table("ZPATHLOCATION", true)?;
+    let variant_table = table("ZVARIANT", true)?;
+    let metadata_table = table("ZVARIANTMETADATA", false)?;
+    let mut keyword_table = table("ZKEYWORD", false)?;
+    let collection_table = table("ZCOLLECTION", false)?;
+    let image_member_table = table("ZIMAGEINCOLLECTION", false)?;
+    let variant_member_table = table("ZVARIANTINCOLLECTION", false)?;
+    let position_table = table("ZIMAGEINCOLLECTIONPROPERTIES", false)?;
+    let document_table = table("ZDOCUMENTCONTENT", false)?;
+    for t in [
+        &entity_table,
+        &image_table,
+        &location_table,
+        &variant_table,
+        &metadata_table,
+        &keyword_table,
+        &collection_table,
+        &image_member_table,
+        &variant_member_table,
+        &position_table,
+        &document_table,
+    ] {
+        notes.extend(t.notes.iter().cloned());
+    }
+    let images = image_table.rows;
+    let locations = by_pk(location_table.rows);
+    let variants = variant_table.rows;
+    let positions = position_table.rows;
     active(cancel)?;
-    let layers = crate::capture_one_develop::read_layers(&reader, &entities, cancel).map_err(|e| e.replace("Lightroom", "Capture One"))?;
+    let entity_numbers = |name: &str| entities.iter().filter(|(_, n)| n.as_str() == name).map(|(e, _)| *e).collect::<HashSet<i64>>();
+    let default_layers = entity_numbers("VariantDefaultLayer");
+    let layers_named = !default_layers.is_empty() && !entity_numbers("VariantAdjustmentLayer").is_empty();
+    let mut layer_table = read_layer_table(reader, &default_layers, cancel).map_err(capture_one)?;
+    let layers = crate::capture_one_develop::read_layers(reader, &entities, cancel).map_err(capture_one)?;
+    let mut layer_notes = std::mem::take(&mut layer_table.notes);
+    layer_notes.extend(reader.take_notes());
+    let layers_unread = !layer_notes.is_empty();
+    notes.extend(layer_notes);
+    let layer_columns = missing_columns(LAYERS, &layer_table.columns.iter().map(String::as_str).collect());
+    // (a single variant with a value that couldn't be read says so itself: `CaptureOneDevelop::unreadable`)
+    let develop_read =
+        layer_table.rows && layers_named && !layers_unread && !entities_unread && layer_table.unreadable == 0 && layer_columns.is_empty();
+    absent_columns.extend(layer_columns);
     done.fetch_add(1, Ordering::Relaxed);
-    let mut not_imported: BTreeMap<String, usize> = BTreeMap::new();
-    let mut levels_too_close = 0usize;
-    let mut levels_unreadable = 0usize;
-    let mut film_curve_unreadable = 0usize;
+
+    // records whose own number, or a link to another record, can't be read
+    let mut bad_records = layer_table.unreadable;
+    let mut metadata: HashMap<i64, &Row> = HashMap::new();
+    for row in &metadata_table.rows {
+        match link(row, "ZLAYER") {
+            Link::To(layer) => {
+                metadata.insert(layer, row);
+            }
+            Link::Unreadable => add(&mut bad_records),
+            Link::Absent => {}
+        }
+    }
+    for k in &keyword_table.rows {
+        if id(k, "Z_PK").is_none() || link(k, "ZPARENT") == Link::Unreadable {
+            add(&mut bad_records);
+        }
+    }
+    let keyword_tree = by_pk(std::mem::take(&mut keyword_table.rows));
     let mut keyword_names: HashMap<String, Vec<i64>> = HashMap::new();
     for (pk, k) in &keyword_tree {
         keyword_names.entry(text(k, "ZNAME").trim().to_lowercase()).or_default().push(*pk);
     }
 
+    let mut warnings: Vec<String> = Vec::new();
+    let mut not_imported: BTreeMap<String, usize> = BTreeMap::new();
+    let mut levels_too_close = 0usize;
+    let mut levels_unreadable = 0usize;
+    let mut film_curve_unreadable = 0usize;
     let mut by_image: BTreeMap<i64, Vec<&Row>> = BTreeMap::new();
     for v in &variants {
-        by_image.entry(number(v, "ZIMAGE")).or_default().push(v);
+        match link(v, "ZIMAGE") {
+            Link::To(image) => by_image.entry(image).or_default().push(v),
+            Link::Unreadable => add(&mut bad_records),
+            Link::Absent => {}
+        }
     }
     for list in by_image.values_mut() {
         list.sort_by_key(|v| (number(v, "ZINDEX"), number(v, "Z_PK")));
     }
     let mut primary: HashMap<i64, i64> = HashMap::new();
+    // each variant's image, and its place among that image's variants
+    let mut variant_places: HashMap<i64, (i64, usize)> = HashMap::new();
+    let mut image_keys: HashSet<i64> = HashSet::new();
+    let mut variant_keys: HashSet<i64> = HashSet::new();
+    let mut repeated_variants = 0usize;
     let mut photos = Vec::new();
     let mut skipped = Vec::new();
     let mut trashed = 0usize;
+    let mut volume_only = 0usize;
+    // (one line for them all: a hostile catalog can name one location from any number of images)
+    let mut drive_named = 0usize;
+    let mut drive_examples: Vec<String> = Vec::new();
     let mut unlabelled: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut without_field: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut without_field_photos = 0usize;
+    let mut unmapped_iptc: BTreeMap<String, usize> = BTreeMap::new();
+    let mut matched_metadata = false;
     let mut keywords_cut = 0usize;
+    let mut keywords_deep = 0usize;
+    let mut keywords_looped = 0usize;
     for image in &images {
         active(cancel)?;
         // (Core Data keys are positive; 0 would read as "no master" below)
-        let Some(image_pk) = int(image, "Z_PK").filter(|pk| *pk > 0) else { continue };
+        let Some(image_pk) = id(image, "Z_PK").filter(|pk| *pk > 0) else {
+            add(&mut bad_records);
+            continue;
+        };
         if number(image, "ZISTRASHED") != 0 {
             trashed = trashed.saturating_add(1);
             continue;
         }
         let file_name = text(image, "ZIMAGEFILENAME");
-        let folder = locations.get(&number(image, "ZIMAGELOCATION")).and_then(|loc| location_path(loc, &catalog_dir));
-        let Some(folder) = folder else {
+        let location = id(image, "ZIMAGELOCATION").and_then(|at| locations.get(&at));
+        let folder = location.and_then(|loc| location_path(loc, &catalog_dir));
+        let (Some(location), Some(folder)) = (location, folder) else {
             skipped.push(SkippedImage { image: image_pk, reason: SkipReason::MissingFolder });
             continue;
         };
@@ -350,10 +729,22 @@ pub fn read_with_progress(path: &Path, cancel: &AtomicBool, total: &AtomicUsize,
             continue;
         }
         let stored = Path::new(&folder).join(file_name).to_string_lossy().to_string();
-        let (path, original) = match crate::doc_path::resolve(&stored, Some(&db_path)) {
-            Ok(found) => (found.to_string_lossy().to_string(), Original::Local),
-            Err(crate::doc_path::NotFollowed::NotHere) => (stored, Original::NotHere),
-            Err(crate::doc_path::NotFollowed::Refused(why)) => (stored, Original::Refused(why.to_string())),
+        let (path, original) = if is_not_a_plain_name(file_name) || folder_names_a_drive(location) {
+            let why = "its folder or file name names a drive";
+            add(&mut drive_named);
+            if drive_examples.len() < 3 {
+                drive_examples.push(stored.clone());
+            }
+            (stored, Original::Refused(why.to_string()))
+        } else if only_a_volume_name(location) {
+            add(&mut volume_only);
+            (stored, Original::NotHere)
+        } else {
+            match crate::doc_path::resolve(&stored, Some(db_path)) {
+                Ok(found) => (found.to_string_lossy().to_string(), Original::Local),
+                Err(crate::doc_path::NotFollowed::NotHere) => (stored, Original::NotHere),
+                Err(crate::doc_path::NotFollowed::Refused(why)) => (stored, Original::Refused(why.to_string())),
+            }
         };
         let format = Path::new(file_name).extension().map(|e| e.to_string_lossy().to_uppercase()).unwrap_or_default();
         // ZWIDTH / ZHEIGHT are the file's pixels (ZPIXELWIDTH is the sensor's pixel pitch in µm)
@@ -362,18 +753,39 @@ pub fn read_with_progress(path: &Path, cancel: &AtomicBool, total: &AtomicUsize,
         let on_disk = original == Original::Local && Path::new(&path).is_file();
         let captured = catalog_capture_time(on_disk, image.get("ZEXP_DATE").and_then(Value::as_f64));
         let (camera_make, camera_model) = camera(image);
-        let image_variants = by_image.get(&image_pk).cloned().unwrap_or_default();
-        if image_variants.is_empty() {
+        let Some(image_variants) = by_image.get(&image_pk) else {
             skipped.push(SkippedImage { image: image_pk, reason: SkipReason::MissingFile });
             continue;
+        };
+        // (each image record would get every variant again: refused before that multiplies)
+        if !image_keys.insert(image_pk) {
+            return Err(format!(
+                "Capture One: the catalog lists image {image_pk} more than once, so it is damaged and nothing was imported. Check and repair \
+                 it in Capture One, or restore it from a backup, then import it again"
+            ));
         }
         let mut master = 0;
         for (n, variant) in image_variants.iter().enumerate() {
-            let Some(variant_pk) = int(variant, "Z_PK").filter(|pk| *pk > 0) else { continue };
+            active(cancel)?;
+            let Some(variant_pk) = id(variant, "Z_PK").filter(|pk| *pk > 0) else {
+                add(&mut bad_records);
+                continue;
+            };
+            if !variant_keys.insert(variant_pk) {
+                add(&mut repeated_variants);
+                continue;
+            }
             // Metadata hangs off a layer: the combined layer is what Capture One shows, the
             // adjustment and default layers fill in what it leaves empty.
-            let chain: Vec<&Row> =
-                ["ZCOMBINEDSETTINGS", "ZADJUSTMENTLAYER", "ZDEFAULTLAYER"].iter().filter_map(|k| metadata.get(&number(variant, k))).collect();
+            let mut chain: Vec<&Row> = Vec::new();
+            for column in ["ZCOMBINEDSETTINGS", "ZADJUSTMENTLAYER", "ZDEFAULTLAYER"] {
+                match link(variant, column) {
+                    Link::To(layer) => chain.extend(metadata.get(&layer).copied()),
+                    Link::Unreadable => add(&mut bad_records),
+                    Link::Absent => {}
+                }
+            }
+            matched_metadata |= !chain.is_empty();
             let meta = |col: &str| -> Option<String> {
                 chain.iter().filter_map(|m| m.get(col)).find_map(|v| match v {
                     Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
@@ -392,6 +804,25 @@ pub fn read_with_progress(path: &Path, cancel: &AtomicBool, total: &AtomicUsize,
                 }
                 _ => "",
             };
+            let mut no_field = false;
+            for (column, name) in NO_LIBRARY_FIELD {
+                if meta(column).is_some() {
+                    add(without_field.entry(name).or_default());
+                    no_field = true;
+                }
+            }
+            if no_field {
+                add(&mut without_field_photos);
+            }
+            let unmapped: BTreeSet<&str> = chain
+                .iter()
+                .flat_map(|m| m.iter())
+                .filter(|(column, v)| is_unmapped_iptc(column) && v.as_str().is_some_and(|s| !s.trim().is_empty()))
+                .map(|(column, _)| column.as_str())
+                .collect();
+            for column in unmapped {
+                add(unmapped_iptc.entry(column_words(column)).or_default());
+            }
             let mut row = json!({
                 "id_local": variant_pk,
                 "masterImage": master,
@@ -409,21 +840,43 @@ pub fn read_with_progress(path: &Path, cancel: &AtomicBool, total: &AtomicUsize,
                 // when the settings last changed (Core Data seconds since 2001, as Lightroom's touch time): the edit date
                 "touchTime": image.get("ZSETTINGSMODIFICATIONDATE").and_then(Value::as_f64),
             });
-            if master != 0
-                && let Some(obj) = row.as_object_mut()
-            {
-                obj.insert("copyName".into(), json!(format!("Variant {}", n.saturating_add(1))));
+            if let Some(obj) = row.as_object_mut() {
+                if master != 0 {
+                    obj.insert("copyName".into(), json!(format!("Variant {}", n.saturating_add(1))));
+                }
+                // a camera held on its side: the size above is the stored one, and the record's is upright, as
+                // Lightroom's orientation codes say it
+                match layer_table.camera_turns.get(&variant_pk) {
+                    Some(1) => {
+                        obj.insert("orientation".into(), json!("BC"));
+                    }
+                    Some(3) => {
+                        obj.insert("orientation".into(), json!("DA"));
+                    }
+                    _ => {}
+                }
             }
             let image_row: Row = serde_json::from_value(row).map_err(|e| e.to_string())?;
-            let (keywords, cut) = meta("ZCONTENT_KEYWORDS").map(|k| keyword_paths(&k, &keyword_tree, &keyword_names)).unwrap_or_default();
-            if cut {
+            // Layers shared by many variants are copied for each: what a photo keeps counts against the read's budget.
+            let charge = |bytes: usize| reader.charge("Capture One photos", bytes);
+            let (keywords, cuts) = match meta(KEYWORDS) {
+                Some(field) => keyword_paths(&field, &keyword_tree, &keyword_names, &charge)?,
+                None => Default::default(),
+            };
+            if cuts.too_many {
                 keywords_cut = keywords_cut.saturating_add(1);
+            }
+            if cuts.too_deep {
+                add(&mut keywords_deep);
+            }
+            if cuts.looped {
+                add(&mut keywords_looped);
             }
             let uuid = text(variant, "ZVARIANTUUID");
             let develop = layers
                 .get(&variant_pk)
                 .map(|l| crate::capture_one_develop::develop_of(l, [width as f64, height as f64], (camera_make, camera_model)))
-                .filter(|d| !d.is_empty() || !d.not_imported.is_empty() || d.levels_unreadable || d.film_curve_unreadable);
+                .filter(|d| !d.is_empty() || !d.not_imported.is_empty() || d.unreadable);
             for tool in develop.iter().flat_map(|d| &d.not_imported) {
                 let count = not_imported.entry(tool.clone()).or_default();
                 *count = count.saturating_add(1);
@@ -437,13 +890,17 @@ pub fn read_with_progress(path: &Path, cancel: &AtomicBool, total: &AtomicUsize,
             if develop.as_ref().is_some_and(|d| d.levels_unreadable) {
                 levels_unreadable = levels_unreadable.saturating_add(1);
             }
+            let xmp = iptc_xmp(&meta);
+            let texts = [path.len(), format.len(), camera_make.len(), camera_model.len(), text(image, "ZCAMERA_LENS").len(), uuid.len(), xmp.len()];
+            charge(texts.iter().fold(1024, |sum: usize, n| sum.saturating_add(*n)))?;
+            variant_places.insert(variant_pk, (image_pk, n));
             photos.push(CatalogPhoto {
                 source_id: variant_pk,
                 uuid: if uuid.is_empty() { String::new() } else { format!("c1:{uuid}") },
                 path: path.clone(),
                 image: image_row,
                 settings: String::new(),
-                xmp: iptc_xmp(&meta),
+                xmp,
                 keywords,
                 history: Vec::new(),
                 snapshots: Vec::new(),
@@ -462,9 +919,39 @@ pub fn read_with_progress(path: &Path, cancel: &AtomicBool, total: &AtomicUsize,
     if trashed > 0 {
         warnings.push(format!("{trashed} image(s) in Capture One's catalog trash were left out"));
     }
+    if drive_named > 0 {
+        warnings.push(format!(
+            "Capture One: {drive_named} image(s) have a folder or file name that names a drive; they are not opened, and are listed as \
+             missing and not added, e.g. {}",
+            drive_examples.join(", ")
+        ));
+    }
+    if volume_only > 0 {
+        warnings.push(format!(
+            "Capture One: {volume_only} image(s) are on a drive the catalog names only by its volume name, with no path to it; they are listed \
+             as missing. Find them once the drive is connected"
+        ));
+    }
+    if repeated_variants > 0 {
+        warnings.push(format!(
+            "Capture One: {repeated_variants} variant record(s) repeat the record number of another and were left out. Check the catalog in \
+             Capture One and import it again"
+        ));
+    }
     if keywords_cut > 0 {
         warnings.push(format!(
             "{keywords_cut} photo(s) had more than {MAX_KEYWORDS} keywords in Capture One; only the first {MAX_KEYWORDS} of each were imported"
+        ));
+    }
+    if keywords_deep > 0 {
+        warnings.push(format!(
+            "{keywords_deep} photo(s) had a keyword more than {MAX_LEVELS} levels deep in Capture One; its nearest {MAX_LEVELS} levels were imported"
+        ));
+    }
+    if keywords_looped > 0 {
+        warnings.push(format!(
+            "{keywords_looped} photo(s) had a keyword whose parents loop in Capture One's keyword list; it was imported with the levels up to the \
+             loop. Move the keyword in Capture One and import again to get the rest"
         ));
     }
     for (colour, count) in unlabelled {
@@ -489,19 +976,53 @@ pub fn read_with_progress(path: &Path, cancel: &AtomicBool, total: &AtomicUsize,
             lcc_develop::LEVELS_MIN_GAP
         ));
     }
+    if without_field_photos > 0 {
+        let fields: Vec<&str> = NO_LIBRARY_FIELD.iter().map(|(_, name)| *name).filter(|name| without_field.contains_key(name)).collect();
+        warnings.push(format!(
+            "Capture One {}: filled in on {without_field_photos} photo(s), not imported because the library has no field for this. Keep your \
+             Capture One catalog if you need it",
+            fields.join(", ")
+        ));
+    }
+    if !unmapped_iptc.is_empty() {
+        let mut fields: Vec<(String, usize)> = unmapped_iptc.into_iter().collect();
+        fields.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let more = fields.len().saturating_sub(5);
+        let mut list: Vec<String> = fields.into_iter().take(5).map(|(name, count)| format!("{name} ({count} photo(s))")).collect();
+        if more > 0 {
+            list.push(format!("{more} more"));
+        }
+        warnings
+            .push(format!("Capture One metadata the import doesn't bring across: {}. Keep your Capture One catalog if you need it", list.join(", ")));
+    }
 
-    let kinds: HashMap<i64, String> = collections
-        .iter()
-        .filter_map(|c| {
-            let ent = int(c, "Z_ENT")?;
-            Some((int(c, "Z_PK")?, entities.get(&ent).cloned().unwrap_or_default()))
-        })
-        .collect();
-    let roots: HashSet<i64> = documents.iter().filter_map(|d| int(d, "ZROOTCOLLECTION")).collect();
-    let by_id: HashMap<i64, &Row> = collections.iter().filter_map(|c| Some((int(c, "Z_PK")?, c))).collect();
+    let mut kinds: HashMap<i64, &str> = HashMap::new();
+    let mut by_id: HashMap<i64, &Row> = HashMap::new();
+    for c in &collection_table.rows {
+        let Some(pk) = id(c, "Z_PK") else {
+            add(&mut bad_records);
+            continue;
+        };
+        by_id.insert(pk, c);
+        if link(c, "Z_ENT") == Link::Unreadable {
+            add(&mut bad_records);
+        }
+        kinds.insert(pk, id(c, "Z_ENT").and_then(|ent| entities.get(&ent)).map_or("", String::as_str));
+    }
+    let mut roots: HashSet<i64> = HashSet::new();
+    for d in &document_table.rows {
+        match link(d, "ZROOTCOLLECTION") {
+            Link::To(root) => {
+                roots.insert(root);
+            }
+            Link::Unreadable => add(&mut bad_records),
+            Link::Absent => {}
+        }
+    }
     // Capture One's own folders, named by the collections that use them (the root names Recent
     // Imports, Recent Captures, All Images and the trash this way).
-    let system: HashSet<i64> = collections
+    let system: HashSet<i64> = collection_table
+        .rows
         .iter()
         .flat_map(|c| {
             [
@@ -514,110 +1035,276 @@ pub fn read_with_progress(path: &Path, cancel: &AtomicBool, total: &AtomicUsize,
                 "ZMOVETOCOLLECTION",
             ]
             .into_iter()
-            .filter_map(|k| int(c, k).filter(|id| *id > 0))
+            .filter_map(|k| id(c, k).filter(|id| *id > 0))
         })
         .collect();
     // A user's group is stored as a VirtualFolderCollection, like Recent Imports; only the ones
     // Capture One doesn't use itself are groups.
-    let is_group = |id: i64| match kinds.get(&id).map(String::as_str) {
+    let is_group = |at: i64| match kinds.get(&at).copied() {
         Some("ProjectCollection" | "Collection") => true,
-        Some("VirtualFolderCollection") => !system.contains(&id),
+        Some("VirtualFolderCollection") => !system.contains(&at),
         _ => false,
+    };
+    // (NULL: at the top, as the root is)
+    let parent_of = |c: &Row| match link(c, "ZPARENT") {
+        Link::Absent => Some(0),
+        Link::To(parent) => Some(parent),
+        Link::Unreadable => None,
     };
     // A collection is imported when it is an album or a group and every collection above it, up to
     // the catalog's root, is a group: albums under Recent Imports and other system folders stay out.
-    let wanted = |id: i64| -> bool {
-        let mut at = id;
+    let place = |start: i64| -> Place {
+        let mut at = start;
         let mut seen = HashSet::new();
         loop {
             if roots.contains(&at) || at <= 0 {
-                return at != id;
+                return if at != start { Place::Wanted } else { Place::LeftOut };
             }
             if seen.len() >= MAX_DEPTH || !seen.insert(at) {
-                return false;
+                return Place::Lost;
             }
-            let ok = if at == id { is_group(at) || kinds.get(&at).is_some_and(|k| k == "AlbumCollection") } else { is_group(at) };
+            let Some(c) = by_id.get(&at) else { return Place::Lost };
+            let ok = is_group(at) || (at == start && kinds.get(&at).is_some_and(|k| *k == "AlbumCollection"));
             if !ok {
-                return false;
+                return Place::LeftOut;
             }
-            at = by_id.get(&at).map_or(0, |c| number(c, "ZPARENT"));
+            let Some(parent) = parent_of(c) else { return Place::Lost };
+            at = parent;
         }
     };
+    // the collections that hold a photo or another collection
+    let holding: HashSet<i64> = image_member_table
+        .rows
+        .iter()
+        .chain(&variant_member_table.rows)
+        .filter_map(|m| id(m, "ZCOLLECTION"))
+        .chain(collection_table.rows.iter().filter_map(|c| id(c, "ZPARENT")))
+        .collect();
     let mut out_collections = Vec::new();
     let mut kept = HashSet::new();
-    for c in &collections {
-        let Some(id) = int(c, "Z_PK") else { continue };
-        let kind = kinds.get(&id).map(String::as_str).unwrap_or("");
+    let mut unknown_kind = Vec::new();
+    let mut lost = Vec::new();
+    for c in &collection_table.rows {
+        let Some(pk) = id(c, "Z_PK") else { continue };
+        if link(c, "ZPARENT") == Link::Unreadable {
+            add(&mut bad_records);
+        }
+        let kind = kinds.get(&pk).copied().unwrap_or("");
+        let name = text(c, "ZNAME").trim();
+        let name = if name.is_empty() { "Untitled" } else { name };
+        // under the catalog's root or one of the user's groups
+        let users = || parent_of(c).is_some_and(|p| roots.contains(&p) || p <= 0 || (is_group(p) && place(p) == Place::Wanted));
         if kind == "SmartCollection" {
-            // only the user's own (under the root or their projects and groups), not the built-in ones
-            let parent = number(c, "ZPARENT");
-            if roots.contains(&parent) || (is_group(parent) && wanted(parent)) {
-                warnings.push(format!("smart album “{}”: its search rules aren't read yet; not imported", text(c, "ZNAME")));
+            // only the user's own, not the built-in ones
+            if parent_of(c).is_some_and(|p| roots.contains(&p) || (is_group(p) && place(p) == Place::Wanted)) {
+                warnings.push(format!("smart album “{name}”: its search rules aren't read yet; not imported"));
             }
             continue;
         }
-        if !wanted(id) {
+        let group = is_group(pk);
+        if !group && kind != "AlbumCollection" {
+            if kind != "VirtualFolderCollection" && !roots.contains(&pk) && !system.contains(&pk) && holding.contains(&pk) && users() {
+                unknown_kind.push(name.to_string());
+            }
             continue;
         }
-        let parent = number(c, "ZPARENT");
+        match place(pk) {
+            Place::Wanted => {}
+            Place::LeftOut => continue,
+            Place::Lost => {
+                lost.push(name.to_string());
+                continue;
+            }
+        }
+        let parent = parent_of(c).unwrap_or(0);
         let parent = if roots.contains(&parent) || parent < 0 { 0 } else { parent };
-        let group = is_group(id);
         let creation = if group { "com.adobe.ag.library.group" } else { "com.adobe.ag.library.collection" };
-        let name = text(c, "ZNAME").trim();
-        let name = if name.is_empty() { "Untitled" } else { name };
         out_collections.push(
-            serde_json::from_value::<Row>(json!({"id_local": id, "name": name, "parent": parent, "creationId": creation}))
+            serde_json::from_value::<Row>(json!({"id_local": pk, "name": name, "parent": parent, "creationId": creation}))
                 .map_err(|e| e.to_string())?,
         );
         // a project or group lists the images of the albums in it as its own; only albums hold photos here
         if !group {
-            kept.insert(id);
+            kept.insert(pk);
         }
     }
+    if !unknown_kind.is_empty() {
+        warnings.push(format!(
+            "Capture One: {} collection(s) are of a kind the app doesn't know and were not imported: {}. Keep your Capture One catalog if you \
+             need them",
+            unknown_kind.len(),
+            named(&unknown_kind)
+        ));
+    }
+    if !lost.is_empty() {
+        warnings.push(format!(
+            "Capture One: {} album(s) or group(s) were not imported because a group above them is missing or damaged: {}. Check the catalog in \
+             Capture One and import it again",
+            lost.len(),
+            named(&lost)
+        ));
+    }
+
     let position: HashMap<(i64, i64), i64> =
-        positions.iter().filter_map(|p| Some(((number(p, "ZCOLLECTION"), number(p, "ZIMAGE")), int(p, "ZMANUALSORTINDEX")?))).collect();
+        positions.iter().filter_map(|p| Some(((id(p, "ZCOLLECTION")?, id(p, "ZIMAGE")?), int(p, "ZMANUALSORTINDEX")?))).collect();
+    // (collection, image or variant) of each membership row
+    let mut links = |rows: &[Row], column: &str| -> Vec<(i64, i64, i64)> {
+        rows.iter()
+            .filter_map(|m| match (link(m, "ZCOLLECTION"), link(m, column)) {
+                (Link::To(collection), Link::To(target)) => Some((collection, target, number(m, "Z_PK"))),
+                (Link::Unreadable, _) | (_, Link::Unreadable) => {
+                    add(&mut bad_records);
+                    None
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let image_members = links(&image_member_table.rows, "ZIMAGE");
+    let variant_members = links(&variant_member_table.rows, "ZVARIANT");
+    let image_rows: HashMap<(i64, i64), i64> = image_members.iter().map(|(collection, image, pk)| ((*collection, *image), *pk)).collect();
+    // Where a variant goes in an album: with its image, in the order the user arranged the images (after those,
+    // the images in the order they were added), and the variants of one image in their own order. A variant
+    // whose image isn't placed in the album comes last. Positions sort as text, so they are padded.
+    let order = |collection: i64, image: i64, n: usize, own: i64| {
+        if let Some(at) = position.get(&(collection, image)) {
+            format!("0{:020}.{n:020}", (*at).max(0))
+        } else if let Some(at) = image_rows.get(&(collection, image)) {
+            format!("1{:020}.{n:020}", (*at).max(0))
+        } else {
+            format!("2{:020}", own.max(0))
+        }
+    };
     let mut members = Vec::new();
     let mut seen_members = HashSet::new();
-    let member = |collection: i64, variant: i64, pos: i64| -> Result<Row, String> {
-        // positions sort as text: pad so 10 follows 9
-        serde_json::from_value(json!({"collection": collection, "image": variant, "positionInCollection": format!("{:020}", pos.max(0))}))
-            .map_err(|e| e.to_string())
+    let member = |collection: i64, variant: i64, position: String| -> Result<Row, String> {
+        serde_json::from_value(json!({"collection": collection, "image": variant, "positionInCollection": position})).map_err(|e| e.to_string())
     };
-    for m in &image_members {
-        let (collection, image) = (number(m, "ZCOLLECTION"), number(m, "ZIMAGE"));
+    for &(collection, image, own) in &image_members {
         if let (true, Some(variant)) = (kept.contains(&collection), primary.get(&image))
             && seen_members.insert((collection, *variant))
         {
-            members.push(member(collection, *variant, position.get(&(collection, image)).copied().unwrap_or(number(m, "Z_PK")))?);
+            members.push(member(collection, *variant, order(collection, image, 0, own))?);
         }
     }
-    let photo_ids: HashSet<i64> = photos.iter().map(|p| p.source_id).collect();
-    for m in &variant_members {
-        let (collection, variant) = (number(m, "ZCOLLECTION"), number(m, "ZVARIANT"));
-        if kept.contains(&collection) && photo_ids.contains(&variant) && seen_members.insert((collection, variant)) {
-            members.push(member(collection, variant, number(m, "Z_PK"))?);
+    for &(collection, variant, own) in &variant_members {
+        if kept.contains(&collection)
+            && let Some(&(image, n)) = variant_places.get(&variant)
+            && seen_members.insert((collection, variant))
+        {
+            members.push(member(collection, variant, order(collection, image, n, own))?);
         }
     }
-    guard.verify().map_err(|e| e.replace("Lightroom", "Capture One"))?;
+
+    // What the catalog seems to be missing, as a whole table or a column of one.
+    let mut missing = Vec::new();
+    let mut lost_data = Vec::new();
+    if !metadata_table.present {
+        missing.push("ZVARIANTMETADATA");
+        lost_data.push("ratings, colour tags, keywords, titles and other photo information");
+    }
+    if !keyword_table.present {
+        missing.push("ZKEYWORD");
+        lost_data.push("the keyword hierarchy");
+    }
+    let album_tables = [
+        ("ZENTITIES", entity_table.present),
+        ("ZCOLLECTION", collection_table.present),
+        ("ZDOCUMENTCONTENT", document_table.present),
+        ("ZIMAGEINCOLLECTION", image_member_table.present),
+        ("ZVARIANTINCOLLECTION", variant_member_table.present),
+    ];
+    if album_tables.iter().any(|(_, present)| !present) {
+        missing.extend(album_tables.iter().filter(|(_, present)| !present).map(|(name, _)| *name));
+        lost_data.push("albums, groups or the photos in them");
+    }
+    let mut structure = Vec::new();
+    if !missing.is_empty() {
+        structure.push(format!(
+            "Capture One: the catalog has no {} table(s), so {} may be missing. It may come from a version of Capture One the app can't read \
+             fully; keep the catalog",
+            missing.join(", "),
+            lost_data.join("; ")
+        ));
+    }
+    if !photos.is_empty() {
+        let why = if !layer_table.present {
+            Some("the catalog has no ZVARIANTLAYER table")
+        } else if !layers_named {
+            Some("its ZENTITIES table doesn't name the adjustment and default layers")
+        } else if !layer_table.rows {
+            Some("its ZVARIANTLAYER table is empty")
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            structure.push(format!(
+                "Capture One develop settings were not read: {why}. The photos were imported without them. Keep the catalog, and check that \
+                 Capture One opens it"
+            ));
+        }
+        if !metadata.is_empty() && !matched_metadata {
+            structure.push(
+                "Capture One: none of the photo information in the catalog could be matched to a photo, so ratings, colour tags, keywords and \
+                 titles were not imported. Keep the catalog"
+                    .to_string(),
+            );
+        }
+    }
+    if !absent_columns.is_empty() {
+        structure.push(format!(
+            "Capture One: the catalog has no {} column(s), so what they hold was not imported. It may come from a version of Capture One the app \
+             can't read fully; keep the catalog",
+            absent_columns.join(", ")
+        ));
+    }
+    guard.verify().map_err(capture_one)?;
+    // first what couldn't be read at all, then what the catalog lacks, then what doesn't come across
+    let mut noted = HashSet::new();
+    notes.extend(reader.take_notes());
+    // (the layer table is walked more than once: each note once)
+    let mut unread: Vec<String> = notes.into_iter().filter(|n| noted.insert(n.clone())).map(capture_one).collect();
+    if !unread.is_empty() {
+        unread.push(
+            "Capture One: part of the catalog could not be read, so photos, ratings or settings may be missing. Check and repair the catalog \
+             in Capture One, or restore it from a backup, then import it again"
+                .to_string(),
+        );
+    }
+    if bad_records > 0 {
+        unread.push(format!(
+            "Capture One: {bad_records} record(s) have a record number or a link to another record that can't be read; photos, photo information \
+             or album places may be missing. Check the catalog in Capture One and import it again"
+        ));
+    }
+    unread.extend(structure);
+    unread.extend(warnings);
     let mut out = CatalogImport {
+        kind: crate::lightroom_catalog::CatalogKind::CaptureOne,
+        develop_read,
         source: db_path.to_string_lossy().into(),
         photos,
         collections: out_collections,
         members,
         collection_content: Vec::new(),
         stacks: Vec::new(),
-        warnings,
+        warnings: unread,
         skipped,
+        folder_labels: Vec::new(),
+        collection_labels: Vec::new(),
         not_media: Vec::new(),
     };
     // Here, as the Lightroom reader does, not only where the records are made: the import job adds
     // every photo it is handed before that, so a refused file would be added without its metadata.
     crate::lightroom_catalog::refuse_non_media(&mut out);
     let kept_photos: HashSet<i64> = out.photos.iter().map(|p| p.source_id).collect();
-    out.members.retain(|m| kept_photos.contains(&number(m, "image")));
-    done.store(total.load(Ordering::Relaxed), Ordering::Relaxed);
+    out.members.retain(|m| id(m, "image").is_some_and(|image| kept_photos.contains(&image)));
     Ok(out)
 }
+
+#[cfg(test)]
+#[path = "capture_one_catalog_tests.rs"]
+mod record_tests;
 
 #[cfg(test)]
 mod tests {
@@ -625,16 +1312,26 @@ mod tests {
     use lcc_develop::base_curve;
 
     /// A SQLite file with these tables, one leaf page each; a table's columns are its rows' keys.
-    fn sqlite(tables: &[(&str, Vec<Value>)]) -> Vec<u8> {
+    pub(super) fn sqlite(tables: &[(&str, Vec<Value>)]) -> Vec<u8> {
+        sqlite_damaged(tables, &[])
+    }
+
+    /// [`sqlite`] whose rows named by `damaged` (table, row index) hold one value more than the table has
+    /// columns, which the reader can't read.
+    pub(super) fn sqlite_damaged(tables: &[(&str, Vec<Value>)], damaged: &[(&str, usize)]) -> Vec<u8> {
         use crate::lightroom_sqlite::Value as Sql;
         let specs: Vec<(String, String, Vec<Vec<Sql>>)> = tables
             .iter()
             .map(|(name, rows)| {
-                let columns: std::collections::BTreeSet<String> = rows.iter().flat_map(|r| r.as_object().unwrap().keys().cloned()).collect();
+                let mut columns: std::collections::BTreeSet<String> = rows.iter().flat_map(|r| r.as_object().unwrap().keys().cloned()).collect();
+                if columns.is_empty() {
+                    columns.insert("Z_PK".into());
+                }
                 let cells = rows
                     .iter()
-                    .map(|r| {
-                        columns
+                    .enumerate()
+                    .map(|(at, r)| {
+                        let mut cells: Vec<Sql> = columns
                             .iter()
                             .map(|c| match &r[c] {
                                 Value::Number(n) if n.is_i64() => Sql::Integer(n.as_i64().unwrap()),
@@ -642,7 +1339,11 @@ mod tests {
                                 Value::String(s) => Sql::Text(s.clone()),
                                 _ => Sql::Null,
                             })
-                            .collect()
+                            .collect();
+                        if damaged.contains(&(*name, at)) {
+                            cells.push(Sql::Integer(1));
+                        }
+                        cells
                     })
                     .collect();
                 (name.to_string(), columns.into_iter().collect::<Vec<_>>().join(", "), cells)
@@ -797,7 +1498,7 @@ mod tests {
     }
 
     /// A layer row with every column the fixture uses, so the table has them all.
-    fn layer(pk: i64, ent: i64, variant: i64, values: Value) -> Value {
+    pub(super) fn layer(pk: i64, ent: i64, variant: i64, values: Value) -> Value {
         let mut l = json!({"Z_PK": pk, "Z_ENT": ent, "ZVARIANT": variant, "ZINDEX": 0, "ZENABLED": null, "ZEXPOSURE": null,
             "ZROTATION": null, "ZCROP": null, "ZCROPASPECTRATIONAME": null, "ZBRIGHTNESS": null, "ZLENSLCC": null, "ZFLIP": null,
             "ZWHITEBALANCE": null});
@@ -805,6 +1506,327 @@ mod tests {
             l.extend(v.clone());
         }
         l
+    }
+
+    /// Update Existing takes back a setting put to its default in Capture One since the last import, but not one whose
+    /// value merely can't be read, and not what only the app has.
+    #[test]
+    fn update_existing_takes_back_settings_reset_in_capture_one() {
+        let dir = lcc_testkit::TempDir::new("c1-update-reset");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("Test.cocatalogdb");
+        let defaults = json!({"ZEXPOSURE": 0, "ZBRIGHTNESS": 0, "ZFLIP": 0});
+        let catalog = |seven: Value, eight: Value| {
+            develop_catalog(vec![
+                layer(1, 18, 7, defaults.clone()),
+                layer(2, 17, 7, seven),
+                layer(5, 18, 8, defaults.clone()),
+                layer(6, 17, 8, eight),
+            ])
+        };
+        let edited = json!({"ZEXPOSURE": 1.0, "ZBRIGHTNESS": 10, "ZCROP": "3000;2000;2000;3000"});
+        std::fs::write(&db, catalog(edited.clone(), edited)).unwrap();
+        let mut s = crate::Session::new();
+        crate::lightroom_catalog::import(&mut s, &db, false).unwrap();
+        let find = |s: &crate::Session, name: &str| s.catalog.photos().find(|p| p.file_name == name).unwrap().clone();
+        // importing the same catalog again changes nothing
+        let first: Vec<_> = s.catalog.photos().map(|p| p.develop.clone()).collect();
+        crate::lightroom_catalog::import(&mut s, &db, true).unwrap();
+        assert_eq!(s.catalog.photos().map(|p| p.develop.clone()).collect::<Vec<_>>(), first);
+        // a catalog whose layers can't be read says nothing of the settings
+        std::fs::write(&db, develop_catalog(vec![])).unwrap();
+        crate::lightroom_catalog::import(&mut s, &db, true).unwrap();
+        assert_eq!(s.catalog.photos().map(|p| p.develop.clone()).collect::<Vec<_>>(), first);
+        // in Capture One since: a's exposure and crop reset and its brightness changed; b's exposure can't be read
+        std::fs::write(&db, catalog(json!({"ZBRIGHTNESS": 15}), json!({"ZEXPOSURE": "bright"}))).unwrap();
+        crate::lightroom_catalog::import(&mut s, &db, true).unwrap();
+        let (a, b) = (find(&s, "a.NEF"), find(&s, "b.NEF"));
+        assert_eq!((a.develop.light.exposure, a.develop.light.brightness), (0.0, 30.0));
+        assert_eq!(a.develop.crop.geometry, a.import_defaults().crop.geometry);
+        assert_eq!((b.develop.light.exposure, b.develop.light.brightness), (1.0, 20.0), "nothing is taken back where a value can't be read");
+        // an edit made here, then reset altogether in Capture One: the edited photo keeps what it has and is counted
+        let mut mine = (*a.develop).clone();
+        mine.light.contrast = 11.0;
+        s.set_develop(a.id, mine, "Contrast").unwrap();
+        std::fs::write(&db, catalog(json!({}), json!({}))).unwrap();
+        let report = crate::lightroom_catalog::import(&mut s, &db, true).unwrap();
+        let (a, b) = (find(&s, "a.NEF"), find(&s, "b.NEF"));
+        assert_eq!((a.develop.light.brightness, a.develop.light.contrast), (30.0, 11.0), "what was edited here is not taken back");
+        assert!(report["warnings"].to_string().contains("Update Existing: 1 photo(s) may have edits of their own"), "{report}");
+        assert_eq!(*b.develop, b.import_defaults(), "a variant with no settings left goes back whole");
+    }
+
+    /// The baseline is the first import's: a variant with settings starts from the camera's defaults, not from the
+    /// default preset, so importing the same catalog again puts none of the preset's values on the photo.
+    #[test]
+    fn update_existing_puts_no_default_preset_values_on_a_photo_with_settings() {
+        let dir = lcc_testkit::TempDir::new("c1-update-preset");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("Test.cocatalogdb");
+        std::fs::write(&db, develop_catalog(vec![layer(1, 18, 7, json!({})), layer(2, 17, 7, json!({"ZBRIGHTNESS": 15}))])).unwrap();
+        let mut s = crate::Session::new();
+        s.presets.push(lcc_develop::Preset {
+            id: "user.punch".into(),
+            name: "punch".into(),
+            group: "User".into(),
+            settings: json!({"light": {"shadows": 40.0}}),
+            favorite: false,
+            builtin: false,
+        });
+        s.import_defaults.raw_preset = Some("user.punch".into());
+        let find = |s: &crate::Session, name: &str| s.catalog.photos().find(|p| p.file_name == name).unwrap().clone();
+        crate::lightroom_catalog::import(&mut s, &db, false).unwrap();
+        let (a, b) = (find(&s, "a.NEF"), find(&s, "b.NEF"));
+        assert_eq!((a.develop.light.shadows, a.develop.light.brightness), (0.0, 30.0), "Capture One's settings, not the preset's");
+        assert_eq!(b.develop.light.shadows, 40.0, "a variant with none gets the default preset");
+        let first = (a.develop.clone(), b.develop.clone());
+        crate::lightroom_catalog::import(&mut s, &db, true).unwrap();
+        assert_eq!((find(&s, "a.NEF").develop.clone(), find(&s, "b.NEF").develop.clone()), first);
+        // in Capture One since: a's settings reset, b given one. a goes back to the camera's defaults, not to the
+        // preset; b keeps the preset's value beside its new one
+        std::fs::write(&db, develop_catalog(vec![layer(1, 18, 8, json!({})), layer(2, 17, 8, json!({"ZBRIGHTNESS": 5}))])).unwrap();
+        crate::lightroom_catalog::import(&mut s, &db, true).unwrap();
+        let (a, b) = (find(&s, "a.NEF"), find(&s, "b.NEF"));
+        assert_eq!((a.develop.light.shadows, a.develop.light.brightness), (0.0, 0.0));
+        assert_eq!((b.develop.light.shadows, b.develop.light.brightness), (40.0, 10.0));
+    }
+
+    /// A film curve installed between two imports: the first import's look is then the default preset's, which the
+    /// variant's settings never had, so the second puts none of it on the photo.
+    #[test]
+    fn a_curve_installed_since_the_first_import_brings_no_default_preset_values() {
+        let _library = crate::base_curves::LIBRARY_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::base_curves::install_once();
+        let (curve, hash) = synthetic_curve();
+        lcc_develop::base_curve::install_library(vec![("base:Example-Auto".to_string(), curve.clone(), hash)]);
+        let dir = lcc_testkit::TempDir::new("c1-late-curve");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("Test.cocatalogdb");
+        let settings = json!({"ZBRIGHTNESS": 15, "ZFILMCURVE": "Example-Later.fcrv"});
+        std::fs::write(
+            &db,
+            curve_catalog(
+                vec![layer(1, 18, 7, settings)],
+                &["a.NEF"],
+                json!({"Z_PK": 1, "ZWINROOT": "Q:\\", "ZMACROOT": "/Volumes/Gone", "ZRELATIVEPATH": "Photos"}),
+            ),
+        )
+        .unwrap();
+        let mut s = crate::Session::new();
+        s.presets.push(lcc_develop::Preset {
+            id: "user.punch".into(),
+            name: "punch".into(),
+            group: "User".into(),
+            // (Contrast is one the importer never writes: with it in the preset, the photo is never the preset's look itself)
+            settings: json!({"light": {"shadows": 40.0, "contrast": 10.0}}),
+            favorite: false,
+            builtin: false,
+        });
+        s.import_defaults.raw_preset = Some("user.punch".into());
+        let only = |s: &crate::Session| s.catalog.photos().next().unwrap().clone();
+        crate::lightroom_catalog::import(&mut s, &db, false).unwrap();
+        assert_eq!((only(&s).develop.light.shadows, only(&s).develop.profile.base_curve.as_str()), (0.0, ""));
+        lcc_develop::base_curve::install_library(vec![
+            ("base:Example-Auto".to_string(), curve.clone(), hash),
+            ("base:Example-Later".to_string(), curve, hash),
+        ]);
+        crate::lightroom_catalog::import(&mut s, &db, true).unwrap();
+        let a = only(&s);
+        assert_eq!(a.develop.profile.base_curve, "base:Example-Later");
+        assert_eq!((a.develop.light.shadows, a.develop.light.brightness), (0.0, 30.0));
+    }
+
+    /// A curve file that has gone (removed, or the library is on another computer) is not a curve the person reset.
+    #[test]
+    fn update_existing_keeps_a_film_curve_that_is_no_longer_installed() {
+        let _library = crate::base_curves::LIBRARY_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::base_curves::install_once();
+        let (curve, hash) = synthetic_curve();
+        lcc_develop::base_curve::install_library(vec![("base:Example-Gone".to_string(), curve, hash)]);
+        let dir = lcc_testkit::TempDir::new("c1-gone-curve");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("Test.cocatalogdb");
+        let catalog = |settings| {
+            curve_catalog(
+                vec![layer(1, 18, 7, settings)],
+                &["a.NEF"],
+                json!({"Z_PK": 1, "ZWINROOT": "Q:\\", "ZMACROOT": "/Volumes/Gone", "ZRELATIVEPATH": "Photos"}),
+            )
+        };
+        std::fs::write(&db, catalog(json!({"ZBRIGHTNESS": 15, "ZFILMCURVE": "Example-Gone.fcrv"}))).unwrap();
+        let mut s = crate::Session::new();
+        let only = |s: &crate::Session| s.catalog.photos().next().unwrap().clone();
+        crate::lightroom_catalog::import(&mut s, &db, false).unwrap();
+        assert_eq!((only(&s).develop.profile.base_curve.as_str(), only(&s).develop.light.brightness), ("base:Example-Gone", 30.0));
+        lcc_develop::base_curve::install_library(vec![]);
+        std::fs::write(&db, catalog(json!({"ZFILMCURVE": "Example-Gone.fcrv"}))).unwrap();
+        crate::lightroom_catalog::import(&mut s, &db, true).unwrap();
+        let a = only(&s);
+        // (the setting reset in Capture One goes back; the curve stays)
+        assert_eq!((a.develop.profile.base_curve.as_str(), a.develop.light.brightness), ("base:Example-Gone", 0.0));
+    }
+
+    /// An edit made on another device arrives without History, so in a library that syncs nothing is taken back.
+    #[test]
+    fn update_existing_takes_nothing_back_in_a_library_that_syncs() {
+        let dir = lcc_testkit::TempDir::new("c1-synced");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("Test.cocatalogdb");
+        std::fs::write(&db, develop_catalog(vec![layer(1, 18, 7, json!({})), layer(2, 17, 7, json!({"ZBRIGHTNESS": 15}))])).unwrap();
+        let mut s = crate::Session::new().with_fs();
+        s.open_library(dir.join("library"), false).unwrap();
+        crate::lightroom_catalog::import(&mut s, &db, false).unwrap();
+        let a = |s: &crate::Session| s.catalog.photos().find(|p| p.file_name == "a.NEF").unwrap().clone();
+        assert_eq!(a(&s).develop.light.brightness, 30.0);
+        let mut replica = lcc_sync::Replica::new("here");
+        replica.start_group("group", lcc_sync::Mode::Catalogue, None, "here", 1).unwrap();
+        let path = dir.join("library").join(lcc_catalog::library_files::DEVICE_SYNC_DIR);
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("replica.json"), serde_json::to_vec(&replica).unwrap()).unwrap();
+        std::fs::write(&db, develop_catalog(vec![layer(1, 18, 7, json!({})), layer(2, 17, 7, json!({}))])).unwrap();
+        let report = crate::lightroom_catalog::import(&mut s, &db, true).unwrap();
+        assert_eq!(a(&s).develop.light.brightness, 30.0);
+        assert!(report["warnings"].to_string().contains("1 photo(s) may have edits of their own"), "{report}");
+    }
+
+    /// Only a replica that was read and names no group says the library keeps to itself: one that is damaged or can't
+    /// be opened may name a group.
+    #[test]
+    fn a_replica_that_cant_be_read_counts_as_a_library_that_syncs() {
+        let dir = lcc_testkit::TempDir::new("c1-replica");
+        let mut s = crate::Session::new().with_fs();
+        s.open_library(dir.join("library"), false).unwrap();
+        let sync = dir.join("library").join(lcc_catalog::library_files::DEVICE_SYNC_DIR);
+        std::fs::create_dir_all(&sync).unwrap();
+        let replica = sync.join("replica.json");
+        assert!(!crate::device_sync::library_syncs(&s), "no replica");
+        std::fs::write(&replica, serde_json::to_vec(&lcc_sync::Replica::new("here")).unwrap()).unwrap();
+        assert!(!crate::device_sync::library_syncs(&s), "a replica of no group");
+        std::fs::write(&replica, b"not a replica").unwrap();
+        assert!(crate::device_sync::library_syncs(&s), "a damaged replica");
+        std::fs::remove_file(&replica).unwrap();
+        std::fs::create_dir(&replica).unwrap();
+        assert!(crate::device_sync::library_syncs(&s), "one that can't be read");
+    }
+
+    /// Which program a catalog is from is kept with what was read from it: the drive going away before the commit
+    /// doesn't turn a Capture One import into a Lightroom one.
+    #[test]
+    fn a_catalog_taken_away_before_the_commit_is_still_capture_ones() {
+        let dir = lcc_testkit::TempDir::new("c1-gone");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("Test.cocatalogdb");
+        std::fs::write(&db, develop_catalog(vec![layer(1, 18, 7, json!({}))])).unwrap();
+        let mut s = crate::Session::new();
+        let mut job = crate::lightroom_job::LightroomJob::new(&mut s, db.clone(), false).unwrap();
+        let prepared = job.prepare(&std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))).unwrap();
+        std::fs::remove_file(&db).unwrap();
+        crate::lightroom_job::commit_prepared(&mut s, prepared).unwrap();
+        assert_eq!(s.execute("edit.undo", &json!({})).unwrap()["undone"], "Import Capture One Catalog");
+    }
+
+    /// The app asks to read originals later; a Capture One import reads them with the import all the same, so the
+    /// desktop and the command line end up with the same photos.
+    #[test]
+    fn asking_to_read_originals_later_imports_a_capture_one_catalog_the_same() {
+        let dir = lcc_testkit::TempDir::new("c1-read-later");
+        std::fs::create_dir_all(dir.join("Originals")).unwrap();
+        std::fs::write(dir.join("Originals/a.NEF"), b"raw").unwrap();
+        let db = dir.join("Test.cocatalogdb");
+        std::fs::write(
+            &db,
+            sqlite(&[
+                ("ZPATHLOCATION", vec![json!({"Z_PK": 1, "ZISRELATIVE": 1, "ZRELATIVEPATH": "./Originals"})]),
+                (
+                    "ZIMAGE",
+                    vec![json!({"Z_PK": 1, "ZIMAGEFILENAME": "a.NEF", "ZIMAGELOCATION": 1, "ZWIDTH": 6000, "ZHEIGHT": 4000,
+                    "ZCAMERA_MAKE": "Canon", "ZCAMERA_MODEL": "Canon EOS R5"})],
+                ),
+                (
+                    "ZVARIANT",
+                    vec![json!({"Z_PK": 7, "ZIMAGE": 1, "ZVARIANTUUID": "a"}), json!({"Z_PK": 8, "ZIMAGE": 1, "ZINDEX": 1, "ZVARIANTUUID": "a2"})],
+                ),
+                ("ZENTITIES", vec![json!({"Z_ENT": 17, "ZNAME": "VariantAdjustmentLayer"}), json!({"Z_ENT": 18, "ZNAME": "VariantDefaultLayer"})]),
+                (
+                    "ZVARIANTLAYER",
+                    vec![
+                        layer(1, 18, 7, json!({"ZWHITEBALANCE": "2.000;1.000;1.500"})),
+                        layer(2, 17, 7, json!({"ZWHITEBALANCE": "2.300;1.000;1.300"})),
+                        layer(3, 18, 8, json!({})),
+                    ],
+                ),
+            ]),
+        )
+        .unwrap();
+        let run = |later: bool| {
+            let mut s = crate::Session::new().with_fs();
+            s.media.file_probe = Some(std::sync::Arc::new(|_: &str| {
+                Ok(crate::media::ProbeInfo {
+                    format: "NEF".into(),
+                    kind: lcc_catalog::MediaKind::Raw,
+                    width: 6000,
+                    height: 4000,
+                    file_size: 3,
+                    content_hash: Some("a".into()),
+                    captured: Some("2001-02-03T04:05:06".into()),
+                    as_shot_wb: Some((4200.0, 20.0)),
+                    meta: lcc_catalog::Meta { camera: "Canon EOS R5".into(), aperture: Some(2.8), focal_mm: Some(50.0), ..Default::default() },
+                    ..Default::default()
+                })
+            }));
+            crate::lightroom_catalog::import_with(&mut s, &db, false, later).unwrap();
+            let mut photos: Vec<_> = s
+                .catalog
+                .photos()
+                .map(|p| (p.copy_of.is_some(), p.captured.clone(), p.meta.aperture, p.as_shot_wb, serde_json::to_string(&p.develop.wb).unwrap()))
+                .collect();
+            photos.sort_by_key(|p| p.0);
+            photos
+        };
+        let (command, desktop) = (run(false), run(true));
+        assert_eq!(command.len(), 2);
+        assert_eq!(desktop, command);
+        assert_ne!(desktop[0].4, desktop[1].4, "the first variant has a white balance of its own: {desktop:?}");
+        assert!(
+            desktop.iter().all(|p| p.1.as_deref() == Some("2001-02-03T04:05:06") && p.2 == Some(2.8) && p.3 == Some((4200.0, 20.0))),
+            "{desktop:?}"
+        );
+    }
+
+    /// A setting the reader takes but the photo can't: the report names it and counts the photos.
+    #[test]
+    fn settings_that_cannot_be_applied_to_the_photo_are_warned_about() {
+        let dir = lcc_testkit::TempDir::new("c1-apply-skips");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("Test.cocatalogdb");
+        std::fs::write(
+            &db,
+            sqlite(&[
+                ("ZPATHLOCATION", vec![json!({"Z_PK": 1, "ZWINROOT": "Q:\\", "ZMACROOT": "/Volumes/Gone", "ZRELATIVEPATH": "Photos"})]),
+                (
+                    "ZIMAGE",
+                    vec![json!({"Z_PK": 1, "ZIMAGEFILENAME": "a.JPG", "ZIMAGELOCATION": 1, "ZWIDTH": 6000, "ZHEIGHT": 4000,
+                        "ZCAMERA_MAKE": "Canon", "ZCAMERA_MODEL": "Canon EOS R5"})],
+                ),
+                ("ZVARIANT", vec![json!({"Z_PK": 7, "ZIMAGE": 1, "ZVARIANTUUID": "a"})]),
+                ("ZENTITIES", vec![json!({"Z_ENT": 17, "ZNAME": "VariantAdjustmentLayer"}), json!({"Z_ENT": 18, "ZNAME": "VariantDefaultLayer"})]),
+                (
+                    "ZVARIANTLAYER",
+                    vec![
+                        layer(1, 18, 7, json!({"ZWHITEBALANCE": "2.000;1.000;1.500"})),
+                        layer(2, 17, 7, json!({"ZWHITEBALANCE": "2.300;1.000;1.300", "ZCROP": "90000;90000;100;100"})),
+                    ],
+                ),
+            ]),
+        )
+        .unwrap();
+        let mut s = crate::Session::new();
+        let report = crate::lightroom_catalog::import(&mut s, &db, false).unwrap();
+        let warnings = report["warnings"].to_string();
+        for setting in ["White Balance (not a raw file)", "Crop (outside the image)"] {
+            let line = format!("Capture One {setting}: not applied to 1 photo(s)");
+            assert!(warnings.contains(&line), "{line}: {warnings}");
+        }
     }
 
     /// End to end through the import job: a variant's exposure, crop and quarter turn land in its settings, dated at
@@ -987,6 +2009,10 @@ mod tests {
         assert_eq!(location_path(&nothing, dir), None);
     }
 
+    fn paths_of(field: &str, tree: &HashMap<i64, Row>, names: &HashMap<String, Vec<i64>>) -> (Vec<String>, KeywordCuts) {
+        keyword_paths(field, tree, names, &|_| Ok(())).unwrap()
+    }
+
     #[test]
     fn keywords_get_their_parents_from_the_tree() {
         let tree = by_pk(vec![
@@ -999,14 +2025,16 @@ mod tests {
         for (pk, k) in &tree {
             names.entry(text(k, "ZNAME").to_lowercase()).or_default().push(*pk);
         }
-        assert_eq!(keyword_paths("trees, Rivers,Loop", &tree, &names).0, vec!["Nature|Trees", "Rivers", "Loop"]);
-        assert_eq!(keyword_paths("a | b|", &tree, &names).0, vec!["a|b"]);
+        let (paths, cuts) = paths_of("trees, Rivers,Loop", &tree, &names);
+        assert_eq!(paths, vec!["Nature|Trees", "Rivers", "Loop"]);
+        assert_eq!(cuts, KeywordCuts { looped: true, ..Default::default() }, "the loop is said");
+        assert_eq!(paths_of("a | b|", &tree, &names), (vec!["a|b".to_string()], KeywordCuts::default()));
     }
 
     #[test]
     fn keyword_field_drops_order_suffixes_and_implied_parents() {
         let (tree, names) = (HashMap::new(), HashMap::new());
-        let paths = |field: &str| keyword_paths(field, &tree, &names).0;
+        let paths = |field: &str| paths_of(field, &tree, &names).0;
         // as Capture One 16 writes it: every keyword's full path, its parents too, and a position
         assert_eq!(paths("Animals||2,Animals|Birds||3,Animals|Birds|Owls||4,Weather||0,Night||1"), vec!["Animals|Birds|Owls", "Weather", "Night"]);
         assert_eq!(paths("Weather|Snow||0,Weather||1,Animals||2,Animals|Fish||3"), vec!["Weather|Snow", "Animals|Fish"]);
@@ -1245,28 +2273,47 @@ mod tests {
     }
 
     /// A keyword field with millions of entries takes linear time and keeps at most
-    /// [`MAX_KEYWORDS`]; a keyword tree deeper than [`MAX_DEPTH`] is cut there.
+    /// [`MAX_KEYWORDS`].
     #[test]
     fn a_huge_keyword_field_and_a_deep_tree_stay_bounded() {
         let (tree, names) = (HashMap::new(), HashMap::new());
         let field: String = (0..2_000_000).map(|i| format!("k{i}|x||{i},")).collect();
         let started = std::time::Instant::now();
-        let (kept, cut) = keyword_paths(&field, &tree, &names);
-        assert_eq!((kept.len(), cut), (MAX_KEYWORDS, true), "cut at the cap, and said so");
+        let (kept, cuts) = paths_of(&field, &tree, &names);
+        assert_eq!((kept.len(), cuts.too_many), (MAX_KEYWORDS, true), "cut at the cap, and said so");
         assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
         // `s0`, `s0|s1`, … `s0|…|s29`, over and over: only the deepest stays
         let chain: Vec<String> = (1..=30).map(|d| (0..d).map(|j| format!("s{j}")).collect::<Vec<_>>().join("|")).collect();
         let parents: String = (0..50_000).map(|i| format!("{},", chain[i % 30])).collect();
-        assert_eq!(keyword_paths(&parents, &tree, &names), (vec![chain[29].clone()], false), "repeats are no reason to cut");
+        assert_eq!(paths_of(&parents, &tree, &names), (vec![chain[29].clone()], KeywordCuts::default()), "repeats are no reason to cut");
         // exactly the cap is no cut
         let full: String = (0..MAX_KEYWORDS).map(|i| format!("k{i},")).collect();
-        assert!(!keyword_paths(&full, &tree, &names).1, "exactly the cap is no cut");
-        // a chain of 1,000 keywords, each the child of the one before
+        assert!(!paths_of(&full, &tree, &names).1.too_many, "exactly the cap is no cut");
+    }
+
+    /// A keyword as deep as the library keeps them is whole; one level more is cut to its nearest levels and
+    /// said, whether it is written out or comes from the catalog's keyword tree.
+    #[test]
+    fn a_keyword_deeper_than_the_library_keeps_is_cut_and_said() {
         let tree =
             by_pk((1..=1000).map(|i| serde_json::from_value(json!({"Z_PK": i, "ZNAME": format!("n{i}"), "ZPARENT": i - 1})).unwrap()).collect());
         let mut names: HashMap<String, Vec<i64>> = HashMap::new();
-        names.insert("n1000".into(), vec![1000]);
-        assert_eq!(keyword_paths("n1000", &tree, &names).0[0].matches('|').count(), MAX_DEPTH - 1);
+        for i in [MAX_LEVELS - 1, MAX_LEVELS, MAX_LEVELS + 1, 1000] {
+            names.insert(format!("n{i}"), vec![i as i64]);
+        }
+        let written = |levels: usize| (1..=levels).map(|i| format!("n{i}")).collect::<Vec<_>>().join("|");
+        for levels in [MAX_LEVELS - 1, MAX_LEVELS, MAX_LEVELS + 1, 1000] {
+            let from_tree = paths_of(&format!("n{levels}"), &tree, &names);
+            let from_text = paths_of(&written(levels), &HashMap::new(), &HashMap::new());
+            assert_eq!(from_tree, from_text, "{levels}: both ways cut alike");
+            let kept: Vec<&str> = from_tree.0[0].split('|').collect();
+            assert_eq!(kept.len(), levels.min(MAX_LEVELS), "{levels}");
+            assert_eq!(kept.last().copied(), Some(format!("n{levels}").as_str()), "the keyword itself stays");
+            assert_eq!(from_tree.1.too_deep, levels > MAX_LEVELS, "{levels}");
+        }
+        // twenty thousand levels, the memory of which used to grow with their square
+        let (kept, cuts) = paths_of(&"a|".repeat(20_000), &HashMap::new(), &HashMap::new());
+        assert_eq!((kept[0].split('|').count(), cuts.too_deep), (MAX_LEVELS, true));
     }
 
     /// The synthetic catalog the manual's import-result screenshot imports (`docs/manual-site/scripts/fixtures/capture-one`,
@@ -1343,6 +2390,13 @@ mod tests {
                 ],
             ),
             ("ZVARIANTLAYER", layers),
+            // (a catalog has these even when nothing is in them)
+            ("ZVARIANTMETADATA", vec![]),
+            ("ZKEYWORD", vec![]),
+            ("ZCOLLECTION", vec![]),
+            ("ZIMAGEINCOLLECTION", vec![]),
+            ("ZVARIANTINCOLLECTION", vec![]),
+            ("ZDOCUMENTCONTENT", vec![]),
         ]);
         vec![
             ("Example.cocatalogdb", catalog),

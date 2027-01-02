@@ -122,7 +122,7 @@ pub(crate) const EXIF_CAMERA_SERIAL: &str = "exifCameraSerial";
 
 /// The columns the import reads of each table it reads, as Lightroom 6 to Lightroom Classic 16 define them: one
 /// that is missing reads as blank or 0, so [`Reader::report_schema`] names it (issue #1590, entry 4).
-const READ_COLUMNS: [(&str, &[&str]); 12] = [
+const READ_COLUMNS: [(&str, &[&str]); 14] = [
     (
         "Adobe_images",
         &["id_local", "rootFile", "masterImage", "copyName", "rating", "pick", "colorLabels", "captureTime", "orientation", "fileFormat"],
@@ -138,6 +138,8 @@ const READ_COLUMNS: [(&str, &[&str]); 12] = [
     ("Adobe_libraryImageDevelopHistoryStep", &["image", "text"]),
     ("AgHarvestedExifMetadata", &["image", "cameraModelRef", "cameraSNRef"]),
     ("AgInternedExifCameraSN", &["id_local", "value"]),
+    (crate::lightroom_labels::FOLDER_LABELS, &["folder", "label", "labelType"]),
+    (crate::lightroom_labels::COLLECTION_LABELS, &["collection", "label", "labelType"]),
 ];
 
 /// What the catalog's Exif tables say of the camera an image was taken with, as far as the import uses it.
@@ -256,7 +258,7 @@ impl MemoryBudget {
 }
 
 /// About what `row` takes in memory: each column's name and value, and the map's share per entry.
-fn row_bytes(row: &Row) -> usize {
+pub(crate) fn row_bytes(row: &Row) -> usize {
     row.iter().fold(0usize, |sum, (k, v)| sum.saturating_add(72).saturating_add(k.len()).saturating_add(value_bytes(v)))
 }
 
@@ -373,8 +375,14 @@ impl Reader {
     }
 
     /// Charge `bytes` that the read keeps for `what` to its memory budget ([`import_memory_budget`]).
-    fn charge(&self, what: &str, bytes: usize) -> Result<(), String> {
+    pub(crate) fn charge(&self, what: &str, bytes: usize) -> Result<(), String> {
         self.memory.charge(bytes).map_err(|e| format!("{what}: {e}"))
+    }
+
+    /// A budget of `bytes` in place of this machine's, for tests of the Capture One reader.
+    #[cfg(test)]
+    pub(crate) fn limit_memory(&mut self, bytes: usize) {
+        self.memory = MemoryBudget::new(bytes);
     }
 
     /// Whether the read has needed more memory than its budget: it fails then, rather than skipping a table and
@@ -970,6 +978,14 @@ impl CatalogPhoto {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CatalogImport {
     pub source: String,
+    /// Which program's catalog was read. Set by the reader and used from then on: asking the file system again later
+    /// gives the wrong answer once the drive is gone.
+    #[serde(default)]
+    pub kind: CatalogKind,
+    /// A Capture One catalog's develop layers could be read whole, so a setting a variant doesn't have is one it
+    /// doesn't set (Update Existing then takes it back to the photo's default).
+    #[serde(default)]
+    pub develop_read: bool,
     pub photos: Vec<CatalogPhoto>,
     pub collections: Vec<Row>,
     pub members: Vec<Row>,
@@ -982,9 +998,24 @@ pub struct CatalogImport {
     /// so each front end can say so in its own language.
     #[serde(default)]
     pub skipped: Vec<SkippedImage>,
+    /// The colour labels of its folders.
+    #[serde(default)]
+    pub folder_labels: Vec<crate::lightroom_labels::FolderLabel>,
+    /// The colour labels of its collections.
+    #[serde(default)]
+    pub collection_labels: Vec<crate::lightroom_labels::CollectionLabel>,
     /// The images that were left out by [`refuse_non_media`], which says so in `warnings` too.
     #[serde(skip)]
     pub not_media: Vec<NotMedia>,
+}
+
+/// The program a catalog came from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CatalogKind {
+    #[default]
+    Lightroom,
+    CaptureOne,
 }
 
 /// A catalog image that was not imported because its original is not a file type the app reads.
@@ -1490,7 +1521,7 @@ fn relocated_root(absolute: &str, relative: &str, catalog: &Path) -> Option<Path
 
 /// Whether a folder path or file name from the catalog is absolute: `Path::join` would put it in
 /// place of the root folder.
-fn is_absolute_part(part: &str) -> bool {
+pub(crate) fn is_absolute_part(part: &str) -> bool {
     let bytes = part.as_bytes();
     part.starts_with(['/', '\\'])
         || (bytes.first().is_some_and(u8::is_ascii_alphabetic) && bytes.get(1) == Some(&b':'))
@@ -1499,7 +1530,7 @@ fn is_absolute_part(part: &str) -> bool {
 
 /// The path of an original under `root` and whether it may be looked at, resolved with the
 /// catalog at `catalog` as the document.
-fn original_path(root: &str, folder: &str, name: &str, catalog: &Path) -> (String, Original) {
+pub(crate) fn original_path(root: &str, folder: &str, name: &str, catalog: &Path) -> (String, Original) {
     let stored = Path::new(root).join(folder).join(name).to_string_lossy().to_string();
     if is_absolute_part(folder) || is_absolute_part(name) {
         return (stored, Original::Refused("its folder or file name is an absolute path".into()));
@@ -1544,8 +1575,8 @@ pub(crate) fn read_stamped(
     total: &AtomicUsize,
     done: &AtomicUsize,
 ) -> Result<(CatalogImport, SourceStamp), String> {
-    // 14 catalog tables plus one validation stage; ImportJob adds one unit per original path.
-    total.store(15, Ordering::Relaxed);
+    // 16 catalog tables plus one validation stage; ImportJob adds one unit per original path.
+    total.store(17, Ordering::Relaxed);
     done.store(0, Ordering::Relaxed);
     // the whole read, its tables as steps inside it (issue #1363)
     lcc_diag::traced(
@@ -1779,7 +1810,13 @@ pub(crate) fn read_lightroom(
     let members = optional_table("AgLibraryCollectionImage", &mut warnings)?;
     let unkeyed = members.iter().filter(|m| image_of(m).is_none()).count();
     warn_unkeyed("AgLibraryCollectionImage", unkeyed, "added to no album", &mut warnings);
+    let label_rows = optional_table(crate::lightroom_labels::FOLDER_LABELS, &mut warnings)?;
+    let folder_labels = crate::lightroom_labels::folder_labels(&label_rows, &folders, &root_paths, path, &mut warnings);
+    let label_rows = optional_table(crate::lightroom_labels::COLLECTION_LABELS, &mut warnings)?;
+    let collection_labels = crate::lightroom_labels::collection_labels(&label_rows, &collections, &mut warnings);
     let mut out = CatalogImport {
+        kind: Default::default(),
+        develop_read: false,
         source: path.to_string_lossy().into(),
         photos: Vec::new(),
         collections,
@@ -1788,6 +1825,8 @@ pub(crate) fn read_lightroom(
         stacks: optional_table("AgLibraryFolderStackImage", &mut warnings)?,
         warnings,
         skipped: Vec::new(),
+        folder_labels,
+        collection_labels,
         not_media: Vec::new(),
     };
     // An image row whose file, folder or root record is gone (Lightroom leaves such rows behind, and its integrity
@@ -1898,7 +1937,7 @@ pub(crate) fn is_catalog_video(p: &CatalogPhoto) -> bool {
 }
 
 /// How many of the images left out of an import (no file, folder or root record) the warnings name one by one.
-const LEFT_OUT_NAMED: usize = 20;
+pub(crate) const LEFT_OUT_NAMED: usize = 20;
 /// Drop the virtual copies whose master was skipped, adding them to the skipped images: a copy has
 /// no original of its own.
 fn drop_copies_of(data: &mut CatalogImport, masters: &HashSet<i64>) {
@@ -2395,7 +2434,7 @@ fn apply(s: &mut crate::Session, data: CatalogImport, update_existing: bool) -> 
         mode: crate::import::ImportMode::Add,
         keep_sidecars: true,
         import_held_companions: true,
-        ignore_xmp: crate::capture_one_catalog::is_capture_one(Path::new(&data.source)),
+        ignore_xmp: data.kind == CatalogKind::CaptureOne,
         ..Default::default()
     };
     let files = crate::import::import_with(s, &paths, &opts)?;
@@ -2464,8 +2503,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
     refuse_non_media(&mut data);
     validate(&data).map_err(error)?;
     // the undo step names the program the catalog comes from
-    let step =
-        if crate::capture_one_catalog::is_capture_one(Path::new(&data.source)) { "Import Capture One Catalog" } else { "Import Lightroom Catalog" };
+    let step = if data.kind == CatalogKind::CaptureOne { "Import Capture One Catalog" } else { "Import Lightroom Catalog" };
     // photos this import makes records for: once a part of the import is committed they are in the catalog, and a
     // later image with the same original must still get its own record, as when the import was one commit
     let mut created: HashSet<PhotoId> = HashSet::new();
@@ -2491,6 +2529,10 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
     let mut promoted = HashSet::new();
     let mut unmapped = BTreeMap::new();
     let mut tally = CaptureOneTally::default();
+    #[cfg(not(target_arch = "wasm32"))]
+    let synced = crate::device_sync::library_syncs(s);
+    #[cfg(target_arch = "wasm32")]
+    let synced = false;
     let mut records_seen: HashSet<PhotoId> = HashSet::new();
     let mut preserved = 0;
     let mut history_imported = 0usize;
@@ -2507,7 +2549,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
     // record as it was before the master's catalog data was applied, and with no develop settings, import look or edit
     // date of the master's. (A Lightroom virtual copy's own settings replace its master's, so it keeps starting from
     // the master as it is.)
-    let is_capture_one = crate::capture_one_catalog::is_capture_one(Path::new(&data.source));
+    let is_capture_one = data.kind == CatalogKind::CaptureOne;
     // (for the lines of the result window that name the program the catalog came from)
     let source_name = if is_capture_one { "Capture One" } else { "Lightroom" };
     let mut unmerged_masters: HashMap<PhotoId, Photo> = HashMap::new();
@@ -2563,8 +2605,16 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                 StartFrom::Catalog { id }
             }
         };
-        let ctx =
-            MapContext { catalog: &s.catalog, look: crate::import::NewPhotoLook::of(s), now: &now, update_existing, capture_one: is_capture_one };
+        let ctx = MapContext {
+            catalog: &s.catalog,
+            look: crate::import::NewPhotoLook::of(s),
+            now: &now,
+            update_existing,
+            capture_one: is_capture_one,
+            develop_read: data.develop_read,
+            synced,
+            labels: None,
+        };
         let started = start_photo(&ctx, src, from);
         let photo_id = started.photo.id;
         ids.insert(src.source_id, photo_id);
@@ -2725,6 +2775,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         let Some(id) = albums.get(&collection.id).copied() else { continue };
         let mut album = Album::new(id, collection.name.clone());
         album.folder = collection.kind == CollectionKind::Set;
+        album.label = collection.label;
         let rules = collection.rules(&named_collections);
         // (each photo once, also where two images of the catalog are one photo here)
         let mut once = HashSet::new();
@@ -2732,6 +2783,11 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         // Reimport branches on the existing album's kind: its name/hierarchy and (for a smart album)
         // its possibly user-edited rules are kept; a regular album only gains new members.
         let existing = s.catalog.album(id).map(|a| (a.folder, a.is_smart(), a.photos.clone()));
+        if let Some(label) = collection.label
+            && crate::lightroom_labels::album_to_set(&s.catalog, id, label, update_existing, &HashSet::new())
+        {
+            ops.push(Op::SetAlbumLabel { id, label: Some(label) });
+        }
         if let Some(there) = s.catalog.album(id) {
             let new: Vec<PhotoId> = members.iter().copied().filter(|p| !there.photos.contains(p)).collect();
             warnings.extend(crate::lightroom_albums::takes_no_photos(collection, there, &new).map(|n| note(collection, &n)));
@@ -2806,6 +2862,8 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             }
         }
     }
+    let labelled = crate::lightroom_labels::to_set(&s.catalog, &data.folder_labels, update_existing, None);
+    ops.extend(labelled.into_iter().map(|l| s.catalog.folder_label_op(&l.path, Some(l.label))));
     let stacks = stack_ops(s, &data, &ids, &mut ops, &mut warnings);
     if !ops.is_empty() {
         s.commit(step, Op::Batch { ops })?;
@@ -2996,6 +3054,8 @@ pub(crate) mod tests {
         copy.settings = "s = { ConvertToGrayscale = true, Exposure2012 = -0.5 }".into();
         photo.image.insert("captureTime".into(), json!("2024-01-16T12:34:56"));
         CatalogImport {
+            kind: Default::default(),
+            develop_read: false,
             source: "test.lrcat".into(),
             photos: vec![copy, photo],
             collections: vec![
@@ -3010,6 +3070,8 @@ pub(crate) mod tests {
             stacks: Vec::new(),
             warnings: Vec::new(),
             skipped: Vec::new(),
+            folder_labels: Vec::new(),
+            collection_labels: Vec::new(),
             not_media: Vec::new(),
         }
     }
@@ -7147,6 +7209,8 @@ pub(crate) mod tests {
             capture_one: None,
         };
         let data = CatalogImport {
+            kind: Default::default(),
+            develop_read: false,
             source: "test.lrcat".into(),
             photos: vec![photo(1, &dng), photo(2, &raw)],
             collections: Vec::new(),
@@ -7155,6 +7219,8 @@ pub(crate) mod tests {
             stacks: Vec::new(),
             warnings: Vec::new(),
             skipped: Vec::new(),
+            folder_labels: Vec::new(),
+            collection_labels: Vec::new(),
             not_media: Vec::new(),
         };
         let mut s = crate::Session::new().with_fs();
@@ -7233,6 +7299,8 @@ pub(crate) mod tests {
             });
         }
         let data = CatalogImport {
+            kind: Default::default(),
+            develop_read: false,
             source: "test.lrcat".into(),
             photos,
             collections: Vec::new(),
@@ -7241,6 +7309,8 @@ pub(crate) mod tests {
             stacks: Vec::new(),
             warnings: Vec::new(),
             skipped: Vec::new(),
+            folder_labels: Vec::new(),
+            collection_labels: Vec::new(),
             not_media: Vec::new(),
         };
         let mut s = crate::Session::new().with_fs();
@@ -7277,6 +7347,8 @@ pub(crate) mod tests {
         let dng = dir.join("embedded.dng");
         std::fs::write(&dng, crate::tests_xmp::synthetic_dng_with(Some(saved), Default::default())).unwrap();
         let data = CatalogImport {
+            kind: Default::default(),
+            develop_read: false,
             source: "test.lrcat".into(),
             photos: vec![CatalogPhoto {
                 source_id: 1,
@@ -7300,6 +7372,8 @@ pub(crate) mod tests {
             stacks: Vec::new(),
             warnings: Vec::new(),
             skipped: Vec::new(),
+            folder_labels: Vec::new(),
+            collection_labels: Vec::new(),
             not_media: Vec::new(),
         };
         let mut s = crate::Session::new().with_fs();

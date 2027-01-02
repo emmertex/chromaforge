@@ -114,6 +114,7 @@ pub mod lightroom_destination;
 pub mod lightroom_import;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod lightroom_publish;
+mod lightroom_review;
 #[cfg(not(target_arch = "wasm32"))]
 mod lightroom_streamed;
 pub mod links;
@@ -166,6 +167,7 @@ pub mod reload;
 pub mod render;
 pub mod render_dng_task;
 pub mod run_presets_ui;
+pub mod screen_modes;
 pub mod second_swap;
 pub mod settings_screen;
 mod settings_search;
@@ -496,6 +498,8 @@ mod tests_lightroom_destination;
 #[cfg(test)]
 mod tests_lightroom_publish;
 #[cfg(test)]
+mod tests_lightroom_review;
+#[cfg(test)]
 mod tests_lightroom_streamed;
 #[cfg(test)]
 mod tests_loading_cell;
@@ -656,9 +660,13 @@ mod tests_sam_setup;
 #[cfg(test)]
 mod tests_screen_managed;
 #[cfg(test)]
+mod tests_screen_modes;
+#[cfg(test)]
 mod tests_scroll;
 #[cfg(test)]
 mod tests_second_menu;
+#[cfg(test)]
+mod tests_second_palette;
 #[cfg(test)]
 mod tests_second_swap;
 #[cfg(test)]
@@ -983,6 +991,11 @@ pub struct Services {
     /// Whether a click in a background window also acts or only brings the window forward
     /// (Settings ▸ Interface; macOS only, where the choice exists).
     pub background_clicks: Option<BackgroundClicksFn>,
+    /// Changes the window's screen mode in place (macOS). `None`: the screen modes and Full Screen Preview use the
+    /// system's full screen.
+    pub window_modes: Option<Box<dyn screen_modes::WindowModes>>,
+    /// Keeps the Secondary Display's window a palette of the main one (macOS). `None`: it is a plain window.
+    pub second_palette: Option<Box<dyn panels::second_palette::Palette>>,
     /// Save dialog for an exported `.lcpreset` file.
     pub save_preset_file: Option<SaveFile>,
     /// Open dialog for a keyword list file (`.txt`, Photo Supreme's `.utf8`; File ▸ Import Keywords…).
@@ -1682,6 +1695,8 @@ pub struct LccApp {
     /// Full Screen Preview (F) put the window into full screen itself: leaving the preview takes
     /// the window back out (issue #2: the preview must cover the taskbar). `None` = no preview.
     preview_window: Option<bool>,
+    /// The window's screen mode, on a host that changes it in place.
+    pub screen_modes: screen_modes::State,
     /// The open catalog's window records, saved with it and applied when it opens.
     pub catalog_windows: window_config::CatalogWindows,
     /// The open catalog's side column widths, per module, saved with it ([`panel_widths`]).
@@ -2170,6 +2185,7 @@ impl LccApp {
             clipping_hover: None,
             window_is_fullscreen: false,
             preview_window: None,
+            screen_modes: Default::default(),
             catalog_windows: Default::default(),
             panel_widths: Default::default(),
             second_host: Default::default(),
@@ -2390,7 +2406,7 @@ impl LccApp {
                     return Ok(serde_json::json!({"asked": true, "dialog": "printReview"}));
                 }
                 Some(Question::Import(question)) => {
-                    self.ui.dialog = Some(lightroom_ask::dialog(*question, false, id, params));
+                    self.ui.dialog = Some(lightroom_ask::dialog(self, *question, false, id, params));
                     return Ok(serde_json::json!({"asked": true, "dialog": "lightroomQuestion"}));
                 }
                 None => {}
@@ -3572,7 +3588,11 @@ impl LccApp {
         popup_typeahead::navigate(ctx);
         self.popup_held = popup_typeahead::held_key(ctx);
         i18n::set_language(self.ui.language);
-        self.frame_log.clear();
+        // (a frame egui lays out a second time, `request_discard`, runs this again with its input events gone: what the
+        // first pass ran stays)
+        if ctx.current_pass_index() == 0 {
+            self.frame_log.clear();
+        }
         // (a frame that focuses, unfocuses, hides or shows the window says so in its log, and is timed)
         if let Some(what) = self.focus_watch.observe(focus_watch::WindowState::of(ctx), self.perf.host_frame_ms) {
             self.note_ran(what);
@@ -4230,6 +4250,16 @@ impl LccApp {
         if let Some(fs) = ctx.input(|i| i.viewport().fullscreen) {
             self.window_is_fullscreen = fs;
         }
+        if screen_modes::in_place(self) {
+            screen_modes::follow(self, ctx);
+        } else {
+            self.follow_window_fullscreen(ctx);
+        }
+        panels::second_palette::follow(self, ctx);
+    }
+
+    /// A host whose screen modes are the system's full screen: the window follows what they and the preview ask for.
+    fn follow_window_fullscreen(&mut self, ctx: &egui::Context) {
         // Full Screen Preview covers the whole screen: the window goes full screen with it and
         // comes back when it ends, unless it was already full screen (then it stays)
         match (self.ui.fullscreen, self.preview_window) {
@@ -4425,6 +4455,7 @@ impl LccApp {
         // (on what egui gets: the Modern layout's scroller holds presses back)
         self.touch_cancel.end(raw);
         view_state::mirror_input(self, raw);
+        panels::second_palette::filter(self, raw);
         // (after the mirroring: it asks what is under the pointer, where egui will see it)
         self.popup_shield.filter(raw);
     }
@@ -4753,12 +4784,9 @@ impl LccApp {
         }
         self.place_names_outcome(&ctx);
         if self.ui.fullscreen {
-            // full-screen preview: the photo alone on black (the running tasks still say so,
-            // quietly, top right)
+            // full-screen preview: the photo's pixels alone on black; only what needs an answer (dialogs, errors)
+            // comes over it
             egui::CentralPanel::default().frame(egui::Frame::NONE.fill(egui::Color32::BLACK)).show(ui, |ui| panels::detail::show(self, ui));
-            if !slideshow_show::full_screen_playing(self) {
-                panels::activity::fullscreen(self, &ctx);
-            }
             panels::second::show(self, &ctx);
             panels::notices::show(self, &ctx);
             panels::dialogs::show(self, &ctx);

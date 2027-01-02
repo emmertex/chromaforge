@@ -346,6 +346,9 @@ fn host_supports(app: &LccApp, id: &str) -> bool {
         "publish.markToRepublish" => in_published_collection(app) && !selection_deleted(app),
         // only where the trash is on screen
         "library.emptyRecentlyDeleted" => app.session.source == lcc_engine::LibrarySource::RecentlyDeleted,
+        // the screen modes one by one, where the window changes in place (elsewhere: Next and Normal)
+        "view.screenModePrevious" | "view.screenModeMenubar" | "view.screenModeFull" => crate::screen_modes::in_place(app),
+        "second.fullScreen" => crate::panels::second_palette::on(app),
         // what only one view or kind of photo can use shows only there, so the menus stay short
         "compare.swap" | "compare.makeSelect" => app.ui.view == ViewMode::Compare,
         _ if id.starts_with("video.") => lcc_engine::cmd::video::active_video(&app.session).is_ok(),
@@ -458,6 +461,10 @@ pub fn checked(app: &LccApp, id: &str) -> Option<bool> {
         "view.fullScreenPreview" => Some(u.fullscreen),
         "view.lightsOut" => Some(u.lights_out != crate::module::LightsOut::Off),
         "view.enterFullScreen" => Some(app.window_is_fullscreen),
+        "view.screenModeNormal" if crate::screen_modes::in_place(app) => Some(u.screen_mode == crate::module::ScreenMode::Normal),
+        "view.screenModeMenubar" => Some(u.screen_mode == crate::module::ScreenMode::FullScreenMenu),
+        "second.fullScreen" => Some(u.second_window && u.second_full_screen),
+        "view.screenModeFull" => Some(u.screen_mode == crate::module::ScreenMode::FullScreen),
         "panel.edit" => panel(RightPanel::Edit),
         "panel.profiles" => panel(RightPanel::Profiles),
         "panel.crop" => panel(RightPanel::Crop),
@@ -1269,7 +1276,8 @@ impl Build<'_> {
                     {
                         continue;
                     }
-                    children.extend(self.command(id, params, l));
+                    let own = if path == "Secondary Display" { crate::panels::second_palette::menu_label(self.app, id) } else { None };
+                    children.extend(self.command(id, params, own.or(l)));
                 }
             }
         }
@@ -1434,7 +1442,8 @@ pub fn is_image_file_job(id: &str) -> bool {
 /// Whether a refusal of `id` is shown when it was run from the menu bar, a shortcut or the system's own menu, which
 /// drop the error of most commands.
 pub fn tells_refusal(id: &str) -> bool {
-    is_print_job(id) || is_image_file_job(id)
+    // (the Secondary Display can't be full screen on the main window's display)
+    is_print_job(id) || is_image_file_job(id) || id == "second.fullScreen"
 }
 
 pub fn run_item(app: &mut LccApp, id: &str, params: Value) -> Result<Value, String> {

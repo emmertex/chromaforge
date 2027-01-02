@@ -24,6 +24,20 @@ struct SurfaceState {
     // current run of failed configures has been logged.
     configured: bool,
     configure_failing: bool,
+    // Patch (spare buffer): the frames in flight it takes at least (see `least_latency`).
+    least_latency: u32,
+}
+
+/// Patch (spare buffer): the frames in flight a window's surface takes at least, whatever is
+/// configured. On macOS a second window that fills its display as it opens now and then got its
+/// two drawables back only after a second, twice in a row, and the wait is on the UI thread. With
+/// a third it never did. The app's first window keeps the low latency.
+fn least_latency(viewport_id: ViewportId) -> u32 {
+    if cfg!(target_os = "macos") && viewport_id != ViewportId::ROOT {
+        2
+    } else {
+        1
+    }
 }
 
 /// Patch (unconfigured surface): how long a surface that failed to configure waits before
@@ -198,6 +212,10 @@ impl Painter {
         if let Some(desired_maximum_frame_latency) = desired_maximum_frame_latency {
             surf_config.desired_maximum_frame_latency = desired_maximum_frame_latency;
         }
+        // Patch (spare buffer)
+        surf_config.desired_maximum_frame_latency = surf_config
+            .desired_maximum_frame_latency
+            .max(surface_state.least_latency);
 
         // Patch (unconfigured surface): a failed configure (seen at launch on Metal: "Failed to
         // wait for GPU to come idle") is caught here instead of reaching the device's
@@ -403,6 +421,7 @@ impl Painter {
                 needs_recreate: false,
                 configured: false,
                 configure_failing: false,
+                least_latency: least_latency(viewport_id),
             },
         );
         let Some(width) = NonZeroU32::new(width) else {
@@ -1085,9 +1104,10 @@ fn pop_now(scope: wgpu::ErrorScopeGuard) -> Option<wgpu::Error> {
 // Vendored crates aren't workspace members: run with `cargo test -p egui-wgpu` from the root.
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
-    use super::{Painter, SurfaceState};
+    use super::{Painter, SurfaceState, least_latency};
     use crate::{RenderState, RendererOptions, WgpuConfiguration};
     use core::ffi::{c_char, c_void};
+    use egui::ViewportId;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1132,6 +1152,12 @@ mod tests {
             std::task::Poll::Ready(output) => output,
             std::task::Poll::Pending => panic!("a native wgpu future should be ready at once"),
         }
+    }
+
+    #[test]
+    fn only_a_second_window_takes_a_spare_buffer() {
+        assert_eq!(least_latency(ViewportId::ROOT), 1);
+        assert_eq!(least_latency(ViewportId::from_hash_of("second")), 2);
     }
 
     /// A launch with the GPU busy: the window surface's first configure failed, the next frame
@@ -1185,6 +1211,7 @@ mod tests {
             needs_recreate: false,
             configured: false,
             configure_failing: false,
+            least_latency: 1,
         };
 
         Painter::configure_surface(&mut state, &render_state, &config.surface);

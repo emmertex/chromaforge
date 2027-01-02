@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
-use serde_json::{Value, json};
+use lcc_engine::lightroom_import::{IMPORT, LABEL_ANSWERS};
+use serde_json::{Map, Value, json};
 
 use crate::LccApp;
 use crate::state::{Dialog, LightroomImport};
@@ -19,6 +20,9 @@ pub struct Request {
     pub name: Option<String>,
 
     pub location: Option<String>,
+
+    /// What is said about the names of colour labels, as the import takes it.
+    pub labels: Map<String, Value>,
 }
 
 impl Request {
@@ -34,7 +38,9 @@ impl Request {
             Some(Value::String(s)) => Ok(Some(s.clone())),
             Some(v) => Err(format!("file.importLightroom: `{key}` must be a string, not {v}")),
         };
-        Ok(Request { into, name: text("name")?, location: text("location")? })
+        let labels =
+            ["reviewLabels"].iter().chain(&LABEL_ANSWERS).filter_map(|key| Some((key.to_string(), p.get(key).filter(|v| !v.is_null())?.clone())));
+        Ok(Request { into, name: text("name")?, location: text("location")?, labels: labels.collect() })
     }
 }
 
@@ -77,19 +83,20 @@ pub fn default_name(catalog: &Path, location: Option<&Path>) -> String {
     }
 }
 
+/// Whether there is a Lightroom catalog file, or a Capture One catalog (a folder or a package), at `path`.
+fn catalog_there(path: &str) -> bool {
+    Path::new(path).is_file() || crate::lightroom_import::is_capture_one(Path::new(path))
+}
+
+/// Whether something runs that an import can't start beside. An import that only waits for an answer gives way.
+#[cfg(not(target_arch = "wasm32"))]
 fn busy(app: &LccApp) -> Result<(), String> {
-    if crate::lightroom_import::is_running(app) {
-        return Err("a Lightroom catalog task is already running; wait for it to finish".into());
-    }
-    if app.import.is_some() || app.scan.is_some() {
-        return Err("an import is running; wait for it to finish before importing a Lightroom catalog".into());
-    }
-    Ok(())
+    if asks(app) { crate::lightroom_import::busy_besides_import(app) } else { crate::lightroom_import::busy(app) }
 }
 
 pub fn import(app: &mut LccApp, path: &str, req: &Request) -> Result<Value, String> {
     if cfg!(target_arch = "wasm32") {
-        return app.run(lcc_engine::lightroom_import::IMPORT, json!({"path": path}));
+        return app.run(IMPORT, json!({"path": path}));
     }
     let on_disk = library_dir(app).is_some();
     // (an import of this catalog that is not finished is asked about first: a second one beside it, into a new library, would
@@ -97,15 +104,16 @@ pub fn import(app: &mut LccApp, path: &str, req: &Request) -> Result<Value, Stri
     let unfinished = crate::lightroom_ask::unfinished(app).iter().any(|i| i.is_of(path));
     let into = req.into.or(unfinished.then_some(Destination::Open));
     match decide(app.ui.settings.lightroom_import, on_disk, library_photos(app), into) {
-        Plan::Merge => app.run(lcc_engine::lightroom_import::IMPORT, json!({"path": path})),
+        Plan::Merge => app.run(IMPORT, with(json!({"path": path}), &req.labels)),
         Plan::NewLibrary => into_new_library(app, path, req),
         Plan::Ask { new_library } => {
             busy(app)?;
-            if !Path::new(path).is_file() {
+            if !catalog_there(path) {
                 return Err(format!("{path}: there is no Lightroom catalog file here"));
             }
             let location = req.location.clone().or_else(|| default_location(app).map(|d| d.to_string_lossy().into_owned())).unwrap_or_default();
             let name = req.name.clone().unwrap_or_else(|| default_name(Path::new(path), (!location.is_empty()).then_some(Path::new(&location))));
+            stop_asking(app);
             app.ui.dialog = Some(Dialog::LightroomDestination {
                 catalog: path.to_string(),
                 library: crate::panels::settings::open_library_name(app).unwrap_or_default(),
@@ -115,15 +123,42 @@ pub fn import(app: &mut LccApp, path: &str, req: &Request) -> Result<Value, Stri
                 location,
                 dont_ask: false,
                 generation: app.session.library_generation(),
+                labels: req.labels.clone(),
             });
             Ok(json!({"asking": true, "path": path, "into": if new_library { "new" } else { "open" }}))
         }
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::lightroom_streamed::{asks, stop_asking};
+
+#[cfg(target_arch = "wasm32")]
+use crate::lightroom_import::busy;
+
+#[cfg(target_arch = "wasm32")]
+fn stop_asking(_app: &mut LccApp) {}
+
+/// A new library is not made before its catalog's label names are settled: a cancelled import leaves nothing behind. The reply
+/// while they are read, `None` when they are settled or nobody asked to be asked. `Err`: what is said about them is no good.
+#[cfg(not(target_arch = "wasm32"))]
+fn review_labels(app: &mut LccApp, path: &str, params: &Value, labels: &Map<String, Value>) -> Result<Option<Value>, String> {
+    let review = lcc_engine::lightroom_import::LabelReview::of(&app.session, &with(json!({"path": path}), labels)).map_err(|e| e.to_string())?;
+    if labels.get("reviewLabels") != Some(&Value::Bool(true)) || labels.contains_key("labelColors") {
+        return Ok(None);
+    }
+    let ctx = app.tasks.repaint.clone().unwrap_or_default();
+    crate::lightroom_streamed::start_label_review(app, review, "file.importLightroom", params, &ctx).map(Some).map_err(|e| e.message)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn review_labels(_app: &mut LccApp, _path: &str, _params: &Value, _labels: &Map<String, Value>) -> Result<Option<Value>, String> {
+    Ok(None)
+}
+
 fn into_new_library(app: &mut LccApp, path: &str, req: &Request) -> Result<Value, String> {
     busy(app)?;
-    if !Path::new(path).is_file() {
+    if !catalog_there(path) {
         return Err(format!("{path}: there is no Lightroom catalog file here"));
     }
     let location = match req.location.as_deref().map(str::trim) {
@@ -135,32 +170,59 @@ fn into_new_library(app: &mut LccApp, path: &str, req: &Request) -> Result<Value
         return Err(format!("file.importLightroom: {}: the location must be a full folder path", location.display()));
     }
     let name = req.name.clone().unwrap_or_else(|| default_name(Path::new(path), Some(&location)));
+    let params = params(path, true, &name, &location.to_string_lossy(), &req.labels);
+    if crate::lightroom_import::is_capture_one(Path::new(path)) {
+        // (what its import refuses is refused before there is a library for it)
+        lcc_engine::lightroom_import::route(&app.session, &with(json!({"path": path}), &req.labels)).map_err(|e| e.to_string())?;
+    } else if !req.labels.is_empty() {
+        let dir = location.join(crate::panels::settings::valid_library_name(&name, "file.importLightroom")?);
+        crate::panels::settings::free_for_library(&dir)?;
+        if let Some(reading) = review_labels(app, path, &params, &req.labels)? {
+            return Ok(reading);
+        }
+    }
+    // (its question is answered by this call)
+    stop_asking(app);
     // the new catalog's question about running tasks comes first, and the import follows it once they have stopped
-    if let Some(asking) =
-        crate::panels::settings::ask_before_switch(app, "file.importLightroom", params(path, true, &name, &location.to_string_lossy()))
-    {
+    if let Some(asking) = crate::panels::settings::ask_before_switch(app, "file.importLightroom", params) {
         return Ok(asking);
     }
     let library = app.run("app.newLibrary", json!({"path": location.to_string_lossy(), "name": name}))?;
-    let mut started = app.run(lcc_engine::lightroom_import::IMPORT, json!({"path": path}))?;
+    let mut started = app.run(IMPORT, with(json!({"path": path}), &req.labels))?;
     if let Some(o) = started.as_object_mut() {
         o.insert("library".into(), library);
     }
     Ok(started)
 }
 
-fn params(catalog: &str, new_library: bool, name: &str, location: &str) -> Value {
-    if new_library { json!({"path": catalog, "into": "new", "name": name, "location": location}) } else { json!({"path": catalog, "into": "open"}) }
+/// `params` and what is said about label names.
+fn with(mut params: Value, labels: &Map<String, Value>) -> Value {
+    if let Some(p) = params.as_object_mut() {
+        p.extend(labels.clone());
+    }
+    params
+}
+
+fn params(catalog: &str, new_library: bool, name: &str, location: &str, labels: &Map<String, Value>) -> Value {
+    let to = if new_library {
+        json!({"path": catalog, "into": "new", "name": name, "location": location})
+    } else {
+        json!({"path": catalog, "into": "open"})
+    };
+    with(to, labels)
 }
 
 pub fn confirm(app: &mut LccApp, dialog: &Dialog) -> Result<Value, String> {
-    let Dialog::LightroomDestination { catalog, new_library, name, location, dont_ask, generation, .. } = dialog else {
+    let Dialog::LightroomDestination { catalog, new_library, name, location, dont_ask, generation, labels, .. } = dialog else {
         return Err("not the Lightroom catalog destination window".into());
     };
     if *generation != app.session.library_generation() {
         return Err(crate::i18n::tr("Another catalog was opened since this window appeared: nothing was imported").to_string());
     }
-    let r = app.run("file.importLightroom", params(catalog, *new_library, name, location))?;
+    // (whoever answers this window is there to be asked about the label names too)
+    let mut labels = labels.clone();
+    labels.entry("reviewLabels").or_insert(Value::Bool(true));
+    let r = app.run("file.importLightroom", params(catalog, *new_library, name, location, &labels))?;
     if !*new_library && *dont_ask {
         app.ui.settings.lightroom_import = LightroomImport::AlwaysMerge;
     }
@@ -307,7 +369,7 @@ mod tests {
         assert_eq!(Request::parse(&json!({})).unwrap(), Request::default());
         assert_eq!(Request::parse(&json!({"into": null})).unwrap(), Request::default());
         let r = Request::parse(&json!({"into": "new", "name": "Travel", "location": "/photos"})).unwrap();
-        assert_eq!(r, Request { into: Some(Destination::New), name: Some("Travel".into()), location: Some("/photos".into()) });
+        assert_eq!(r, Request { into: Some(Destination::New), name: Some("Travel".into()), location: Some("/photos".into()), ..Request::default() });
         assert_eq!(Request::parse(&json!({"into": "open"})).unwrap().into, Some(Destination::Open));
         for bad in [json!({"into": "elsewhere"}), json!({"into": 1}), json!({"name": 3}), json!({"location": ["a"]})] {
             let err = Request::parse(&bad).unwrap_err();
