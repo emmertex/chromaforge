@@ -1657,6 +1657,26 @@ mod tests {
         assert!(report["warnings"].to_string().contains("1 photo(s) may have edits of their own"), "{report}");
     }
 
+    /// Only a replica that was read and names no group says the library keeps to itself: one that is damaged or can't
+    /// be opened may name a group.
+    #[test]
+    fn a_replica_that_cant_be_read_counts_as_a_library_that_syncs() {
+        let dir = lcc_testkit::TempDir::new("c1-replica");
+        let mut s = crate::Session::new().with_fs();
+        s.open_library(dir.join("library"), false).unwrap();
+        let sync = dir.join("library").join(lcc_catalog::library_files::DEVICE_SYNC_DIR);
+        std::fs::create_dir_all(&sync).unwrap();
+        let replica = sync.join("replica.json");
+        assert!(!crate::device_sync::library_syncs(&s), "no replica");
+        std::fs::write(&replica, serde_json::to_vec(&lcc_sync::Replica::new("here")).unwrap()).unwrap();
+        assert!(!crate::device_sync::library_syncs(&s), "a replica of no group");
+        std::fs::write(&replica, b"not a replica").unwrap();
+        assert!(crate::device_sync::library_syncs(&s), "a damaged replica");
+        std::fs::remove_file(&replica).unwrap();
+        std::fs::create_dir(&replica).unwrap();
+        assert!(crate::device_sync::library_syncs(&s), "one that can't be read");
+    }
+
     /// Which program a catalog is from is kept with what was read from it: the drive going away before the commit
     /// doesn't turn a Capture One import into a Lightroom one.
     #[test]

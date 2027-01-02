@@ -1095,7 +1095,7 @@ pub(crate) fn library_syncs(s: &Session) -> bool {
     }
     let path = replica_path(&dir);
     // (one that is there and can't be read counts: it may name a group)
-    path.exists() && read_replica(&path, MAX_REPLICA).is_none_or(|r| r.group.is_some())
+    path.exists() && !matches!(read_replica(&path, MAX_REPLICA), Ok(Some(r)) if r.group.is_none())
 }
 
 fn library_name(dir: &Path) -> String {
