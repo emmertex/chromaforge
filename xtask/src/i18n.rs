@@ -1,5 +1,6 @@
 //! `cargo xtask i18n --check|--sort`: keep the catalogs (`crates/ui-egui/locales/*.json`) sorted by code point in 2-space UTF-8 JSON.
-//! There is one set of them: a folder inside `locales/` fails the check.
+//! There is one set of them: a folder inside `locales/` fails the check. `--check` also fails on text the source looks
+//! up there that a language lacks (`i18n_gaps.rs`).
 
 use std::collections::HashSet;
 use std::fmt;
@@ -7,13 +8,16 @@ use std::path::{Path, PathBuf};
 
 use serde::de::{self, Deserializer, MapAccess, Visitor};
 
+#[path = "i18n_gaps.rs"]
+mod gaps;
+
 const DIR: &str = "crates/ui-egui/locales";
 
 const USAGE: &str = "usage: cargo xtask i18n --check | --sort";
 
 pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     match args {
-        ["--check"] => check(root),
+        ["--check"] => check_all(root),
         ["--sort"] => sort(root),
         _ => Err(USAGE.to_string()),
     }
@@ -102,7 +106,13 @@ fn read(path: &Path) -> Result<(String, Entries), String> {
     Ok((text, entries))
 }
 
-pub fn check(root: &Path) -> Result<(), String> {
+/// `--check`, and the `i18n` step of `cargo xtask ci`: the catalogs' form, then their gaps.
+pub fn check_all(root: &Path) -> Result<(), String> {
+    check(root)?;
+    gaps::check(root)
+}
+
+fn check(root: &Path) -> Result<(), String> {
     let paths = catalogs(root)?;
     let mut problems = String::new();
     for path in &paths {
