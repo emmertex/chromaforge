@@ -306,7 +306,15 @@ fn display_frame(mtm: MainThreadMarker, screen: &NSScreen) -> NSRect {
     let (full, visible) = (screen.frame(), screen.visibleFrame());
     let bar = (full.origin.y + full.size.height) - (visible.origin.y + visible.size.height);
     let bar = if has_menubar(mtm, screen) && (0.0..=100.0).contains(&bar) { bar } else { 0.0 };
-    below(full, bar.max(cutout(screen)))
+    below(full, strip_above(bar, cutout(screen)))
+}
+
+/// What the Secondary Display leaves free at the top of the display it fills: the menu bar or the camera housing, and
+/// otherwise a point. Covering all of a display, it now and then got its next picture a second late when the main window
+/// changed its screen mode, and the app waited with it: 58 of 243 changes on a display behind a DisplayPort adapter, none
+/// of 84 on the same kind of display on HDMI, and none of 324 on either with the point free.
+fn strip_above(menubar: f64, cutout: f64) -> f64 {
+    menubar.max(cutout).max(1.0)
 }
 
 /// The presentation options for `plan`. They are the app's, so they reach every display: Full Screen hides the menu bar
@@ -442,6 +450,14 @@ mod tests {
         assert!(!overlap(gone, room));
         assert!(overlap(NSRect::new(NSPoint::new(900.0, 100.0), gone.size), room), "partly on it is on it");
         assert_eq!(rect(centred(gone.size, room)), [200.0, 50.0, 600.0, 700.0], "no larger than the display");
+    }
+
+    #[test]
+    fn the_secondary_display_never_covers_all_of_a_display() {
+        let display = NSRect::new(NSPoint::new(-1800.0, 982.0), NSSize::new(2560.0, 1440.0));
+        assert_eq!(rect(below(display, strip_above(0.0, 0.0))), [-1800.0, 982.0, 2560.0, 1439.0], "a point free at the top");
+        assert_eq!(strip_above(25.0, 0.0), 25.0, "the menu bar is enough");
+        assert_eq!(strip_above(25.0, 38.0), 38.0);
     }
 
     #[test]
