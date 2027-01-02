@@ -92,6 +92,20 @@ pub(super) fn not_started(hub: &Hub, device: &str, n: u64) {
     }
 }
 
+/// Whether the exchange of `moved` is in charge of `device`. One started here that is past the hellos (`met`) takes charge
+/// when no other goes on: the device's own began while this one was connecting, and is over.
+fn in_charge(hub: &Hub, running: &mut HashMap<String, u64>, device: &str, moved: &Moved, met: bool) -> bool {
+    match running.get(device) {
+        Some(n) => *n == moved.exchange,
+        None if moved.started && met => {
+            running.insert(device.to_string(), moved.exchange);
+            lock(&hub.links).entry(device.to_string()).or_default().running = true;
+            true
+        }
+        None => false,
+    }
+}
+
 /// What an exchange moved.
 #[derive(Default)]
 struct Moved {
@@ -127,8 +141,8 @@ impl Moved {
 
     /// Shows the counts so far as those of `device`, once there are any and while this exchange is in charge of it.
     fn publish(&self, hub: &Hub, device: &str) {
-        let running = lock(&hub.running);
-        if running.get(device) == Some(&self.exchange) {
+        let mut running = lock(&hub.running);
+        if in_charge(hub, &mut running, device, self, self.met) {
             self.show(lock(&hub.links).entry(device.to_string()).or_default());
         }
     }
@@ -232,7 +246,7 @@ fn finish(hub: &Hub, device: &str, moved: &Moved, out: Result<(), Ended>) {
     let mut running = lock(&hub.running);
     // (another is in charge, both devices having started at once or this one's connection having dropped: the device
     // stays busy with that one, which says how it goes)
-    if running.get(device) != Some(&moved.exchange) {
+    if !in_charge(hub, &mut running, device, moved, moved.met) {
         return;
     }
     if !moved.started {
@@ -293,17 +307,11 @@ fn finish(hub: &Hub, device: &str, moved: &Moved, out: Result<(), Ended>) {
 }
 
 /// Both sides have said hello, in the same group: what stopped the last exchange is over. (Not when an exchange
-/// starts, so a device that can't be reached doesn't flicker.) One that is not in charge has no say, but takes charge
-/// if it was started here and no other goes on: the device's own came and went while this one was connecting.
+/// starts, so a device that can't be reached doesn't flicker.) One that is not in charge has no say ([`in_charge`]).
 fn under_way(hub: &Hub, device: &str, moved: &Moved) {
     let mut running = lock(&hub.running);
-    match running.get(device) {
-        Some(n) if *n == moved.exchange => {}
-        None if moved.started => {
-            running.insert(device.to_string(), moved.exchange);
-            lock(&hub.links).entry(device.to_string()).or_default().running = true;
-        }
-        _ => return,
+    if !in_charge(hub, &mut running, device, moved, true) {
+        return;
     }
     let failed = hub.failed_from(device, FAILED_SHOWN);
     let mut links = lock(&hub.links);
@@ -1194,9 +1202,10 @@ pub(super) mod tests {
             assert!(t.elapsed() < Duration::from_secs(30), "the older one ends");
             std::thread::yield_now();
         }
-        let h = hub.clone();
+        let (h, given) = (hub.clone(), hub.exchanges.load(Ordering::SeqCst));
         let beginning = std::thread::spawn(move || answers(&h, "you").unwrap());
         std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(hub.exchanges.load(Ordering::SeqCst), given, "the newer one has not begun");
         drop(halfway);
         ending.join().unwrap();
         let n = beginning.join().unwrap();
@@ -1218,6 +1227,48 @@ pub(super) mod tests {
         assert_eq!((charge(&hub), link_of_you(&hub).running), (Some(slow.exchange), true));
         finish(&hub, "you", &slow, Ok(()));
         assert_eq!((charge(&hub), link_of_you(&hub).running), (None, false));
+    }
+
+    /// The same when the other's had been cut off and was only found to be over once this one was past the hellos: what
+    /// this one moves and how it ends are shown from then on.
+    #[test]
+    fn an_exchange_past_the_hellos_takes_over_when_a_dead_one_is_given_up() {
+        for publishes in [true, false] {
+            let hub = yielding();
+            let mut own = led(&hub, "you");
+            let dead = Moved::by(answers(&hub, "you").unwrap(), false);
+            under_way(&hub, "you", &own);
+            (own.met, own.sent) = (true, 3);
+            own.publish(&hub, "you");
+            assert_eq!((charge(&hub), link_of_you(&hub).sent), (Some(dead.exchange), 0));
+            finish(&hub, "you", &dead, Err(Ended::Interrupted("cut off".into())));
+            if publishes {
+                own.publish(&hub, "you");
+                assert_eq!((charge(&hub), link_of_you(&hub).running, link_of_you(&hub).sent), (Some(own.exchange), true, 3));
+            }
+            finish(&hub, "you", &own, Ok(()));
+            let l = link_of_you(&hub);
+            assert_eq!((charge(&hub), l.running, l.interrupted, l.sent, l.last > 0), (None, false, false, 3, true));
+        }
+    }
+
+    /// While an exchange goes on, none is started, and the device with the lower id answers none. One that got no thread
+    /// gives the device up only while it is in charge.
+    #[test]
+    fn a_device_is_busy_while_an_exchange_goes_on() {
+        // (`me` is the lower id)
+        let hub = crate::device_sync::testing::hub(None);
+        let n = starts(&hub, "you", false).unwrap();
+        assert_eq!((starts(&hub, "you", false), answers(&hub, "you")), (None, None));
+        not_started(&hub, "you", n);
+        assert_eq!((charge(&hub), link_of_you(&hub).running), (None, false));
+        assert!(answers(&hub, "you").is_some());
+
+        let hub = yielding();
+        let n = starts(&hub, "you", false).unwrap();
+        let newer = answers(&hub, "you").unwrap();
+        not_started(&hub, "you", n);
+        assert_eq!((charge(&hub), link_of_you(&hub).running), (Some(newer), true));
     }
 
     /// After a restart of this app too, a device that took records before and can't be reached is paused, not an error.

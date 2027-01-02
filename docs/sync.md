@@ -164,9 +164,10 @@ Format: two letters + optional arrow (`RF ↓`), monochrome. Cached per replica 
    - Once both have said hello in the same group, a session that doesn't answer in time (30 s) or a connection that
      drops (`lcc_peer::Error::Io`) is an interruption (`interrupted`, no `error`): the next exchange carries on. Three in
      a row in which nothing moved become the `error`. Anything else is an `error`.
-   - One exchange at a time is in charge of a device (`Hub::running`: its number), the newest started or answered. Its
-     status, its counts and that it is busy change only under that lock and only by the exchange in charge, so one
-     whose connection dropped can end at any time without a say in how the next one goes.
+   - One exchange at a time is in charge of a device (`Hub::running`: its number), the newest started or answered. Only
+     that one writes the device's status and counts and frees it, under that lock, so one whose connection dropped can
+     end at any time without a say in how the next one goes. One started here that is past the hellos takes charge when
+     no other goes on.
    - A timeout or a lost or unanswered connection before both hellos is no `error` for a device that was interrupted or
      has synced since the app started (a note of files that didn't come is no error in the way of this): it is
      `interrupted`, and after ten such tries in a row no longer (it is away; `last` says when it synced). If it still
