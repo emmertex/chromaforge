@@ -401,6 +401,35 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// An area fill with `provider` still running on `photo`, for `session.genfill.job`: its cancel flag.
+#[cfg(test)]
+pub(super) fn running_for_test(session: &mut crate::Session, photo: PhotoId, provider: &str, wanted: Wanted) -> Arc<AtomicBool> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    session.genfill.job = Some(Arc::new(Job {
+        photo,
+        provider: provider.to_string(),
+        area: Mutex::new((0, 0)),
+        state: Mutex::new(JobState::Running { done: 0, total: 1 }),
+        cancel: cancel.clone(),
+        run: Run {
+            wanted,
+            library: 0,
+            recovery: false,
+            check: None,
+            areas: 1,
+            left: Mutex::default(),
+            gate: Mutex::new(Gate::Idle),
+            turned: Condvar::new(),
+            done: Mutex::default(),
+            end: Mutex::default(),
+            fetchable: AtomicBool::new(false),
+            applied: Mutex::default(),
+            failed: Mutex::default(),
+        },
+    }));
+    cancel
+}
+
 impl Job {
     /// Wait for the session's yes to the next request. `false`: send nothing more.
     fn ask(self: &Arc<Job>) -> bool {

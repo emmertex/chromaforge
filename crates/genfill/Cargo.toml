@@ -13,7 +13,9 @@ default = []
 # provider clients over HTTPS (lcc-net), API keys, the mock server; native only
 cloud = ["dep:lcc-net", "dep:png", "dep:zune-jpeg", "dep:zune-core"]
 # FLUX.2 [klein] 4B on this computer through ONNX Runtime (lcc-onnxrt; its `ort` feature brings the runtime itself)
-local = ["cloud", "dep:lcc-onnxrt", "dep:regex", "dep:unicode-normalization"]
+local = ["cloud", "files", "dep:lcc-onnxrt", "dep:regex", "dep:unicode-normalization"]
+# the local model's pinned file list; apart, so the pipeline's use of this crate links no downloader
+files = ["dep:lcc-fetch"]
 
 [dependencies]
 lcc-color = { workspace = true }
@@ -26,8 +28,8 @@ miniz_oxide = { workspace = true }
 lcc-brand = { workspace = true }
 # reads the keys and the tokenizer as plain files up to a size
 lcc-readcap = { workspace = true }
-# the local model's pinned file list
-lcc-fetch = { workspace = true }
+# the local model's pinned file list (feature `files`)
+lcc-fetch = { workspace = true, optional = true }
 log = { workspace = true }
 lcc-net = { workspace = true, optional = true }
 png = { workspace = true, optional = true }
