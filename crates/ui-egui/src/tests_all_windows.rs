@@ -22,6 +22,11 @@ fn samples() -> Vec<Value> {
     let form = serde_json::to_value(crate::panels::publish::Form::default()).unwrap();
     let rules =
         json!({"match": "all", "rules": [{"field": "rating", "op": ">=", "value": 3}, {"field": "keywords", "op": "contains", "value": "lake"}]});
+    let labels: Vec<Value> =
+        ["Keeper", "The ones Anna asked for, to be printed and framed before the end of the year", "Later", "4", "5", "6", "7", "8", "9"]
+            .iter()
+            .map(|name| json!({"name": name, "photos": 1204, "color": null}))
+            .collect();
     vec![
         json!({"kind": "printReview", "review": {"destination": "printer", "photos": 900, "pages": 450, "sheets": 900, "paperAreaMm2": 56_000_000,
             "wholeLibrary": true, "reduced": 12, "triggers": ["sheets", "photos", "pages", "paperArea"]}}),
@@ -93,6 +98,11 @@ fn samples() -> Vec<Value> {
             "question": {"question": "unfinished", "source": format!("{folder}/Main.lrcat"), "imports": [
                 {"import": "00000000000000000000000000000001", "source": format!("{folder}/Main.lrcat"), "kind": "import", "state": "failed", "failure": "diskFull"},
                 {"import": "00000000000000000000000000000002", "source": format!("{folder}/Weddings.lrcat"), "kind": "startOver", "state": "interrupted"}]}}),
+        json!({"kind": "lightroomQuestion", "counting": false, "command": "library.importLightroom", "params": {},
+            "question": {"question": "labels", "source": format!("{folder}/Main.lrcat"), "names": labels, "moreNames": 12, "morePhotos": 40,
+                "useNames": true, "setName": "Main"},
+            "review": {"colors": ["red", "red", null, "green", "green", "blue", "blue", "purple", "purple"], "picks": [null, null, null, null, null],
+                "save_set": true, "set_name": "Main", "replace_set": false, "use_names": true, "generation": 0}}),
         json!({"kind": "lightroomQuestion", "counting": false, "command": "library.importLightroom", "params": {},
             "question": {"question": "discard", "import": "00000000000000000000000000000001", "source": format!("{folder}/Main.lrcat"),
                 "counts": {"photosToRemove": 680000, "photosToRemoveChangedSince": 12000, "photosToRemoveGone": 3, "photosToRemoveLinked": 4000,

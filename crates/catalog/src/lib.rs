@@ -25,7 +25,7 @@ pub mod legacy;
 pub mod library;
 pub mod library_files;
 mod lightroom_labels;
-pub use lightroom_labels::{is_lightroom_label_name, names_to_adopt};
+pub use lightroom_labels::{is_lightroom_label_name, label_key, names_to_adopt};
 #[cfg(not(target_arch = "wasm32"))]
 pub mod lineage;
 pub mod local;
@@ -475,6 +475,14 @@ pub enum Op {
 pub struct LabelNames(BTreeMap<ColorLabel, String>);
 
 impl LabelNames {
+    /// The catalog's own names; a colour without one keeps its English name.
+    pub fn new(names: impl IntoIterator<Item = (ColorLabel, String)>) -> LabelNames {
+        LabelNames(names.into_iter().collect())
+    }
+    /// The own name of a colour: [`Catalog::custom_label_name`].
+    pub fn custom(&self, l: ColorLabel) -> Option<&str> {
+        self.0.get(&l).map(String::as_str)
+    }
     /// [`Catalog::label_name`].
     pub fn name(&self, l: ColorLabel) -> String {
         label_name_in(&self.0, l)

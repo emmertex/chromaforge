@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
+use lcc_catalog::imports::LabelColors;
 use lcc_catalog::{Catalog, CopyrightStatus, Flag, MediaKind, Meta, Photo, PhotoId, Source};
 use lcc_geom::Orientation;
 use serde_json::Value;
@@ -35,6 +36,8 @@ pub(crate) struct MapContext<'a> {
     pub develop_read: bool,
     /// The library is shared with another device, whose edits arrive without History.
     pub synced: bool,
+    /// What the catalog's names of colour labels stand for, where the user said so.
+    pub labels: Option<&'a LabelColors>,
 }
 
 /// What the catalog's data goes onto.
@@ -427,7 +430,8 @@ pub(crate) fn map_photo(ctx: &MapContext<'_>, src: &CatalogPhoto, started: Start
     // (a capture time of its own that is no date is dealt with where it is set, and named there)
     let kept_description =
         keeps_own(ctx, existing, fresh).then(|| (p.meta.clone(), p.captured_stated().filter(|c| settable_capture_time(Some(c))).map(str::to_string)));
-    let had_label = p.label;
+    // (a new record has none of its own: a virtual copy starts as its original, whose label is not its)
+    let had_label = if existing { p.label } else { None };
     let time = EditTime { touched: touch_time(&src.image), untouched: never_touched(&src.image) };
     let previous_develop = (p.develop.clone(), p.edited.clone());
     let frame = Frame {
@@ -497,7 +501,7 @@ pub(crate) fn map_photo(ctx: &MapContext<'_>, src: &CatalogPhoto, started: Start
         _ => Flag::None,
     };
     let label = text(&src.image, "colorLabels");
-    p.label = ctx.catalog.label_from_file(label);
+    p.label = ctx.labels.and_then(|l| l.of(label)).unwrap_or_else(|| ctx.catalog.label_from_file(label));
     // (a name that means nothing here says nothing about the label the photo has)
     if p.label.is_none() && !label.trim().is_empty() {
         p.label = had_label;

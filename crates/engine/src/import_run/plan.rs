@@ -11,6 +11,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::lightroom_import::labels::names_put_back;
 use lcc_catalog::imports::{ChunkNo, ImportRecord, LabelMark};
 use lcc_catalog::record::fp;
 use lcc_catalog::{Album, AlbumId, Catalog, Op, Photo, PhotoId, StackId};
@@ -242,11 +243,9 @@ pub(super) fn labels_plan(cat: &Catalog, rec: &ImportRecord) -> Vec<Op> {
                 let as_set = *before != Some(*set) && cat.album(*album).is_some_and(|a| a.label == Some(*set));
                 as_set.then_some(Op::SetAlbumLabel { id: *album, label: *before })
             }
-            LabelMark::Name { label, before, set } => {
-                let as_set = before.as_ref() != Some(set) && cat.custom_label_name(*label) == Some(set.as_str());
-                as_set.then(|| Op::SetLabelName { label: *label, name: before.clone() })
-            }
+            LabelMark::Name { .. } => None,
         })
+        .chain(names_put_back(cat, rec).into_iter().map(|(label, name)| Op::SetLabelName { label, name }))
         .collect()
 }
 

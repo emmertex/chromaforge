@@ -285,6 +285,8 @@ pub struct Run {
     core: Core,
     /// `Some` until the first chunk lands: that chunk creates the record.
     begin: Option<ImportBegin>,
+    /// The names of colour labels that the first chunk gives the library.
+    names_to_set: Option<[Option<String>; 5]>,
     options: RunOptions,
     update_existing: bool,
     /// Where the source stands (in memory; the stored cursor is the one of the last chunk).
@@ -705,12 +707,14 @@ impl Run {
     /// One turn: `units` as a chunk that leaves the import at `cursor` (no unit: a phase advance, or the first chunk of an import).
     fn turn(&self, s: &mut Session, host: TurnHost, units: &[Unit], cursor: Cursor, prepacked: &Prepacked, bound: &mut Bound) -> TurnOutcome {
         let (id, begin, has_before, pack) = (self.core.id, self.begin.clone(), &self.has_before, self.pack);
+        let names = self.names_to_set.as_ref().filter(|_| begin.is_some());
         s.chunk_turn(&self.core.guard, host, |cat| {
             let unfit = |bound: &mut Bound, e: Unfit| {
                 bound.unfit = Some(e);
                 CatalogError::Invalid("the import's units could not be bound to the library as it is".into())
             };
-            let ops = bind::unit_ops(cat, units).map_err(|e| unfit(bound, e))?;
+            let mut ops = bind::unit_ops(cat, units).map_err(|e| unfit(bound, e))?;
+            let names = names.map(|names| bind::name_labels(cat, names, &mut ops)).unwrap_or_default();
             let changed = bind::changed_between(cat, cat.import(id).map(|rec| &**rec), units, has_before);
             let rows: ChunkRows = bind::rows_of(units, &changed).map_err(|e| unfit(bound, e))?;
             let wanted = bind::wanted(units, has_before);
@@ -720,8 +724,9 @@ impl Run {
             let bind::Ops { per_unit, notes, .. } = ops;
             bound.notes = notes;
             let chunk = ImportChunk { import: id, begin, kind: ImportKind::Import, cursor, rows, before, exceptions };
-            let mut all = Vec::with_capacity(per_unit.iter().map(Vec::len).sum::<usize>().saturating_add(1));
+            let mut all = Vec::with_capacity(per_unit.iter().map(Vec::len).sum::<usize>().saturating_add(names.len()).saturating_add(1));
             all.push(Op::ImportChunk { chunk: Box::new(chunk) });
+            all.extend(names);
             all.extend(per_unit.into_iter().flatten());
             Ok(Op::Batch { ops: all })
         })

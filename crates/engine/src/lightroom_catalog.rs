@@ -2613,6 +2613,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             capture_one: is_capture_one,
             develop_read: data.develop_read,
             synced,
+            labels: None,
         };
         let started = start_photo(&ctx, src, from);
         let photo_id = started.photo.id;

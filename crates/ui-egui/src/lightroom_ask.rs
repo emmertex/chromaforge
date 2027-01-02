@@ -17,8 +17,9 @@ use crate::lightroom_import::MAX_LINES;
 use crate::state::Dialog;
 use crate::theme::Tokens;
 
-pub(crate) fn dialog(question: ImportQuestion, counting: bool, command: &str, params: Value) -> Dialog {
-    Dialog::LightroomQuestion { question: Box::new(question), counting, command: command.to_string(), params }
+pub(crate) fn dialog(app: &LccApp, question: ImportQuestion, counting: bool, command: &str, params: Value) -> Dialog {
+    let review = crate::lightroom_review::Review::of(&question, app.session.library_generation());
+    Dialog::LightroomQuestion { question: Box::new(question), counting, command: command.to_string(), params, review }
 }
 
 pub(crate) fn is_up(dialog: Option<&Dialog>) -> bool {
@@ -38,6 +39,7 @@ pub(crate) fn title(question: &ImportQuestion) -> &'static str {
         ImportQuestion::SourceChanged { .. } => "Catalog Changed Since the Import Began",
         ImportQuestion::Discard { .. } => "Take Back the Import?",
         ImportQuestion::Import { .. } => "Import Lightroom Catalog",
+        ImportQuestion::Labels { .. } => "Review Before Import",
         ImportQuestion::NotLive { .. } => "Is This Catalog Open Elsewhere?",
     }
 }
@@ -46,7 +48,7 @@ pub(crate) fn ok_label(question: &ImportQuestion, command: &str) -> &'static str
     match question {
         ImportQuestion::Discard { .. } if command == IMPORT => "Take Back and Import Again",
         ImportQuestion::Discard { .. } => "Take Back",
-        ImportQuestion::Import { .. } => "Import",
+        ImportQuestion::Import { .. } | ImportQuestion::Labels { .. } => "Import",
         _ => "Continue",
     }
 }
@@ -54,6 +56,7 @@ pub(crate) fn ok_label(question: &ImportQuestion, command: &str) -> &'static str
 pub(crate) fn cancel_label(question: &ImportQuestion) -> &'static str {
     match question {
         ImportQuestion::Unfinished { .. } => "Not Now",
+        ImportQuestion::Labels { .. } => "Cancel Import",
         _ => "Cancel",
     }
 }
@@ -96,6 +99,8 @@ fn command_for(answer: Answer, import: &UnfinishedImport, source: &str, params: 
         (Answer::Keep, _) => (FORGET, id),
         // (one that is continued goes on as it began: the engine refuses another `updateExisting`)
         (Answer::Continue, ImportKind::Import) => {
+            // (nor are its label names asked about again: it has the answers)
+            let of_it = lcc_engine::lightroom_import::without_label_answers(&of_it);
             let mut params = with(&of_it, "onInterrupted", json!("continue"));
             if let Some(p) = params.as_object_mut() {
                 p.remove("updateExisting");
@@ -124,7 +129,7 @@ fn answer(app: &mut LccApp, dialog: &Dialog, import: &UnfinishedImport, answer: 
     }
     app.ui.dialog = (!left.is_empty()).then(|| {
         let question = ImportQuestion::Unfinished { source: source.clone(), imports: left };
-        self::dialog(question, false, command, params.clone())
+        self::dialog(app, question, false, command, params.clone())
     });
     Ok(reply)
 }
@@ -151,13 +156,16 @@ pub(crate) fn offer_unfinished(app: &mut LccApp) {
     app.unfinished_offered = Some(library);
     let imports = unfinished(app);
     if !imports.is_empty() {
-        app.ui.dialog = Some(dialog(ImportQuestion::Unfinished { source: String::new(), imports }, false, "", Value::Null));
+        app.ui.dialog = Some(dialog(app, ImportQuestion::Unfinished { source: String::new(), imports }, false, "", Value::Null));
     }
 }
 
 /// The dialog's confirm button.
 pub(crate) fn confirm(app: &mut LccApp, dialog: &Dialog) -> Result<Value, String> {
-    let Dialog::LightroomQuestion { question, counting, command, params } = dialog else { return Ok(Value::Null) };
+    if let Some(answered) = crate::lightroom_review::confirm(app, dialog) {
+        return answered;
+    }
+    let Dialog::LightroomQuestion { question, counting, command, params, .. } = dialog else { return Ok(Value::Null) };
     if !can_confirm(question, *counting) {
         return Err("what the import did is still being counted, or there is nothing to continue".into());
     }
@@ -212,7 +220,12 @@ fn state_text(import: &UnfinishedImport) -> &'static str {
 }
 
 /// The dialog's content, where a button of it answers at once.
-pub(crate) fn body(app: &mut LccApp, ui: &mut egui::Ui, dialog: &Dialog) -> Option<Result<Value, String>> {
+pub(crate) fn body(app: &mut LccApp, ui: &mut egui::Ui, dialog: &mut Dialog) -> Option<Result<Value, String>> {
+    if let Dialog::LightroomQuestion { question, review: Some(review), .. } = dialog {
+        crate::lightroom_review::body(app, ui, question, review);
+        return None;
+    }
+    let dialog = &*dialog;
     let Dialog::LightroomQuestion { question, counting, command, .. } = dialog else { return None };
     match &**question {
         ImportQuestion::Unfinished { source, imports } => return unfinished_body(app, ui, dialog, source, imports),
@@ -270,6 +283,8 @@ pub(crate) fn body(app: &mut LccApp, ui: &mut egui::Ui, dialog: &Dialog) -> Opti
                 _ => note(ui, &tr_format!("This catalog may grow by about {needed}.", needed = needed)),
             }
         }
+        // (its window is made above)
+        ImportQuestion::Labels { .. } => {}
         ImportQuestion::NotLive { library } => {
             line(ui, tr("The drive of this catalog can't lock it, so {app} can't tell whether it is open in another window or on another computer."));
             path(ui, library);
@@ -427,6 +442,8 @@ fn details(report: &Value) -> Vec<String> {
     let names = report.field("labelNames").as_array().map_or(&[][..], Vec::as_slice);
     let names: Vec<&str> = names.iter().filter_map(|n| n.field("name").as_str()).collect();
     say(names.len() as u64, tr_format!("Color label names taken on from the Lightroom catalog: {names}.", names = names.join(", ")));
+    let set = report.field("labelSet").as_str();
+    say(u64::from(set.is_some()), tr_format!("Color label set saved: “{name}”.", name = set.unwrap_or_default()));
     let n = count(report, "missingCount");
     say(n, tr_format!("{missing} originals are missing. Their catalog records are available; use Find Missing Photos to relink them.", missing = n));
     let n = count(report, "skipped");
@@ -581,6 +598,7 @@ mod tests {
             missing_count: 109,
             originals_to_read: 0,
             label_names: Vec::new(),
+            label_set: Some("Trip".into()),
             settings_warnings: Vec::new(),
             settings_warnings_more: 110,
             warnings: vec!["a warning about the catalog".into()],
@@ -596,7 +614,8 @@ mod tests {
     fn every_figure_of_a_report_is_told() {
         let value = serde_json::to_value(report()).unwrap();
         let text = details(&value).join("\n");
-        for figure in ["103", "104", "105", "106", "107", "108", "109", "110", "111", "Interop/x.jsonl", "a warning about the catalog"] {
+        for figure in ["“Trip”", "103", "104", "105", "106", "107", "108", "109", "110", "111", "Interop/x.jsonl", "a warning about the catalog"]
+        {
             assert!(text.contains(figure), "{figure}: {text}");
         }
         let message = complete_message(&value);

@@ -14,12 +14,13 @@ use lcc_engine::EngineError;
 use lcc_engine::import_question::{ImportQuestion, Question, StartOverCounts, StoppedHow};
 use lcc_engine::import_turn::{TurnHost, Wait};
 use lcc_engine::lightroom_import::job::{Asked, Discard, Job, JobPhase, JobStep, Order, Prepared, take_back};
-use lcc_engine::lightroom_import::{FORGET, IMPORT, Request, START_OVER, StartOverRequest};
+use lcc_engine::lightroom_import::{FORGET, IMPORT, LabelReview, Request, START_OVER, StartOverRequest};
 use lcc_engine::lightroom_job::LightroomProgress;
 use serde_json::{Value, json};
 
 use crate::i18n::tr;
 use crate::lightroom_import::{Kind, LightroomTask, busy, say_where};
+use crate::state::Dialog;
 use crate::torn_notice::{StoppedTask, task_stopped};
 use crate::{CommandError, LccApp};
 
@@ -54,11 +55,15 @@ enum Found {
     Read(Box<lcc_engine::Result<Prepared>>),
     /// `None`: the counting was cancelled.
     Counted(Box<lcc_engine::Result<Option<ImportQuestion>>>),
+    /// `None`: nothing to ask about the names.
+    Names(Box<lcc_engine::Result<Option<ImportQuestion>>>),
 }
 
 enum Work {
     Reading(Box<Order>),
     Counting,
+    /// The names of colour labels are read before the library that the catalog goes into is made.
+    Names,
     /// Nothing of the library was changed, and nothing is until the answer.
     Asking {
         question: Box<ImportQuestion>,
@@ -94,7 +99,7 @@ impl Streamed {
 
     fn phase(&self) -> &'static str {
         match &self.work {
-            Work::Reading(_) => "reading",
+            Work::Reading(_) | Work::Names => "reading",
             Work::Counting => "counting",
             Work::Asking { .. } => "asking",
             Work::Refused(_) => "importing",
@@ -116,7 +121,7 @@ impl Streamed {
                 let (_, done, total) = job.progress();
                 (done, total)
             }
-            Work::Counting | Work::Asking { .. } | Work::Refused(_) => (0, 0),
+            Work::Counting | Work::Names | Work::Asking { .. } | Work::Refused(_) => (0, 0),
         }
     }
 }
@@ -129,6 +134,13 @@ fn again(params: &Value) -> Value {
         p.remove("status");
     }
     params
+}
+
+/// The label set that `params` names was saved when the import began, so a run that goes on with it finds its own set there.
+fn set_is_saved(params: &mut Value) {
+    if let Some(p) = params.as_object_mut().filter(|p| p.contains_key("saveLabelSet")) {
+        p.insert("replaceLabelSet".into(), json!(true));
+    }
 }
 
 /// The reply to `status`.
@@ -154,11 +166,21 @@ pub(crate) fn status(task: &LightroomTask, streamed: &Streamed) -> Value {
 
 /// A task that only waits for an answer gives way to a call: nothing of it has been done. Any other is in the way.
 fn make_way(app: &mut LccApp) -> Result<(), CommandError> {
-    if app.lightroom.as_ref().and_then(|t| t.streamed.as_ref()?.question()).is_some() {
+    stop_asking(app);
+    Ok(busy(app)?)
+}
+
+/// The task only waits for an answer.
+pub(crate) fn asks(app: &LccApp) -> bool {
+    app.lightroom.as_ref().and_then(|t| t.streamed.as_ref()?.question()).is_some()
+}
+
+/// Drop the task if it only waits for an answer.
+pub(crate) fn stop_asking(app: &mut LccApp) {
+    if asks(app) {
         app.lightroom = None;
         crate::lightroom_ask::close(app);
     }
-    Ok(busy(app)?)
 }
 
 fn started(app: &mut LccApp, task: LightroomTask) -> Value {
@@ -180,7 +202,7 @@ fn new_task(app: &LccApp, kind: Kind, source: &str, cancel: Arc<AtomicBool>, pro
 /// `library.importLightroom` of a Lightroom catalog into a library in a folder: ask what can be asked before the catalog is
 /// read, then read it.
 pub(crate) fn start_import(app: &mut LccApp, request: Request, params: &Value, waited: bool, ctx: &egui::Context) -> Result<Value, CommandError> {
-    if let Some(reply) = answered(app, &request, waited) {
+    if let Some(reply) = answered(app, &request, params, waited)? {
         return Ok(reply);
     }
     make_way(app)?;
@@ -213,27 +235,74 @@ pub(crate) fn start_import(app: &mut LccApp, request: Request, params: &Value, w
     Ok(started(app, task))
 }
 
-/// The yes to the import that waits for it: go on with what was read. `None`: this call is not that.
-fn answered(app: &mut LccApp, request: &Request, waited: bool) -> Option<Value> {
-    let task = app.lightroom.as_mut()?;
-    let streamed = task.streamed.as_mut()?;
-    let Work::Asking { held: Some(held), .. } = &streamed.work else { return None };
-    let asked = Request { confirm_import: true, ..held.0.request().clone() };
-    if *request != asked || streamed.generation != app.session.library_generation() {
-        return None;
-    }
+/// The answer to the import that waits for it: go on with what was read, to its next question if it has one. `None`: this call
+/// is not that. `Err`: the answer can't be taken, and the import waits for another.
+fn answered(app: &mut LccApp, request: &Request, params: &Value, waited: bool) -> Result<Option<Value>, CommandError> {
+    let Some(task) = app.lightroom.as_mut() else { return Ok(None) };
+    let Some(streamed) = task.streamed.as_mut() else { return Ok(None) };
+    let Work::Asking { held: Some(held), .. } = &mut streamed.work else { return Ok(None) };
+    let Some(order) = held.0.answered(request).filter(|_| streamed.generation == app.session.library_generation()) else { return Ok(None) };
+    let next = match order.check(&app.session, &held.1) {
+        Err(EngineError::NeedsConfirmation { question: Question::Import(question), .. }) => Some(question),
+        checked => {
+            checked?;
+            None
+        }
+    };
+    held.0 = order;
+    streamed.params = again(params);
     // (counting stands in for the moment between two states: the next line replaces it)
     if let Work::Asking { held: Some(held), .. } = std::mem::replace(&mut streamed.work, Work::Counting) {
-        let (order, prepared) = *held;
-        match order.begin(&mut app.session, prepared, task.cancel.clone()) {
-            Ok(job) => streamed.work = Work::Running(Box::new(job)),
-            Err(e) => streamed.work = Work::Refused(Box::new(e)),
+        if let Some(question) = next {
+            (streamed.work, streamed.shown) = (Work::Asking { question, held: Some(held) }, false);
+        } else {
+            let (order, prepared) = *held;
+            match order.begin(&mut app.session, prepared, task.cancel.clone()) {
+                Ok(job) => {
+                    streamed.work = Work::Running(Box::new(job));
+                    set_is_saved(&mut streamed.params);
+                }
+                Err(e) => streamed.work = Work::Refused(Box::new(e)),
+            }
         }
     }
     streamed.waited = waited;
     let reply = json!({"running": true, "kind": task.kind.word(), "path": task.path});
     crate::lightroom_ask::close(app);
-    Some(reply)
+    Ok(Some(reply))
+}
+
+/// Read the names of colour labels in a catalog that goes into a library still to be made, and ask about those that mean
+/// nothing. `command`, with `params`, makes the library and imports: with the answers, or, when there is nothing to ask,
+/// at once.
+pub(crate) fn start_label_review(
+    app: &mut LccApp,
+    review: LabelReview,
+    command: &'static str,
+    params: &Value,
+    ctx: &egui::Context,
+) -> Result<Value, CommandError> {
+    make_way(app)?;
+    let (cancel, progress) = (Arc::new(AtomicBool::new(false)), LightroomProgress::default());
+    let (tx, rx) = mpsc::channel();
+    let (stop, repaint, source) = (cancel.clone(), ctx.clone(), review.path().to_string_lossy().into_owned());
+    #[cfg(test)]
+    let broken = PANIC_NEXT_WORKER.take();
+    std::thread::Builder::new()
+        .name("lc-lightroom-labels".into())
+        .spawn(move || {
+            let found = lcc_engine::guard::catch("reading the labels of a Lightroom catalog", || {
+                #[cfg(test)]
+                assert!(!broken, "a test asked for a panic");
+                review.run(&stop)
+            });
+            let _ = tx.send(Found::Names(Box::new(found.unwrap_or_else(|e| Err(EngineError::Other(e))))));
+            repaint.request_repaint();
+        })
+        .map_err(|e| format!("could not start Lightroom import: {e}"))?;
+    let streamed = Streamed::new(app, Work::Names, rx, command, params, false);
+    let task = new_task(app, Kind::Import, &source, cancel, progress, streamed);
+    Ok(started(app, task))
 }
 
 /// `library.startOverImport`.
@@ -302,12 +371,14 @@ pub(crate) fn forget(app: &mut LccApp, params: &Value) -> Result<Value, CommandE
 fn show_question(app: &mut LccApp, question: &ImportQuestion, counting: bool) {
     let Some(streamed) = app.lightroom.as_mut().and_then(|t| t.streamed.as_mut()) else { return };
     let up = crate::lightroom_ask::is_up(app.ui.dialog.as_ref());
-    if streamed.waited || (app.ui.dialog.is_some() && !up) {
+    // (the one that is up already holds what has been chosen in it)
+    let same = |d: &Dialog| matches!(d, Dialog::LightroomQuestion { question: of, counting: was, .. } if **of == *question && *was == counting);
+    if streamed.waited || (app.ui.dialog.is_some() && !up) || (streamed.shown && app.ui.dialog.as_ref().is_some_and(same)) {
         return;
     }
     streamed.shown = true;
     let (command, params) = (streamed.command, streamed.params.clone());
-    app.ui.dialog = Some(crate::lightroom_ask::dialog(question.clone(), counting, command, params));
+    app.ui.dialog = Some(crate::lightroom_ask::dialog(app, question.clone(), counting, command, params));
 }
 
 /// What the activity row says.
@@ -316,7 +387,7 @@ fn show_progress(task: &LightroomTask) {
     let (done, total) = streamed.progress(&task.progress);
     task.guard.progress(done, total);
     task.guard.detail(match &streamed.work {
-        Work::Reading(_) => tr("Reading Lightroom catalog…"),
+        Work::Reading(_) | Work::Names => tr("Reading Lightroom catalog…"),
         Work::Counting => tr("Counting what would be taken back…"),
         Work::Asking { .. } => tr("Waiting for your answer"),
         Work::Refused(_) => "",
@@ -335,6 +406,8 @@ enum Now {
     Waits,
     /// Its question was closed without an answer, which means no.
     Dismissed,
+    /// There is nothing to ask before the library is made: on to the command.
+    Asked,
     Ended(lcc_engine::Result<Value>, Option<JobPhase>),
 }
 
@@ -350,6 +423,21 @@ pub(crate) fn tick(app: &mut LccApp, ctx: &egui::Context, mut task: LightroomTas
             let mut value = json!({"cancelled": true});
             say_where(app, &task, &mut value);
             app.lightroom_last = Some(value);
+            return;
+        }
+        Now::Asked => {
+            let Some((command, mut params)) = task.streamed.as_ref().map(|s| (s.command, s.params.clone())) else { return };
+            if let Some(p) = params.as_object_mut() {
+                p.remove("reviewLabels");
+            }
+            // (it is over: the library can be made)
+            drop(task);
+            if app.run_reported(ctx, command, params).is_none() && app.lightroom.is_none() && app.lightroom_last.is_none() {
+                let why = app.failed_command.as_ref().filter(|(id, _)| id == command).map(|(_, why)| why.clone());
+                // (a caller that waits gets the failure as one)
+                app.lightroom_error = why.clone().map(CommandError::from);
+                app.lightroom_last = Some(json!({"error": why}));
+            }
             return;
         }
         Now::GoesOn => ctx.request_repaint(),
@@ -390,7 +478,7 @@ fn advance(app: &mut LccApp, task: &LightroomTask, streamed: &mut Streamed) -> N
             streamed.work = asking;
             Now::Waits
         }
-        waiting @ (Work::Reading(_) | Work::Counting) => match (streamed.rx.try_recv(), waiting) {
+        waiting @ (Work::Reading(_) | Work::Counting | Work::Names) => match (streamed.rx.try_recv(), waiting) {
             (Err(mpsc::TryRecvError::Empty), waiting) => {
                 streamed.work = waiting;
                 Now::Waits
@@ -403,7 +491,9 @@ fn advance(app: &mut LccApp, task: &LightroomTask, streamed: &mut Streamed) -> N
                         }
                         asked => {
                             asked?;
-                            Work::Running(Box::new(order.begin(&mut app.session, prepared, task.cancel.clone())?))
+                            let job = order.begin(&mut app.session, prepared, task.cancel.clone())?;
+                            set_is_saved(&mut streamed.params);
+                            Work::Running(Box::new(job))
                         }
                     })
                 });
@@ -415,6 +505,14 @@ fn advance(app: &mut LccApp, task: &LightroomTask, streamed: &mut Streamed) -> N
                     Err(e) => ends(e),
                 }
             }
+            (Ok(Found::Names(found)), _) => match *found {
+                Ok(Some(question)) => {
+                    streamed.work = Work::Asking { question: Box::new(question), held: None };
+                    Now::GoesOn
+                }
+                Ok(None) => Now::Asked,
+                Err(e) => ends(e),
+            },
             (Ok(Found::Counted(counted)), _) => match *counted {
                 Ok(Some(question)) => {
                     streamed.work = Work::Asking { question: Box::new(question), held: None };
@@ -507,7 +605,7 @@ fn ended(app: &mut LccApp, ctx: &egui::Context, mut task: LightroomTask, result:
         }
         // (something else began in the meantime: asked as at the start)
         EngineError::NeedsConfirmation { question: Question::Import(question), .. } if !streamed.waited => {
-            app.lightroom_result = Some(crate::lightroom_ask::dialog(*question, false, streamed.command, streamed.params));
+            app.lightroom_result = Some(crate::lightroom_ask::dialog(app, *question, false, streamed.command, streamed.params));
             crate::lightroom_import::show_result(app);
         }
         e if task.kind == Kind::TakeBack => app.toast_error(ctx, e.to_string()),

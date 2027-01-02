@@ -264,6 +264,7 @@ pub(super) fn craft_updates(s: &mut Session, src: &Src, sizes: &[usize], garbled
             source_stamp: stamp(1000),
             update_existing: true,
             started: "2026-12-22T10:00:00".into(),
+            labels: None,
         }),
         kind: lcc_catalog::imports::ImportKind::Import,
         cursor: Cursor::Masters { after: Some(1000) },

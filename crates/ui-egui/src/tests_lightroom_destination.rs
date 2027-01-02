@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 
 use crate::headless::Headless;
 use crate::state::{Dialog, LightroomImport};
+use crate::tests_lightroom_streamed::fixture;
 use crate::{LccApp, Services, UiState};
 
 const T: Duration = Duration::from_secs(20);
@@ -165,6 +166,7 @@ fn the_window_asks_and_merge_imports_into_the_open_library() {
 #[test]
 fn create_a_new_library_opens_it_before_the_import_starts() {
     let f = Fixture::new("new");
+    fixture::catalog(&f.root.join("Lightroom"), "Travel", 1);
     let mut h = f.app(false);
     h.app.run("file.importLightroom", json!({"path": f.lrcat()})).unwrap();
     h.step();
@@ -174,12 +176,9 @@ fn create_a_new_library_opens_it_before_the_import_starts() {
     let r = h.request("ui.dialog.confirm", json!({}), T);
     assert_eq!(r["ok"], true, "{r}");
     let new = f.root.join("Travel");
-    let result = &r["result"];
-    assert_eq!(result["library"]["path"], json!(new.to_string_lossy()), "{r}");
-    assert_eq!(result["library"]["name"], "Travel", "{r}");
-    assert_eq!(result["path"], json!(f.lrcat()), "{r}");
-
-    assert_eq!(open_dir(&h), Some(new.clone()));
+    assert_eq!(r["result"]["path"], json!(f.lrcat()), "{r}");
+    // (the catalog's label names are read first, and there is nothing to ask about them)
+    assert!(h.step_until(T, |h| open_dir(h) == Some(new.clone())), "{:?}", h.app.lightroom_last);
     assert!(lcc_engine::library::is_library(&new));
     assert_eq!(h.app.ui.settings.library_path, new.to_string_lossy(), "opened at the next launch");
     assert!(h.app.ui.settings.recent_libraries.contains(&f.lib.to_string_lossy().into_owned()), "the old one is a recent library");
@@ -480,6 +479,10 @@ fn a_capture_one_catalog_folder_is_asked_about() {
     let mut h = f.app(false);
     let r = h.app.run("file.importLightroom", json!({"path": folder.to_string_lossy()})).unwrap();
     assert_eq!(r["asking"], true, "{r}");
+    let params = json!({"path": folder.to_string_lossy(), "into": "new", "name": "Taken over", "location": f.root.to_string_lossy(), "labelColors": {"Keeper": "red"}});
+    let refused = h.app.run("file.importLightroom", params);
+    assert!(refused.as_ref().is_err_and(|e| e.contains("labelColors")), "{refused:?}");
+    assert!(!f.root.join("Taken over").exists(), "no empty library is left behind");
     let missing = f.root.join("Gone.cocatalog");
     assert!(h.app.run("file.importLightroom", json!({"path": missing.to_string_lossy()})).is_err());
 }

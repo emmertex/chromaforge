@@ -2884,6 +2884,8 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     }
     if confirm {
         match confirm_dialog(app, &dlg) {
+            // (the label names of a Lightroom catalog: a label set that is there already, say)
+            Err(e) if crate::lightroom_review::keeps_open_on_error(app, &dlg) => app.toast_error(ctx, e),
             // a job that fails after the yes says why (the question itself is answered)
             Err(e)
                 if matches!(
@@ -4186,7 +4188,7 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
         }
         // the catalog found: no file dialog; none: File ▸ Import Lightroom or Capture One Catalog… asks for it
         Dialog::LightroomCatalog { catalog, .. } => {
-            app.run("file.importLightroom", catalog.as_ref().map_or_else(|| json!({}), |c| json!({"path": c})))
+            app.run("file.importLightroom", catalog.as_ref().map_or_else(|| json!({}), |c| json!({"path": c, "reviewLabels": true})))
         }
         d @ Dialog::LightroomDestination { .. } => crate::lightroom_destination::confirm(app, d),
         Dialog::SaveEffect { name, group, fields, amount, brush } => {

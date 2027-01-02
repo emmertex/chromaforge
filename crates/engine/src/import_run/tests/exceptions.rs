@@ -47,6 +47,7 @@ fn counters_overflow_and_missing_chunks_are_said_in_the_file() {
         source_stamp: stamp(1),
         update_existing: false,
         started: "t".into(),
+        labels: None,
         ordinal: 0,
         kind: lcc_catalog::imports::ImportKind::Import,
         status: ImportStatus::Cancelled,

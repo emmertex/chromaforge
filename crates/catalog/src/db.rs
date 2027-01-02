@@ -2398,6 +2398,7 @@ mod tests_store {
                 source_stamp: SourceStamp { len: 1, head: Packed(vec![1]), wal: None },
                 update_existing: true,
                 started: "t".into(),
+                labels: None,
             }),
             kind: ImportKind::Import,
             cursor: Cursor::Masters { after: Some(1) },

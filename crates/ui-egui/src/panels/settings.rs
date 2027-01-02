@@ -3076,21 +3076,27 @@ pub fn new_library(app: &mut LccApp, p: &Value) -> Result<Value, String> {
         None if picked => free_name(&location, lcc_engine::library::DEFAULT_NAME),
         None => location,
     };
-    if lcc_engine::library::is_library(&dir) {
-        return Err(format!("{}: there is a catalog here already; open it with File ▸ Open Catalog…", dir.display()));
-    }
-    if dir.is_file() {
-        return Err(format!("{}: is a file; a catalog is a folder", dir.display()));
-    }
-    if std::fs::read_dir(&dir).is_ok_and(|mut d| d.next().is_some()) {
-        return Err(format!("{}: the folder isn't empty; choose an empty folder or a new name", dir.display()));
-    }
+    free_for_library(&dir)?;
     // (before the folder is made: Cancel leaves nothing behind)
     if let Some(asking) = ask_before_switch(app, "app.newLibrary", json!({"path": dir.to_string_lossy()})) {
         return Ok(asking);
     }
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: can't create the catalog folder: {e}", dir.display()))?;
     switch_library(app, &dir.to_string_lossy(), false)
+}
+
+/// `Err`: a new library can't be made in the folder `dir`.
+pub(crate) fn free_for_library(dir: &std::path::Path) -> Result<(), String> {
+    if lcc_engine::library::is_library(dir) {
+        return Err(format!("{}: there is a catalog here already; open it with File ▸ Open Catalog…", dir.display()));
+    }
+    if dir.is_file() {
+        return Err(format!("{}: is a file; a catalog is a folder", dir.display()));
+    }
+    if std::fs::read_dir(dir).is_ok_and(|mut d| d.next().is_some()) {
+        return Err(format!("{}: the folder isn't empty; choose an empty folder or a new name", dir.display()));
+    }
+    Ok(())
 }
 
 /// `app.renameLibrary {name?}`: give the open catalog's folder a new name, keeping it open. Without
@@ -3203,7 +3209,7 @@ pub fn rename_library(app: &mut LccApp, p: &Value) -> Result<Value, String> {
 /// Characters a folder name can't hold on Windows (and `/`, which no system allows).
 const RESERVED_NAME_CHARS: [char; 9] = ['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
 
-fn valid_library_name<'a>(s: &'a str, command: &str) -> Result<&'a str, String> {
+pub(crate) fn valid_library_name<'a>(s: &'a str, command: &str) -> Result<&'a str, String> {
     let n = s.trim();
     // Windows drops trailing dots and spaces from a folder name: refuse them rather than
     // creating a folder whose name differs from the one asked for (spaces around the name

@@ -167,6 +167,9 @@ pub struct ImportReport {
     /// The names of colour labels the library took on, which had no photos and no such names. Absent: none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub label_names: Vec<LabelName>,
+    /// The label set that the names were saved as. Absent: none was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label_set: Option<String>,
     /// What was left out or changed on the way, one line for each. Absent: none was written.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exceptions_file: Option<PathBuf>,
@@ -192,6 +195,8 @@ pub struct Source {
     pub settings_warnings: Vec<ImportWarning>,
     /// The names of colour labels the import has set.
     pub label_names: Vec<(ColorLabel, String)>,
+    /// The label set that was saved.
+    pub label_set: Option<String>,
 }
 
 /// The first [`LISTED`] of `all`, and how many more there are.
@@ -236,6 +241,7 @@ impl ImportReport {
             warnings,
             warnings_more,
             label_names: source.label_names.into_iter().map(|(label, name)| LabelName { label, name }).collect(),
+            label_set: source.label_set,
             exceptions_file: file_of(s, ended.import, &ended.file),
             exceptions: if let FileOutcome::Written(written) = &ended.file { written.lines() } else { 0 },
             this_run: ThisRun::of(&ended.counts),

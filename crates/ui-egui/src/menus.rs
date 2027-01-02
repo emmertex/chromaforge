@@ -3232,6 +3232,14 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             import_into_album(app, p, r)
         }
         "file.importLightroom" => {
+            // (chosen at the window: whoever chose it is there to be asked about its label names)
+            let mut p = p.clone();
+            if p.get("path").is_none()
+                && let Some(o) = p.as_object_mut()
+            {
+                o.entry("reviewLabels").or_insert(Value::Bool(true));
+            }
+            let p = &p;
             // where the catalog goes (#2672): checked before a file dialog opens
             let req = match crate::lightroom_destination::Request::parse(p) {
                 Ok(req) => req,
