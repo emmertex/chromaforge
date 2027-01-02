@@ -6657,6 +6657,55 @@ mod tests {
         assert_eq!(h.app.session.cache_mb, 512);
     }
 
+    /// Settings ▸ Performance gains rows once the graphics cards are listed, which moves everything below them: wait for
+    /// that before aiming a click there.
+    fn wait_for_graphics_cards(h: &mut Headless) {
+        // (ask for the listing itself: the GPU switch is the whole process's, and another test may have it off)
+        assert!(h.step_until(SETTLE, |_| lcc_engine::gpu::adapters_or_list_later().is_some()), "the graphics cards are listed");
+        h.step();
+        h.step();
+    }
+
+    /// A row that appears above the size field (as the graphics cards' rows do once the cards are listed) must not end
+    /// the edit and save half a number.
+    #[test]
+    fn a_row_appearing_above_keeps_a_cache_size_being_typed() {
+        let mut h = demo([1300.0, 820.0]);
+        let t = Duration::from_secs(10);
+        // the export cards row, hidden while exports run on the CPU: it comes and goes on a computer with any cards
+        h.app.ui.settings.export_cards = lcc_engine::export::ExportCards::Editing;
+        h.app.ui.settings.export_cpu_only = true;
+        h.request("ui.key", json!({"key": ",", "cmd": true}), t);
+        h.request("ui.clickWidget", json!({"id": "button:settingsTab-performance"}), t);
+        wait_for_graphics_cards(&mut h);
+        crate::settings_screen::reveal(&mut h, "button:settingsCacheCustom");
+        h.request("ui.clickWidget", json!({"id": "button:settingsCacheCustom"}), t);
+        h.step();
+        crate::settings_screen::reveal(&mut h, "drag:settingsCacheCustom");
+        h.request("ui.clickWidget", json!({"id": "drag:settingsCacheCustom"}), t);
+        h.step();
+        let before = h.app.session.cache_mb;
+        h.request("ui.key", json!({"key": "a", "cmd": true}), t);
+        h.request("ui.text", json!({"text": "1"}), t);
+        h.step();
+        let top = |h: &Headless| h.app.widgets.iter().rev().find(|(w, _)| w == "drag:settingsCacheCustom").map(|(_, r)| r.top());
+        let was = top(&h);
+        h.app.ui.settings.export_cpu_only = false;
+        h.step();
+        h.step();
+        assert_ne!(top(&h), was, "the row appeared and moved the field");
+        assert_eq!(h.app.session.cache_mb, before, "still being typed");
+        h.request("ui.text", json!({"text": "6"}), t);
+        h.step();
+        h.request("ui.key", json!({"key": "enter"}), t);
+        h.step();
+        h.step();
+        assert_eq!(h.app.session.cache_mb, 16384, "the whole number is saved");
+        // the export choices are the whole process's: put them back for the other tests
+        h.app.ui.settings.export_cards = Default::default();
+        h.step();
+    }
+
     /// Settings (⌘,): tabs switch, app settings change the UI state, library settings go through
     /// the engine; the delete confirmation guards ⌫.
     #[test]
@@ -6697,6 +6746,7 @@ mod tests {
         assert_eq!(h.app.ui.settings.grid_badges, crate::state::GridBadges::Always);
         // Performance: the thumbnail cache size goes to the library preferences
         h.request("ui.clickWidget", json!({"id": "button:settingsTab-performance"}), t);
+        wait_for_graphics_cards(&mut h);
         crate::settings_screen::reveal(&mut h, "button:settingsCache-1");
         h.request("ui.clickWidget", json!({"id": "button:settingsCache-1"}), t);
         assert_eq!(h.app.session.cache_mb, 512);

@@ -1994,8 +1994,12 @@ crate::i18n::tr(
                 // 1 GB on the way
                 let edit_id = pending_gb_id();
                 let mut gb = ui.data(|d| d.get_temp::<u32>(edit_id)).unwrap_or_else(|| cur.div_ceil(1024).clamp(1, MAX_CACHE_GB));
-                let r =
-                    crate::widgets::named(ui.add(egui::DragValue::new(&mut gb).range(1..=MAX_CACHE_GB)), crate::i18n::tr("Custom size limit, in GB"));
+                // an id of its own: egui numbers widgets in the order they are drawn, so a row appearing further up (a
+                // graphics card's, once the cards are listed) would otherwise end the edit and save half a number
+                let field = ui.scope_builder(egui::UiBuilder::new().id(egui::Id::new("settings-cache-custom-field")), |ui| {
+                    ui.add(egui::DragValue::new(&mut gb).range(1..=MAX_CACHE_GB))
+                });
+                let r = crate::widgets::named(field.inner, crate::i18n::tr("Custom size limit, in GB"));
                 register(ui.ctx(), "drag:settingsCacheCustom", r.rect);
                 ui.label(RichText::new("GB").color(t.text));
                 if r.changed() {
