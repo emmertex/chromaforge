@@ -90,6 +90,7 @@ fn album_json(a: &Album, all: &[Album], counts: &HashMap<AlbumId, usize>, cat: &
         // (the sidebar's counts leave collection sets out: a set is counted here, from the collections in it)
         "count": if a.folder { cat.album_count(a.id) } else { counts.get(&a.id).copied().unwrap_or(0) },
         "cover": a.cover.map(|c| c.0),
+        "label": a.label,
         "children": children,
     });
     if let Some(rules) = &a.smart {

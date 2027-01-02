@@ -45,6 +45,8 @@ pub enum Record {
     /// The colour label of a folder, set at bind on the folder's live record (what else that holds stays). `replace`: also where
     /// the folder has another one. What was there is saved in the chunk's before-images.
     FolderLabel { folder: String, label: ColorLabel, replace: bool },
+    /// The colour label of an album that was there, likewise.
+    AlbumLabel { album: AlbumId, label: ColorLabel, replace: bool },
 }
 
 /// One occurrence to count in the chunk's aggregate counters, by `(kind, field)`: a field of a record that was changed or

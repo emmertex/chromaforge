@@ -86,6 +86,7 @@
 //! | 34 | embedded-metadata sync baseline per photo, and what a file was before metadata was written into it (issue #2258) | `Op::SetEmbeddedStamp`, `Op::SetRewritten`, `Photo.embedded`, `Photo.rewritten` |
 //! | 35 | what a sidecar stamp records: the rule its fingerprint was made by, which properties the sidecar stated and in which file, and its time to the nanosecond | `XmpStamp.rule`, `XmpStamp.stated`, `XmpStamp.stated_in`, `SidecarStat.nanos` |
 //! | 36 | the folder labels a streamed import set, so that taking it back puts the earlier ones back | `BeforeChunk.labels` |
+//! | 37 | color labels of collections, and the ones a streamed import set | `Op::SetAlbumLabel`, `Album.label`, `LabelMark::Album` |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -121,7 +122,7 @@ pub(crate) const FORMAT: &str = "lcc-catalog";
 pub(crate) const V4_FORMAT: &str = "lcc-catalog-db";
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 36;
+pub const VERSION: u32 = 37;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 #[derive(Clone, Copy, Debug)]

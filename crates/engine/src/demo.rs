@@ -84,6 +84,7 @@ pub fn load(s: &mut Session) {
             order: None,
             creation: None,
             photo_order: Vec::new(),
+            label: None,
         },
     });
     let by_kw = |kw: &str| -> Vec<_> { scenes.iter().zip(&ids).filter(|(sc, _)| sc.meta.keywords.contains(&kw)).map(|(_, id)| *id).collect() };
@@ -110,6 +111,7 @@ pub fn load(s: &mut Session) {
                 order: None,
                 creation: None,
                 photo_order: Vec::new(),
+                label: None,
             },
         });
     }

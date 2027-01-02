@@ -1371,6 +1371,36 @@ fn a_folder_takes_a_colour_label_from_its_menu() {
     assert!(!has(&h, "labelMark:libfolder:/pics/trip"));
 }
 
+/// The same for the rows of the Collections panel: a collection, a smart collection and a set.
+#[test]
+fn a_collection_a_smart_one_and_a_set_take_a_colour_label_from_their_menu() {
+    let mut h = folders_app(&["/pics/trip/a.jpg"]);
+    let mut make = |command: &str, params| h.app.session.execute(command, &params).unwrap()["id"].as_u64().unwrap();
+    let rows = [
+        (make("album.create", json!({"name": "Trip"})), "album"),
+        (make("album.createSmart", json!({"name": "Best", "rules": {"rating": 5}})), "album"),
+        (make("album.create", json!({"name": "Set", "folder": true})), "folder"),
+    ];
+    h.step();
+    h.step();
+    for (id, kind) in rows {
+        let (row, dot) = (format!("source:{kind}:{id}"), format!("labelMark:{kind}:{id}"));
+        assert!(!has(&h, &dot), "no label, no dot: {row}");
+        right_click(&mut h, &row);
+        click(&mut h, "albumLabelMenu");
+        click(&mut h, "albumLabel:red");
+        assert_eq!(h.app.session.catalog.album(lcc_catalog::AlbumId(id)).unwrap().label, Some(lcc_catalog::ColorLabel::Red));
+        assert!(!popup_open(&h), "choosing closes the menu");
+        h.step();
+        assert!(has(&h, &dot), "the row shows its label: {row}");
+        right_click(&mut h, &row);
+        click(&mut h, "albumLabelMenu");
+        click(&mut h, "albumLabel:none");
+        h.step();
+        assert!(!has(&h, &dot), "{row}");
+    }
+}
+
 fn reveal_and_pick_services(reveal: Result<(), String>) -> Services {
     Services { pick_folder: Some(Box::new(|| None)), reveal: Some(Box::new(move |_| reveal.clone())), png: None, ..Default::default() }
 }

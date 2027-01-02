@@ -588,6 +588,7 @@ mod tests {
             warnings: Vec::new(),
             skipped: Vec::new(),
             folder_labels: Vec::new(),
+            collection_labels: Vec::new(),
             not_media: Vec::new(),
         }
     }
@@ -643,6 +644,7 @@ mod tests {
                 warnings: Vec::new(),
                 skipped: Vec::new(),
                 folder_labels: Vec::new(),
+                collection_labels: Vec::new(),
                 not_media: Vec::new(),
             },
             normal: Prepared::default(),

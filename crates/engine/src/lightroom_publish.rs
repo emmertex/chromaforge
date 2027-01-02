@@ -49,7 +49,7 @@ pub const LABEL: &str = lcc_brand::msgid("Importing Lightroom publish services")
 /// The publish tables [`prepare`] reads before the catalog import's own, for the row's count.
 const PUBLISH_TABLES: usize = 5;
 /// The tables (and validation stage) the catalog import counts (`lightroom_catalog::read_with_progress`).
-const CATALOG_TABLES: usize = 16;
+const CATALOG_TABLES: usize = 17;
 /// `AgLibraryPublishedCollection.creationId` of a publish service (its collections sit below it).
 const SERVICE_ROW: &str = "com.adobe.ag.export.service.connection";
 /// `AgLibraryPublishedCollectionContent.owningModule` of a smart published collection's rules.

@@ -253,6 +253,7 @@ fn op_variants_are_versioned() {
             Op::SetMergeSources { .. } => 19,
             Op::SetCompanion { .. } => 24,
             Op::SetCullReport { .. } => 26,
+            Op::SetAlbumLabel { .. } => 37,
             Op::SetEmbeddedStamp { .. } | Op::SetRewritten { .. } => 34,
             Op::ImportChunk { .. } | Op::ImportUnchunk { .. } | Op::ImportStatus { .. } | Op::ImportDrop { .. } => 33,
         }
@@ -263,12 +264,12 @@ fn op_variants_are_versioned() {
         id,
         record: Box::new(crate::VignettingMapRecord { map, photo: None, added: String::new(), withdrawn: false }),
     });
-    let newest = since(&Op::SetSensorNoise { id: crate::PhotoId(1), noise: None });
+    let newest = since(&Op::SetAlbumLabel { id: crate::AlbumId(1), label: None });
     assert!(newest <= VERSION, "an op newer than the current format version");
     // the row of the version the newest op came with names it
     let rows = documented_versions();
     let row = rows.iter().find(|(v, _)| *v == newest).map(|(_, text)| text.as_str());
-    assert!(row.is_some_and(|t| t.contains("Op::SetSensorNoise")), "the format table's row for v{newest} should list Op::SetSensorNoise");
+    assert!(row.is_some_and(|t| t.contains("Op::SetAlbumLabel")), "the format table's row for v{newest} should list Op::SetAlbumLabel");
     // the journal of a streamed import came with v33, and its row names every op of it
     let id = crate::ImportId(1);
     let journal = [

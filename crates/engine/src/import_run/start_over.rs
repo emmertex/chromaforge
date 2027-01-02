@@ -128,7 +128,7 @@ pub struct OverCounts {
     pub photos_removed: u64,
     /// Added photos found gone from the library when their turn came.
     pub photos_already_gone: u64,
-    /// Folder labels put back to what they were.
+    /// Labels of folders and collections put back to what they were.
     pub labels_restored: u64,
     /// Photos put back (this run's turns).
     pub photos_restored: u64,

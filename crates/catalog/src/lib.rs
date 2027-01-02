@@ -257,6 +257,11 @@ pub enum Op {
         id: AlbumId,
         order: Option<u32>,
     },
+    /// Colour label (`None` takes it off). Format v37.
+    SetAlbumLabel {
+        id: AlbumId,
+        label: Option<ColorLabel>,
+    },
     SetAlbumPhotos {
         id: AlbumId,
         photos: Vec<PhotoId>,
@@ -1434,6 +1439,7 @@ impl Catalog {
             | Op::RenameAlbum { .. }
             | Op::MoveAlbum { .. }
             | Op::SetAlbumOrder { .. }
+            | Op::SetAlbumLabel { .. }
             | Op::SetAlbumPhotos { .. }
             | Op::SetAlbumPhotoOrder { .. }
             | Op::SetAlbumCover { .. }
@@ -1664,6 +1670,10 @@ impl Catalog {
             Op::SetAlbumOrder { id, order } => {
                 let a = self.album_mut(id)?;
                 Op::SetAlbumOrder { id, order: std::mem::replace(&mut a.order, order) }
+            }
+            Op::SetAlbumLabel { id, label } => {
+                let a = self.album_mut(id)?;
+                Op::SetAlbumLabel { id, label: std::mem::replace(&mut a.label, label) }
             }
             Op::SetAlbumPhotos { id, photos } => {
                 // the field, not `album_mut`: the index is updated while the album is borrowed
@@ -2261,6 +2271,7 @@ fn changes_what_albums_test(op: &Op) -> bool {
         | Op::RenameAlbum { .. }
         | Op::MoveAlbum { .. }
         | Op::SetAlbumOrder { .. }
+        | Op::SetAlbumLabel { .. }
         | Op::SetAlbumPhotos { .. }
         | Op::SetAlbumCover { .. }
         | Op::AddStack { .. }

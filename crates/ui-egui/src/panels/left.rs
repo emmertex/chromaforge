@@ -991,6 +991,9 @@ fn albums_tree(app: &mut LccApp, ui: &mut egui::Ui, all: &AlbumKids, parent: Opt
     }
     let Some(kids) = all.get(&parent) else { return };
     for a in kids {
+        // its colour label, as a folder's row has it: a dot, and in the spoken name
+        let mark = a.label.map(crate::theme::label_color);
+        let colour = a.label.map(|l| crate::i18n::color_label(&app.session.catalog, l));
         if a.folder {
             let key = format!("album:{}", a.id.0);
             let open_id = egui::Id::new(("folder-open", a.id.0));
@@ -999,9 +1002,21 @@ fn albums_tree(app: &mut LccApp, ui: &mut egui::Ui, all: &AlbumKids, parent: Opt
                 open = true;
                 set_tree_open(app, ui, &key, open_id, true);
             }
+            let said = colour.as_ref().map(|c| format!("{}, {c}", a.name));
             let sel = crate::source_pick::album_shown(&app.session, a.id);
-            let resp =
-                row_sensed(app, ui, &format!("folder:{}", a.id.0), Icon::Folder, &a.name, None, None, sel, indent, Sense::click_and_drag(), None);
+            let resp = row_sensed(
+                app,
+                ui,
+                &format!("folder:{}", a.id.0),
+                Icon::Folder,
+                &a.name,
+                said.as_deref(),
+                None,
+                sel,
+                indent,
+                Sense::click_and_drag(),
+                mark,
+            );
             crate::source_pick::drawn(ui.ctx(), crate::source_pick::Section::Collections, &json!({"kind": "album", "id": a.id.0}));
             // the name shows the photos of the set's collections; only the triangle folds it
             let has_children = all.get(&Some(a.id)).is_some_and(|v| !v.is_empty());
@@ -1041,7 +1056,9 @@ fn albums_tree(app: &mut LccApp, ui: &mut egui::Ui, all: &AlbumKids, parent: Opt
             // a smart album whose rules no longer check (an album they test was deleted) says so
             let problems = app.caches.smart_album_problems(&app.session.catalog).get(&a.id).cloned().unwrap_or_default();
             let label = if problems.is_empty() { label } else { format!("⚠ {label}") };
-            let mut resp = row_sensed(app, ui, &format!("album:{}", a.id.0), icon, &label, None, n, sel, indent, Sense::click_and_drag(), None);
+            let said = colour.as_ref().map(|c| format!("{label}, {c}"));
+            let mut resp =
+                row_sensed(app, ui, &format!("album:{}", a.id.0), icon, &label, said.as_deref(), n, sel, indent, Sense::click_and_drag(), mark);
             crate::source_pick::drawn(ui.ctx(), crate::source_pick::Section::Collections, &json!({"kind": "album", "id": a.id.0}));
             if !problems.is_empty() {
                 crate::widgets::register(ui.ctx(), format!("albumProblem:{}", a.id.0), resp.rect);
@@ -1054,7 +1071,8 @@ fn albums_tree(app: &mut LccApp, ui: &mut egui::Ui, all: &AlbumKids, parent: Opt
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(pill) = app.session.sync_collection_pill(a.id) {
                 let size = super::sync_pill::size(ui, &pill);
-                let at = egui::pos2(resp.rect.right() - 44.0 - size.x, resp.rect.center().y - size.y / 2.0);
+                let dot = if mark.is_some() { MARK_W } else { 0.0 };
+                let at = egui::pos2(resp.rect.right() - 44.0 - dot - size.x, resp.rect.center().y - size.y / 2.0);
                 super::sync_pill::paint(ui, at, &pill, &format!("badge:syncCollection:{}", a.id.0));
             }
             if !a.is_smart() {
@@ -1532,6 +1550,9 @@ fn folder_menu(app: &mut LccApp, resp: &egui::Response, a: &Album) {
                 }
             }
         });
+        if !a.quick {
+            album_label_menu(app, ui, a);
+        }
         if ui.button(crate::i18n::tr("Rename…")).clicked() {
             app.ui.dialog = Some(crate::state::Dialog::RenameAlbum { id: a.id.0, name: a.name.clone() });
         }
@@ -2168,6 +2189,20 @@ fn folder_label_menu(app: &mut LccApp, ui: &mut egui::Ui, n: &FolderNode) {
         }
     });
     register(ui.ctx(), "folderLabelMenu", menu.response.rect);
+}
+
+/// Set Color Label ▸ of a Collections row (`album.label`; the submenu is widget `albumLabelMenu`, its colours
+/// `albumLabel:<colour>`).
+fn album_label_menu(app: &mut LccApp, ui: &mut egui::Ui, a: &Album) {
+    let menu = crate::widgets::menu_button(ui, crate::i18n::tr("Set Color Label"), |ui| {
+        if let Some(l) = crate::panels::grid::label_items(app, ui, a.label, "albumLabel") {
+            if let Err(e) = app.run("album.label", json!({"id": a.id.0, "label": crate::panels::grid::label_param(l)})) {
+                app.toast_error(ui.ctx(), e);
+            }
+            ui.close();
+        }
+    });
+    register(ui.ctx(), "albumLabelMenu", menu.response.rect);
 }
 
 /// Which row a folder's context menu is opened on; it decides the menu's groups.

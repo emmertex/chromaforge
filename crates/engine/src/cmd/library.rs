@@ -2673,6 +2673,7 @@ pub fn specs() -> Vec<CommandSpec> {
                             order: None,
                             creation: None,
                             photo_order: Vec::new(),
+                            label: None,
                         },
                     },
                 )?;
@@ -2831,6 +2832,33 @@ pub fn specs() -> Vec<CommandSpec> {
             s.commit("Rename Collection", Op::RenameAlbum { id, name })?;
             ok()
         }),
+        cmd!(
+            "album.label",
+            "Set Collection Color Label",
+            [],
+            None,
+            "{id, label: red|yellow|green|blue|purple|none}: give a collection, smart collection or collection set a colour label, or take it off; one undo step → {id, label}",
+            always,
+            |s, p| {
+                const C: &str = "album.label";
+                let id = album_param(p, "id", C)?;
+                let label = match str_param(p, "label").ok_or_else(|| bad(C, "missing `label` (red|yellow|green|blue|purple|none)"))? {
+                    "none" => None,
+                    x => Some(ColorLabel::parse(x).ok_or_else(|| bad(C, format!("unknown label {x:?}")))?),
+                };
+                let a = s.catalog.album(id).ok_or_else(|| bad(C, format!("no collection {}", id.0)))?;
+                if a.quick {
+                    return Err(bad(C, "the Quick Collection can't have a label"));
+                }
+                if a.label != label {
+                    s.commit(
+                        if label.is_some() { "Set Collection Color Label" } else { "Remove Collection Color Label" },
+                        Op::SetAlbumLabel { id, label },
+                    )?;
+                }
+                Ok(json!({"id": id.0, "label": label}))
+            }
+        ),
         cmd!(
             "album.delete",
             "Delete Collection",
@@ -4190,6 +4218,7 @@ fn copy_album(
             order: if depth == 0 { None } else { src.order },
             creation: None,
             photo_order,
+            label: src.label,
         },
     });
     if src.folder {
