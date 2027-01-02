@@ -487,34 +487,88 @@ impl Headless {
 
     /// [`Self::busy`] without the renderer's own jobs.
     fn busy_besides_renders(&self) -> bool {
-        crate::panels::left::fs_cached_running(&self.view.ctx) > 0
-            || self.app.caches.album_recount_running()
-            || self.app.merge.busy()
-            || self.app.scan.is_some()
-            || crate::import_check::busy(&self.app)
-            || self.app.sync.is_some()
-            || self.app.sync_run.is_some()
-            || self.app.folder_poll.task.is_some()
-            || self.app.import.is_some()
-            || self.app.export.is_some()
-            || self.app.session.denoise_busy()
-            // (the reader of photos imported without a source colour: its row is gone once it has read them)
-            || self.app.session.source_colour_busy()
-            || self.app.session.segmenter.busy()
-            || self.app.session.segmenter.analyzing()
-            || self.app.session.genfill.running()
-            || update_checking(&self.app.session)
-            || !self.app.tasks.is_empty()
-            || !self.app.synthetic.is_empty()
-            || !self.events.is_empty()
-            // a swipe's glide moves the grid for a second after the finger lifts: a test that
-            // reads a widget's rect meanwhile would tap where it was, not where it is
-            || self.app.ui.modern.gesture_busy()
-            // (the Export screen's preview renders on its own thread)
-            || crate::export_preview::busy(&self.view.ctx)
-            || self.app.export_picture.busy
-            || self.app.export_picture.detail.busy
-            || marketplace_busy()
+        self.busy_with().is_some()
+    }
+
+    /// The first thing besides renders that is still going on, named for a settle that gives up.
+    fn busy_with(&self) -> Option<&'static str> {
+        if crate::panels::left::fs_cached_running(&self.view.ctx) > 0 {
+            return Some("folder listing");
+        }
+        if self.app.caches.album_recount_running() {
+            return Some("album recount");
+        }
+        if self.app.merge.busy() {
+            return Some("merge");
+        }
+        if self.app.scan.is_some() {
+            return Some("scan");
+        }
+        if crate::import_check::busy(&self.app) {
+            return Some("import check");
+        }
+        if self.app.sync.is_some() {
+            return Some("sync");
+        }
+        if self.app.sync_run.is_some() {
+            return Some("sync run");
+        }
+        if self.app.folder_poll.task.is_some() {
+            return Some("folder poll");
+        }
+        if self.app.import.is_some() {
+            return Some("import");
+        }
+        if self.app.export.is_some() {
+            return Some("export");
+        }
+        if self.app.session.denoise_busy() {
+            return Some("denoise");
+        }
+        // (the reader of photos imported without a source colour: its row is gone once it has read them)
+        if self.app.session.source_colour_busy() {
+            return Some("source colour reader");
+        }
+        if self.app.session.segmenter.busy() {
+            return Some("segmenter");
+        }
+        if self.app.session.segmenter.analyzing() {
+            return Some("segmenter analysis");
+        }
+        if self.app.session.genfill.running() {
+            return Some("generative fill");
+        }
+        if update_checking(&self.app.session) {
+            return Some("update check");
+        }
+        if !self.app.tasks.is_empty() {
+            return Some("tasks");
+        }
+        if !self.app.synthetic.is_empty() {
+            return Some("synthetic input");
+        }
+        if !self.events.is_empty() {
+            return Some("events");
+        }
+        // a swipe's glide moves the grid for a second after the finger lifts: a test that
+        // reads a widget's rect meanwhile would tap where it was, not where it is
+        if self.app.ui.modern.gesture_busy() {
+            return Some("gesture");
+        }
+        // (the Export screen's preview renders on its own thread)
+        if crate::export_preview::busy(&self.view.ctx) {
+            return Some("export preview");
+        }
+        if self.app.export_picture.busy {
+            return Some("export picture");
+        }
+        if self.app.export_picture.detail.busy {
+            return Some("export picture detail");
+        }
+        if marketplace_busy() {
+            return Some("marketplace");
+        }
+        None
     }
 
     /// Clicks widget `id` (as `ui.widgets` names it) as the user would: input the app doesn't mark
@@ -565,8 +619,12 @@ impl Headless {
     fn run_until_quiet(&mut self, timeout: Duration, busy: impl Fn(&Self) -> bool) -> bool {
         let t0 = Instant::now();
         let mut quiet = 0;
+        let (mut frames, mut longest) = (0u64, Duration::ZERO);
         loop {
+            let frame = Instant::now();
             self.step();
+            longest = longest.max(frame.elapsed());
+            frames = frames.saturating_add(1);
             if busy(self) {
                 quiet = 0;
                 std::thread::sleep(Duration::from_millis(1));
@@ -579,7 +637,17 @@ impl Headless {
             }
             if t0.elapsed() > timeout {
                 // (a test that then fails says why: what was still rendering)
-                log::warn!("settle timed out after {timeout:?}; pending renders: {:?}", self.app.renderer.pending_slots());
+                // (one long frame is a render stuck waiting; many short ones are work that never ends)
+                let why = format!(
+                    "settle timed out after {timeout:?}: {frames} frames, the longest {longest:?}; renders in flight {}, pending {:?}; also busy with {:?}",
+                    self.app.renderer.in_flight(),
+                    self.app.renderer.pending_slots(),
+                    self.busy_with()
+                );
+                log::warn!("{why}");
+                // (no logger in tests: a failing test shows what it printed)
+                #[cfg(test)]
+                eprintln!("{why}");
                 return false;
             }
         }
