@@ -14,6 +14,10 @@ use ort::value::{Tensor as OrtTensor, TensorElementType, ValueType};
 
 use crate::{Elem, Error, Input, MAX_ELEMENTS, MAX_RANK, Provider, Runtime, Tensor, Want};
 
+pub(super) mod trt_options;
+
+use trt_options::TensorRtOptions;
+
 struct Loaded {
     runtime: Runtime,
     env: ort::environment::Environment,
@@ -368,7 +372,8 @@ pub(super) fn resolve_fixed(input: &str, dims: &[i64], symbols: &[&str], shape: 
 
 /// Configure TensorRT engine caching. The cache prefix is content-addressed by the model, concrete input shape,
 /// ONNX Runtime version, CUDA-visible device selection and precision. TensorRT also checks whether serialized engines
-/// are compatible with the installed TensorRT/CUDA stack and hardware before reuse.
+/// are compatible with the installed TensorRT/CUDA stack and hardware before reuse. The prefix starts with the
+/// provider-options revision, so changing the TensorRT settings does not reuse engines built with the old ones.
 pub(super) fn tensorrt_cache_prefix(
     model: &[u8],
     ort_version: &str,
@@ -379,7 +384,7 @@ pub(super) fn tensorrt_cache_prefix(
     fp16: bool,
 ) -> String {
     let mut key = Sha256::new();
-    key.update(b"tensorrt-engine-cache-v1\0");
+    key.update(format!("tensorrt-engine-cache-v{}\0", trt_options::TENSORRT_OPTIONS_REVISION).as_bytes());
     key.update(model);
     key.update(ort_version.as_bytes());
     key.update(visible_devices.as_bytes());
@@ -399,30 +404,59 @@ pub(super) fn tensorrt_cache_prefix(
     digest.iter().take(16).map(|b| format!("{b:02x}")).collect::<Vec<_>>().join("")
 }
 
-fn tensorrt_provider(rt: &Runtime, bytes: &[u8], fixed: &[(String, i64)], shape: &[usize]) -> (ep::TensorRT, String) {
+/// The TensorRT options and the log message for one session.
+pub(super) struct TensorRtPlan {
+    pub(super) options: TensorRtOptions,
+    pub(super) message: String,
+}
+
+impl TensorRtPlan {
+    /// The TensorRT provider with these options, handed to a session builder.
+    pub(super) fn into_provider(options: TensorRtOptions) -> ep::TensorRT {
+        let mut provider = ep::TensorRT::default()
+            .with_device_id(options.device_id as i32)
+            .with_fp16(options.fp16)
+            .with_layer_norm_fp32_fallback(options.layer_norm_fp32_fallback);
+        if options.engine_cache {
+            provider = provider.with_engine_cache(true);
+            if let Some(path) = &options.cache_path {
+                provider = provider.with_engine_cache_path(path);
+            }
+            if let Some(prefix) = &options.cache_prefix {
+                provider = provider.with_engine_cache_prefix(prefix);
+            }
+        }
+        provider
+    }
+}
+
+/// The TensorRT provider options for a session, with the engine cache when `dir` is set. `visible_devices` is the
+/// CUDA/NVIDIA visibility setting the prefix is keyed by.
+pub(super) fn tensorrt_options_for(
+    rt: &Runtime,
+    bytes: &[u8],
+    fixed: &[(String, i64)],
+    shape: &[usize],
+    dir: Option<&Path>,
+    visible_devices: &str,
+) -> TensorRtPlan {
     const DEVICE_ID: u32 = 0;
     const FP16: bool = true;
-    let visible_devices = format!(
-        "cuda={};nvidia={}",
-        std::env::var_os("CUDA_VISIBLE_DEVICES").unwrap_or_default().to_string_lossy(),
-        std::env::var_os("NVIDIA_VISIBLE_DEVICES").unwrap_or_default().to_string_lossy()
-    );
-    let prefix =
-        tensorrt_cache_prefix(bytes, rt.version.as_deref().unwrap_or("unknown-ort-version"), fixed, shape, &visible_devices, DEVICE_ID, FP16);
-    let base = ep::TensorRT::default().with_device_id(DEVICE_ID as i32).with_fp16(FP16);
-    let Some(dir) = tensorrt_cache_dir() else {
-        return (base, "TensorRT engine caching is disabled; building engines for this session".into());
+    let prefix = tensorrt_cache_prefix(bytes, rt.version.as_deref().unwrap_or("unknown-ort-version"), fixed, shape, visible_devices, DEVICE_ID, FP16);
+    let base = TensorRtOptions::new(DEVICE_ID, FP16);
+    let Some(dir) = dir else {
+        return TensorRtPlan { options: base, message: "TensorRT engine caching is disabled; building engines for this session".into() };
     };
     // ONNX Runtime takes the folder as text: a name that is not valid UTF-8 cannot be handed over unchanged
-    let Some(dir_text) = dir.to_str().map(str::to_string) else {
+    let Some(dir_text) = dir.to_str() else {
         log::warn!("The TensorRT engine cache {} is not valid UTF-8; caching disabled", dir.display());
-        return (base, "TensorRT engine caching is unavailable; building engines for this session".into());
+        return TensorRtPlan { options: base, message: "TensorRT engine caching is unavailable; building engines for this session".into() };
     };
-    if let Err(e) = std::fs::create_dir_all(&dir) {
+    if let Err(e) = std::fs::create_dir_all(dir) {
         log::warn!("Cannot create TensorRT engine cache {}: {e}; caching disabled", dir.display());
-        return (base, "TensorRT engine caching is unavailable; building engines for this session".into());
+        return TensorRtPlan { options: base, message: "TensorRT engine caching is unavailable; building engines for this session".into() };
     }
-    let cached = match std::fs::read_dir(&dir) {
+    let cached = match std::fs::read_dir(dir) {
         Ok(entries) => entries.flatten().any(|entry| entry.file_name().to_string_lossy().starts_with(&prefix)),
         Err(e) => {
             log::warn!("Cannot read TensorRT engine cache {}: {e}; engines are built as if it were empty", dir.display());
@@ -434,7 +468,17 @@ fn tensorrt_provider(rt: &Runtime, bytes: &[u8], fixed: &[(String, i64)], shape:
     } else {
         format!("Building TensorRT engine ({prefix}); later runs reuse the disk cache")
     };
-    (base.with_engine_cache(true).with_engine_cache_path(dir_text).with_engine_cache_prefix(prefix), message)
+    TensorRtPlan { options: base.with_engine_cache(dir_text, &prefix), message }
+}
+
+fn tensorrt_provider(rt: &Runtime, bytes: &[u8], fixed: &[(String, i64)], shape: &[usize]) -> (ep::TensorRT, String) {
+    let visible_devices = format!(
+        "cuda={};nvidia={}",
+        std::env::var_os("CUDA_VISIBLE_DEVICES").unwrap_or_default().to_string_lossy(),
+        std::env::var_os("NVIDIA_VISIBLE_DEVICES").unwrap_or_default().to_string_lossy()
+    );
+    let plan = tensorrt_options_for(rt, bytes, fixed, shape, tensorrt_cache_dir().as_deref(), &visible_devices);
+    (TensorRtPlan::into_provider(plan.options), plan.message)
 }
 
 /// What `<PREFIX>_ONNXRUNTIME_TENSORRT_CACHE` says about the engine cache.
