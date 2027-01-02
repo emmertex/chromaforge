@@ -2402,7 +2402,11 @@ mod tests_store {
             kind: ImportKind::Import,
             cursor: Cursor::Masters { after: Some(1) },
             rows: ChunkRows { photos: vec![row], ..Default::default() },
-            before: BeforeChunk { groups: vec![BeforeGroup { photos: vec![PhotoId(1)], packed: Packed(vec![0, 127, 255]) }], albums: vec![] },
+            before: BeforeChunk {
+                groups: vec![BeforeGroup { photos: vec![PhotoId(1)], packed: Packed(vec![0, 127, 255]) }],
+                albums: vec![],
+                labels: vec![],
+            },
             exceptions: ExceptionChunk { lines: vec![line], ..Default::default() },
         }
     }

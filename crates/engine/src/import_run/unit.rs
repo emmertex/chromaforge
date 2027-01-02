@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use lcc_catalog::imports::{AlbumRow, Cursor, ExceptionKind, ExceptionLine, ImportId, Phase, StackRow};
-use lcc_catalog::{AlbumId, Catalog, Op, Photo, PhotoId, StackId};
+use lcc_catalog::{AlbumId, Catalog, ColorLabel, Op, Photo, PhotoId, StackId};
 
 /// What one source record does to the library.
 #[derive(Clone, Debug)]
@@ -42,6 +42,9 @@ pub enum Record {
     /// start over, so it needs none). A member that is no longer in the library, or an album that is gone, is left out and
     /// counted ([`crate::import_run::Counts`]), never a failure.
     Append { album: AlbumId, members: Vec<PhotoId>, keep_before: bool },
+    /// The colour label of a folder, set at bind on the folder's live record (what else that holds stays). `replace`: also where
+    /// the folder has another one. What was there is saved in the chunk's before-images.
+    FolderLabel { folder: String, label: ColorLabel, replace: bool },
 }
 
 /// One occurrence to count in the chunk's aggregate counters, by `(kind, field)`: a field of a record that was changed or

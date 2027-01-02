@@ -1030,6 +1030,7 @@ mod tests {
             stacks: Vec::new(),
             warnings: vec!["warning".into()],
             skipped: Vec::new(),
+            folder_labels: Vec::new(),
             not_media: Vec::new(),
         });
         assert_eq!(report["photos"], 0);

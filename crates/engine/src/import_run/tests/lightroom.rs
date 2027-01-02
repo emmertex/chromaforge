@@ -22,6 +22,7 @@ use crate::lightroom_stream::LightroomStream;
 
 mod albums;
 mod kept;
+mod labels;
 
 const SOURCE: &str = "/lr/cat.lrcat";
 const NOW: &str = "2026-12-23T10:00:00";
@@ -177,6 +178,7 @@ fn catalog_of(photos: Vec<CatalogPhoto>) -> CatalogImport {
         stacks: vec![],
         warnings: vec![],
         skipped: vec![],
+        folder_labels: vec![],
         not_media: vec![],
     }
 }

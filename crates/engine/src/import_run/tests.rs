@@ -268,7 +268,7 @@ pub(super) fn craft_updates(s: &mut Session, src: &Src, sizes: &[usize], garbled
         kind: lcc_catalog::imports::ImportKind::Import,
         cursor: Cursor::Masters { after: Some(1000) },
         rows,
-        before: BeforeChunk { groups, albums: Vec::new() },
+        before: BeforeChunk { groups, albums: Vec::new(), labels: Vec::new() },
         exceptions: Default::default(),
     };
     s.catalog.apply(Op::ImportChunk { chunk: Box::new(chunk) }).unwrap();

@@ -128,6 +128,7 @@ pub mod lightroom_catalog;
 pub mod lightroom_folder;
 pub mod lightroom_import;
 pub mod lightroom_job;
+pub(crate) mod lightroom_labels;
 mod lightroom_map;
 mod lightroom_print;
 #[cfg(not(target_arch = "wasm32"))]

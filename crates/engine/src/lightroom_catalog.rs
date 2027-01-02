@@ -122,7 +122,7 @@ pub(crate) const EXIF_CAMERA_SERIAL: &str = "exifCameraSerial";
 
 /// The columns the import reads of each table it reads, as Lightroom 6 to Lightroom Classic 16 define them: one
 /// that is missing reads as blank or 0, so [`Reader::report_schema`] names it (issue #1590, entry 4).
-const READ_COLUMNS: [(&str, &[&str]); 12] = [
+const READ_COLUMNS: [(&str, &[&str]); 13] = [
     (
         "Adobe_images",
         &["id_local", "rootFile", "masterImage", "copyName", "rating", "pick", "colorLabels", "captureTime", "orientation", "fileFormat"],
@@ -138,6 +138,7 @@ const READ_COLUMNS: [(&str, &[&str]); 12] = [
     ("Adobe_libraryImageDevelopHistoryStep", &["image", "text"]),
     ("AgHarvestedExifMetadata", &["image", "cameraModelRef", "cameraSNRef"]),
     ("AgInternedExifCameraSN", &["id_local", "value"]),
+    (crate::lightroom_labels::FOLDER_LABELS, &["folder", "label", "labelType"]),
 ];
 
 /// What the catalog's Exif tables say of the camera an image was taken with, as far as the import uses it.
@@ -996,6 +997,9 @@ pub struct CatalogImport {
     /// so each front end can say so in its own language.
     #[serde(default)]
     pub skipped: Vec<SkippedImage>,
+    /// The colour labels of its folders.
+    #[serde(default)]
+    pub folder_labels: Vec<crate::lightroom_labels::FolderLabel>,
     /// The images that were left out by [`refuse_non_media`], which says so in `warnings` too.
     #[serde(skip)]
     pub not_media: Vec<NotMedia>,
@@ -1522,7 +1526,7 @@ pub(crate) fn is_absolute_part(part: &str) -> bool {
 
 /// The path of an original under `root` and whether it may be looked at, resolved with the
 /// catalog at `catalog` as the document.
-fn original_path(root: &str, folder: &str, name: &str, catalog: &Path) -> (String, Original) {
+pub(crate) fn original_path(root: &str, folder: &str, name: &str, catalog: &Path) -> (String, Original) {
     let stored = Path::new(root).join(folder).join(name).to_string_lossy().to_string();
     if is_absolute_part(folder) || is_absolute_part(name) {
         return (stored, Original::Refused("its folder or file name is an absolute path".into()));
@@ -1567,8 +1571,8 @@ pub(crate) fn read_stamped(
     total: &AtomicUsize,
     done: &AtomicUsize,
 ) -> Result<(CatalogImport, SourceStamp), String> {
-    // 14 catalog tables plus one validation stage; ImportJob adds one unit per original path.
-    total.store(15, Ordering::Relaxed);
+    // 15 catalog tables plus one validation stage; ImportJob adds one unit per original path.
+    total.store(16, Ordering::Relaxed);
     done.store(0, Ordering::Relaxed);
     // the whole read, its tables as steps inside it (issue #1363)
     lcc_diag::traced(
@@ -1802,6 +1806,8 @@ pub(crate) fn read_lightroom(
     let members = optional_table("AgLibraryCollectionImage", &mut warnings)?;
     let unkeyed = members.iter().filter(|m| image_of(m).is_none()).count();
     warn_unkeyed("AgLibraryCollectionImage", unkeyed, "added to no album", &mut warnings);
+    let label_rows = optional_table(crate::lightroom_labels::FOLDER_LABELS, &mut warnings)?;
+    let folder_labels = crate::lightroom_labels::folder_labels(&label_rows, &folders, &root_paths, path, &mut warnings);
     let mut out = CatalogImport {
         kind: Default::default(),
         develop_read: false,
@@ -1813,6 +1819,7 @@ pub(crate) fn read_lightroom(
         stacks: optional_table("AgLibraryFolderStackImage", &mut warnings)?,
         warnings,
         skipped: Vec::new(),
+        folder_labels,
         not_media: Vec::new(),
     };
     // An image row whose file, folder or root record is gone (Lightroom leaves such rows behind, and its integrity
@@ -1923,7 +1930,7 @@ pub(crate) fn is_catalog_video(p: &CatalogPhoto) -> bool {
 }
 
 /// How many of the images left out of an import (no file, folder or root record) the warnings name one by one.
-const LEFT_OUT_NAMED: usize = 20;
+pub(crate) const LEFT_OUT_NAMED: usize = 20;
 /// Drop the virtual copies whose master was skipped, adding them to the skipped images: a copy has
 /// no original of its own.
 fn drop_copies_of(data: &mut CatalogImport, masters: &HashSet<i64>) {
@@ -2841,6 +2848,8 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             }
         }
     }
+    let labelled = crate::lightroom_labels::to_set(&s.catalog, &data.folder_labels, update_existing, None);
+    ops.extend(labelled.into_iter().map(|l| s.catalog.folder_label_op(&l.path, Some(l.label))));
     let stacks = stack_ops(s, &data, &ids, &mut ops, &mut warnings);
     if !ops.is_empty() {
         s.commit(step, Op::Batch { ops })?;
@@ -3047,6 +3056,7 @@ pub(crate) mod tests {
             stacks: Vec::new(),
             warnings: Vec::new(),
             skipped: Vec::new(),
+            folder_labels: Vec::new(),
             not_media: Vec::new(),
         }
     }
@@ -7194,6 +7204,7 @@ pub(crate) mod tests {
             stacks: Vec::new(),
             warnings: Vec::new(),
             skipped: Vec::new(),
+            folder_labels: Vec::new(),
             not_media: Vec::new(),
         };
         let mut s = crate::Session::new().with_fs();
@@ -7282,6 +7293,7 @@ pub(crate) mod tests {
             stacks: Vec::new(),
             warnings: Vec::new(),
             skipped: Vec::new(),
+            folder_labels: Vec::new(),
             not_media: Vec::new(),
         };
         let mut s = crate::Session::new().with_fs();
@@ -7343,6 +7355,7 @@ pub(crate) mod tests {
             stacks: Vec::new(),
             warnings: Vec::new(),
             skipped: Vec::new(),
+            folder_labels: Vec::new(),
             not_media: Vec::new(),
         };
         let mut s = crate::Session::new().with_fs();
