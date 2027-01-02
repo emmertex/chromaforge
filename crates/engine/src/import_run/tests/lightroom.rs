@@ -23,6 +23,7 @@ use crate::lightroom_stream::LightroomStream;
 
 mod albums;
 mod kept;
+mod label_names;
 mod labels;
 
 const SOURCE: &str = "/lr/cat.lrcat";

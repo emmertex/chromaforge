@@ -142,6 +142,7 @@
   "Collections added: {count}.": "Додано колекцій: {count}.",
   "Collections and collection sets kept, because something inside them stays: {count}.": "Колекції та набори колекцій, які залишаються, бо щось усередині них залишається: {count}.",
   "Collections and collection sets removed: {count}.": "Видалено колекцій і наборів колекцій: {count}.",
+  "Color label names taken on from the Lightroom catalog: {names}.": "Назви кольорових міток, узяті з каталогу Lightroom: {names}.",
   "Color space: Rec. 2020 {curve} (HDR AVIF)": "Колірний простір: Rec. 2020 {curve} (HDR AVIF)",
   "Confirm all {}": "Підтвердити всі ({})",
   "Confirm all {} suggestions": "Підтвердити всі пропозиції ({})",

@@ -28,7 +28,7 @@ use lcc_catalog::imports::{
     ExceptionKind, GROUP_MAX, ImportRecord, LabelMark, PhotoRow,
 };
 use lcc_catalog::record::{fp, fp_when_added};
-use lcc_catalog::{AlbumId, Catalog, Op, Photo, PhotoId};
+use lcc_catalog::{AlbumId, Catalog, ColorLabel, Op, Photo, PhotoId};
 
 use super::plan::{Ticker, changed_since, newest_fps};
 use super::unit::{Record, Unit};
@@ -64,6 +64,23 @@ pub(super) struct Ops {
     pub notes: Notes,
 }
 
+/// Whether an import may give the library names of colour labels: it has no photo yet (recently deleted ones and those of a
+/// folder that was only browsed count) and no such name of its own.
+pub(crate) fn takes_label_names(cat: &Catalog) -> bool {
+    cat.photos().next().is_none() && ColorLabel::ALL.into_iter().all(|l| cat.custom_label_name(l).is_none())
+}
+
+/// The names of colour labels that the import `rec` has set.
+pub(crate) fn label_names_set(rec: &ImportRecord) -> Vec<(ColorLabel, String)> {
+    let marks = rec.before.values().flat_map(|b| &b.labels);
+    marks
+        .filter_map(|m| match m {
+            LabelMark::Name { label, set, .. } => Some((*label, set.clone())),
+            LabelMark::Folder { .. } | LabelMark::Album { .. } => None,
+        })
+        .collect()
+}
+
 /// The ops of `units` against the live catalog `cat`.
 pub(super) fn unit_ops(cat: &Catalog, units: &[Unit]) -> Result<Ops, Unfit> {
     // the member lists as they stand after the earlier units of this chunk: an album made earlier in it, or appended twice
@@ -71,7 +88,17 @@ pub(super) fn unit_ops(cat: &Catalog, units: &[Unit]) -> Result<Ops, Unfit> {
     let mut out = Ops { per_unit: Vec::with_capacity(units.len()), appended: Vec::new(), labels: Vec::new(), notes: Notes::default() };
     for (n, unit) in units.iter().enumerate() {
         let ops = match &unit.record {
-            Record::AddPhoto { photo, .. } => vec![Op::AddPhoto { photo: photo.clone() }],
+            Record::AddPhoto { photo, label_names, .. } => {
+                let mut ops = Vec::new();
+                if !label_names.is_empty() && takes_label_names(cat) {
+                    for (label, name) in label_names {
+                        out.labels.push(LabelMark::Name { label: *label, before: None, set: name.clone() });
+                        ops.push(Op::SetLabelName { label: *label, name: Some(name.clone()) });
+                    }
+                }
+                ops.push(Op::AddPhoto { photo: photo.clone() });
+                ops
+            }
             Record::ReplacePhoto { merged, live, .. } => {
                 if !cat.photo(live.id).is_some_and(|now| Arc::ptr_eq(now, live)) {
                     return Err(Unfit::Stale);
@@ -198,7 +225,7 @@ pub(super) fn rows_of(units: &[Unit], changed: &HashMap<PhotoId, u64>) -> Result
     let mut rows = ChunkRows::default();
     for u in units {
         match &u.record {
-            Record::AddPhoto { identity, photo } => {
+            Record::AddPhoto { identity, photo, .. } => {
                 let fp = fp_when_added(photo).map_err(|e| Unfit::Internal(e.to_string()))?;
                 rows.photos.push(PhotoRow {
                     identity: identity.clone(),

@@ -142,6 +142,7 @@
   "Collections added: {count}.": "Dodane kolekcje: {count}.",
   "Collections and collection sets kept, because something inside them stays: {count}.": "Kolekcje i zestawy kolekcji zachowane, ponieważ coś w nich zostaje: {count}.",
   "Collections and collection sets removed: {count}.": "Usunięte kolekcje i zestawy kolekcji: {count}.",
+  "Color label names taken on from the Lightroom catalog: {names}.": "Nazwy etykiet kolorystycznych przejęte z katalogu Lightroom: {names}.",
   "Color space: Rec. 2020 {curve} (HDR AVIF)": "Przestrzeń kolorów: Rec. 2020 {curve} (HDR AVIF)",
   "Confirm all {}": "Potwierdź wszystkie ({})",
   "Confirm all {} suggestions": "Potwierdź wszystkie sugestie ({})",

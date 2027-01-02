@@ -142,6 +142,7 @@
   "Collections added: {count}.": "Koleksi ditambahkan: {count}.",
   "Collections and collection sets kept, because something inside them stays: {count}.": "Koleksi dan set koleksi yang dipertahankan karena ada isinya yang tetap: {count}.",
   "Collections and collection sets removed: {count}.": "Koleksi dan set koleksi yang dihapus: {count}.",
+  "Color label names taken on from the Lightroom catalog: {names}.": "Nama label warna yang diambil dari katalog Lightroom: {names}.",
   "Color space: Rec. 2020 {curve} (HDR AVIF)": "Ruang warna: Rec. 2020 {curve} (AVIF HDR)",
   "Confirm all {}": "Konfirmasi semua ({})",
   "Confirm all {} suggestions": "Konfirmasi semua {} saran",

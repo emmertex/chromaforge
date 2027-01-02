@@ -142,6 +142,7 @@
   "Collections added: {count}.": "Lisätyt kokoelmat: {count}.",
   "Collections and collection sets kept, because something inside them stays: {count}.": "Kokoelmat ja kokoelmasarjat, jotka säilytetään, koska jotain niiden sisällä jää: {count}.",
   "Collections and collection sets removed: {count}.": "Poistetut kokoelmat ja kokoelmasarjat: {count}.",
+  "Color label names taken on from the Lightroom catalog: {names}.": "Lightroom-luettelosta käyttöön otetut värimerkintöjen nimet: {names}.",
   "Color space: Rec. 2020 {curve} (HDR AVIF)": "Väriavaruus: Rec. 2020 {curve} (HDR AVIF)",
   "Confirm all {}": "Vahvista kaikki ({})",
   "Confirm all {} suggestions": "Vahvista kaikki {} ehdotusta",

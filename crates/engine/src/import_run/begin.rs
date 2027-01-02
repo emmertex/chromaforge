@@ -164,6 +164,7 @@ impl Session {
             cancel: false,
             replans: 0,
             end: None,
+            label_names: Vec::new(),
             file: FileOutcome::NotAttempted,
             chunk_rows: super::CHUNK_ROWS,
             pack: PackLimits::default(),

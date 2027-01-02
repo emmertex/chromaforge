@@ -338,6 +338,7 @@ impl Job {
                             missing: *missing,
                             warnings: stream.warnings(),
                             settings_warnings: stream.settings_warnings(),
+                            label_names: run.label_names().to_vec(),
                         };
                         let report = ImportReport::of(s, ended, told);
                         JobStep::Done(result(report.status, &report, || report.stopped_message()))

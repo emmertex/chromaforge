@@ -18,6 +18,9 @@ pub enum Record {
         /// The exact identity text of the source photo, kept in the row.
         identity: String,
         photo: Box<Photo>,
+        /// The names of colour labels to set with it, if it is the first photo of a library that has none of its own. What was
+        /// there is saved in the chunk's before-images.
+        label_names: Vec<(ColorLabel, String)>,
     },
     /// A photo that is already there and is replaced by `merged` (`RemovePhoto` + `AddPhoto`, one record: [`Catalog::replace_photo_ops`]).
     /// `live` is the record the plan was made from: at bind it must still be the live one (`Arc::ptr_eq`), or the unit is

@@ -320,7 +320,7 @@ impl Synth {
                     let mut p = base_photo(id, &m.path, file_name(&m.path));
                     p.rating = m.rating;
                     p.meta.title = m.title.clone();
-                    Record::AddPhoto { identity, photo: Box::new(p) }
+                    Record::AddPhoto { identity, photo: Box::new(p), label_names: Vec::new() }
                 }
             };
             let counts = if m.title.is_empty() {
@@ -367,7 +367,7 @@ impl Synth {
                     p.copy_of = Some(master);
                     p.copy_name = Some(name.clone());
                     p.rating = c.rating;
-                    Record::AddPhoto { identity, photo: Box::new(p) }
+                    Record::AddPhoto { identity, photo: Box::new(p), label_names: Vec::new() }
                 }
             };
             units.push(Unit { source_id: c.id, name, record, lines: vec![], counts: vec![], after });

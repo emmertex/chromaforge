@@ -227,8 +227,8 @@ pub(super) fn stacks_plan(cat: &Catalog, rec: &ImportRecord) -> StacksPlan {
     StacksPlan { live, gone: gone.len() as u64 }
 }
 
-/// The ops that put back the labels the import set and that are still the ones it set; one that was changed since stays. What
-/// was put back is not in the next plan, so this can be worked out again every turn.
+/// The ops that put back the labels and names of labels that are still the ones the import set; one that was changed since
+/// stays. What was put back is not in the next plan, so this can be worked out again every turn.
 pub(super) fn labels_plan(cat: &Catalog, rec: &ImportRecord) -> Vec<Op> {
     rec.before
         .values()
@@ -241,6 +241,10 @@ pub(super) fn labels_plan(cat: &Catalog, rec: &ImportRecord) -> Vec<Op> {
             LabelMark::Album { album, before, set } => {
                 let as_set = *before != Some(*set) && cat.album(*album).is_some_and(|a| a.label == Some(*set));
                 as_set.then_some(Op::SetAlbumLabel { id: *album, label: *before })
+            }
+            LabelMark::Name { label, before, set } => {
+                let as_set = before.as_ref() != Some(set) && cat.custom_label_name(*label) == Some(set.as_str());
+                as_set.then(|| Op::SetLabelName { label: *label, name: before.clone() })
             }
         })
         .collect()
