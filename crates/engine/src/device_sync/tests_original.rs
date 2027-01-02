@@ -145,6 +145,67 @@ fn the_background_check_of_the_review_does_not_call_the_original_a_duplicate() {
     assert_eq!(duplicates(&mut h), [Some(h.ib.0)]);
 }
 
+/// Importing a copy of photo `ib` leaves it as it is: the copy is a duplicate, or a photo of its own where duplicates are
+/// imported.
+fn takes_no_file(h: &mut Held, what: &str) {
+    let before = file(&h.b, h.ib);
+    let paths = vec![h.card.to_string_lossy().to_string()];
+    let found = crate::import::scan(&mut h.b, &paths);
+    assert_eq!(found[0].existing, Some(h.ib.0), "{what}: the review");
+    let r = import(&mut h.b, json!({"paths": paths}));
+    assert_eq!((count(&r, "originals"), count(&r, "imported"), count(&r, "duplicates")), (0, 0, 1), "{what}: {r}");
+    let r = import(&mut h.b, json!({"paths": paths, "importDuplicates": true}));
+    assert_eq!((count(&r, "originals"), count(&r, "imported"), count(&r, "duplicates")), (0, 1, 0), "{what}: {r}");
+    assert_eq!(file(&h.b, h.ib), before, "{what}");
+    assert_eq!(h.b.catalog.photos().count(), 2, "{what}");
+}
+
+/// An original that came and was lost since is a file gone missing, as any other: the person locates it.
+#[test]
+fn a_photo_whose_original_came_and_was_lost_takes_no_file() {
+    let mut h = held("came-and-lost");
+    super::testing::deliver_original(&mut h.b, &h.key.clone(), h.ib);
+    super::testing::lose_original(&mut h.b, h.ib);
+    takes_no_file(&mut h, "lost");
+}
+
+#[test]
+fn a_photo_of_a_group_this_device_left_takes_no_file() {
+    let mut h = held("left");
+    h.b.execute("sync.leave", &json!({})).unwrap();
+    assert!(h.b.catalog.photo(h.ib).is_some(), "it stays listed");
+    takes_no_file(&mut h, "left");
+}
+
+/// Asked for as a duplicate, the original is a photo of its own, and the one that waits goes on waiting.
+#[test]
+fn a_duplicate_asked_for_is_a_photo_of_its_own() {
+    let mut h = held("asked");
+    let before = file(&h.b, h.ib);
+    let r = import(&mut h.b, json!({"paths": [h.card.to_string_lossy()], "importDuplicates": true}));
+    assert_eq!((count(&r, "originals"), count(&r, "imported"), count(&r, "duplicates")), (0, 1, 0), "{r}");
+    assert_eq!((h.b.catalog.photos().count(), file(&h.b, h.ib)), (2, before));
+    assert!(h.b.original_elsewhere(h.ib));
+}
+
+/// Where the file can't be looked at, it may well be there.
+#[cfg(unix)]
+#[test]
+fn a_photo_whose_file_cannot_be_looked_at_takes_no_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut h = held("no-permission");
+    let at = file(&h.b, h.ib);
+    let folder = at.parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(&folder).unwrap();
+    let allow = |mode| std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode)).unwrap();
+    allow(0o000);
+    // (root may look everywhere)
+    if at.try_exists().is_err() {
+        takes_no_file(&mut h, "no permission");
+    }
+    allow(0o755);
+}
+
 #[test]
 fn two_copies_of_it_give_one_original_and_one_duplicate() {
     let mut h = held("two");

@@ -68,6 +68,7 @@ struct File {
 pub struct CheckPlan {
     library: Arc<lcc_catalog::Catalog>,
     skip: Option<PathBuf>,
+    waiting: super::Waiting,
     probe: Option<crate::media::FileProbe>,
     companions: bool,
     files: Vec<File>,
@@ -87,6 +88,7 @@ pub fn list_with(input: ScanInput, paths: &[String], progress: &ScanProgress, su
         &input.library,
         by_path.values().filter(|(_, c, _)| c.local).filter_map(|(_, _, h)| h.as_deref()),
         input.skip.as_deref(),
+        &input.waiting,
     );
     let mut seen: HashMap<String, PhotoId> = HashMap::new();
     let mut candidates = Vec::with_capacity(files.len());
@@ -160,6 +162,7 @@ pub fn list_with(input: ScanInput, paths: &[String], progress: &ScanProgress, su
     let plan = CheckPlan {
         library: input.library,
         skip: input.skip,
+        waiting: input.waiting,
         probe: input.probe,
         companions: input.companions,
         files: checked,
@@ -349,12 +352,12 @@ fn lock(shared: &Shared) -> std::sync::MutexGuard<'_, State> {
 
 impl Checker {
     pub fn start(plan: CheckPlan) -> Checker {
-        let CheckPlan { library, skip, probe, companions, files, sources } = plan;
+        let CheckPlan { library, skip, waiting, probe, companions, files, sources } = plan;
         let shared = new_shared(files, sources);
         let worker = shared.clone();
         std::thread::spawn(move || {
             let _finish = Finish(&worker);
-            run(&worker, &library, skip.as_deref(), probe.as_ref(), companions);
+            run(&worker, &library, skip.as_deref(), &waiting, probe.as_ref(), companions);
         });
         Checker { shared }
     }
@@ -529,12 +532,12 @@ struct LibraryIndex {
 }
 
 impl LibraryIndex {
-    fn of(library: &lcc_catalog::Catalog, skip: Option<&Path>) -> (Self, HashMap<String, PhotoId>) {
+    fn of(library: &lcc_catalog::Catalog, skip: Option<&Path>, waiting: &std::collections::HashSet<PhotoId>) -> (Self, HashMap<String, PhotoId>) {
         let mut index = Self::default();
         let mut by_hash = HashMap::new();
         // (a photo waiting for its original doesn't hold its content, as in `super::library_hashes`)
         let held = |p: &&Arc<Photo>| {
-            !p.local && p.content_hash.is_some() && !super::trashed_file_still_there(p, skip) && (p.deleted || !super::awaits_original(p, skip))
+            !p.local && p.content_hash.is_some() && !super::trashed_file_still_there(p, skip) && (p.deleted || !super::awaits_original(p, waiting))
         };
         for p in library.photos().filter(held) {
             index.add(p);
@@ -600,7 +603,14 @@ fn held_reads(shared: &Shared, library: &lcc_catalog::Catalog, held: &HeldCompan
         .collect()
 }
 
-fn run(shared: &Shared, library: &lcc_catalog::Catalog, skip: Option<&Path>, probe: Option<&crate::media::FileProbe>, companions: bool) {
+fn run(
+    shared: &Shared,
+    library: &lcc_catalog::Catalog,
+    skip: Option<&Path>,
+    waiting: &super::Waiting,
+    probe: Option<&crate::media::FileProbe>,
+    companions: bool,
+) {
     // the small reads, in list order (the thumbnails on screen claim theirs first)
     let next = AtomicUsize::new(0);
     std::thread::scope(|scope| {
@@ -630,7 +640,7 @@ fn run(shared: &Shared, library: &lcc_catalog::Catalog, skip: Option<&Path>, pro
         std::thread::sleep(Duration::from_millis(5));
     }
     if !stopped(shared) {
-        let (index, by_hash) = LibraryIndex::of(library, skip);
+        let (index, by_hash) = LibraryIndex::of(library, skip, waiting);
         lock(shared).by_hash = by_hash;
         let mut held = if companions { HeldCompanions::of(library) } else { HeldCompanions::default() };
         let mut todo = held_reads(shared, library, &held);
@@ -808,7 +818,7 @@ mod tests {
         let (done, ended) = std::sync::mpsc::channel();
         let worker = shared.clone();
         std::thread::spawn(move || {
-            run(&worker, &plan.library, None, None, false);
+            run(&worker, &plan.library, None, &Default::default(), None, false);
             done.send(()).unwrap();
         });
         ended.recv_timeout(std::time::Duration::from_secs(30)).expect("the check ends");

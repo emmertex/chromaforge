@@ -1362,6 +1362,7 @@ pub struct ScanInput {
     /// the files the scan finds ([`library_files`]) and the contents it probes
     /// ([`library_hashes`]), on the scan's thread.
     library: std::sync::Arc<lcc_catalog::Catalog>,
+    waiting: Waiting,
     cache: HashMap<String, ProbeInfo>,
     /// Whether JPEGs beside raws are companions of the raw (issue #1692): the scan marks them
     /// ([`ImportCandidate::companion_of`]) so the review shows them attached to their raw.
@@ -1428,7 +1429,12 @@ fn note_earlier_content<V>(by_hash: &mut HashMap<String, (bool, V)>, key: &str, 
 /// Which photo of the library has each of the contents `hashes` (the later one where several
 /// have it; a copy that was only browsed in Local isn't in the library), or had it before metadata was written into
 /// its file. One pass over the library, and an entry only for a content that was asked about.
-fn library_hashes<'a>(library: &lcc_catalog::Catalog, hashes: impl Iterator<Item = &'a str>, lib_dir: Option<&Path>) -> HashMap<String, PhotoId> {
+fn library_hashes<'a>(
+    library: &lcc_catalog::Catalog,
+    hashes: impl Iterator<Item = &'a str>,
+    lib_dir: Option<&Path>,
+    waiting: &std::collections::HashSet<PhotoId>,
+) -> HashMap<String, PhotoId> {
     let wanted: std::collections::HashSet<&str> = hashes.collect();
     let mut by_hash = HashMap::new();
     if wanted.is_empty() {
@@ -1439,7 +1445,7 @@ fn library_hashes<'a>(library: &lcc_catalog::Catalog, hashes: impl Iterator<Item
         let earlier = p.other_content_hash();
         let (now, earlier) = (p.content_hash.as_deref().filter(asked), earlier.as_deref().filter(asked));
         // (one in Recently Deleted stays listed: the review says so, and the import's choice for those applies)
-        if (now.is_none() && earlier.is_none()) || trashed_file_still_there(p, lib_dir) || (!p.deleted && awaits_original(p, lib_dir)) {
+        if (now.is_none() && earlier.is_none()) || trashed_file_still_there(p, lib_dir) || (!p.deleted && awaits_original(p, waiting)) {
             continue;
         }
         if let Some(h) = now {
@@ -1452,23 +1458,23 @@ fn library_hashes<'a>(library: &lcc_catalog::Catalog, hashes: impl Iterator<Item
     by_hash.into_iter().map(|(h, (_, id))| (h, id)).collect()
 }
 
-/// Whether `p` is listed without its original: device sync put it under `<library>/Synced/` with a thumbnail or preview
-/// and no file is there. Such a photo doesn't count as holding its content, so importing the original gives it that
-/// file (`docs/sync.md` ▸ Importing the original). A file held elsewhere that is out of reach (an unplugged drive) is
-/// not under `Synced/`.
-#[cfg(not(target_arch = "wasm32"))]
-fn awaits_original(p: &Photo, lib_dir: Option<&Path>) -> bool {
+/// The photos that wait for their original, for the threads that work on a snapshot of the library: those device sync
+/// lists here without having sent it ([`Session::awaits_original`]). Asked of the session once per scan or import.
+pub(crate) type Waiting = std::sync::Arc<std::collections::HashSet<PhotoId>>;
+
+/// Whether `p` doesn't hold its content because it waits for its original (`waiting`, a snapshot), so importing the
+/// original gives it that file (`docs/sync.md` ▸ Importing the original).
+fn awaits_original(p: &Photo, waiting: &std::collections::HashSet<PhotoId>) -> bool {
+    waiting.contains(&p.id) && may_take_original(p)
+}
+
+/// Whether a photo device sync lists without its original can take an imported file as it: its file is known not to be
+/// there. One that can't be looked at (no permission, a drive that doesn't answer) may well be.
+pub(crate) fn may_take_original(p: &Photo) -> bool {
     !p.local
         && p.copy_of.is_none()
         && !crate::remote::is_link_only(p)
-        && matches!((&p.source, lib_dir), (Source::File { path }, Some(dir))
-            if Path::new(path).starts_with(dir.join("Synced")) && !Path::new(path).exists())
-}
-
-/// (The web app has no device sync.)
-#[cfg(target_arch = "wasm32")]
-fn awaits_original(_: &Photo, _: Option<&Path>) -> bool {
-    false
+        && matches!(&p.source, Source::File { path } if matches!(Path::new(path).try_exists(), Ok(false)))
 }
 
 /// The names a file's bytes can match a waiting photo by.
@@ -1476,22 +1482,15 @@ fn original_keys(content: Option<&str>, sha1: Option<&str>) -> impl Iterator<Ite
     content.map(|h| crate::sync::base_hash(h).to_string()).into_iter().chain(sha1.map(|h| format!("sha1:{h}")))
 }
 
-/// The photos waiting for their original, by [`original_keys`]. `deleted`: those in Recently Deleted too. `asked`:
-/// only those one of these keys names (their files alone are looked for).
-fn waiting_originals(
-    library: &lcc_catalog::Catalog,
-    lib_dir: Option<&Path>,
-    deleted: bool,
-    asked: Option<&std::collections::HashSet<String>>,
-) -> HashMap<String, PhotoId> {
+/// The photos of `waiting` an import with `opts` gives their original, by [`original_keys`]. Not where suspected
+/// duplicates are imported: the file is asked for as a photo of its own then. One in Recently Deleted only where the
+/// import restores.
+fn waiting_originals<'a>(waiting: impl Iterator<Item = &'a std::sync::Arc<Photo>>, opts: &ImportOptions) -> HashMap<String, PhotoId> {
     let mut out = HashMap::new();
-    for p in library.photos().filter(|p| deleted || !p.deleted) {
+    for p in waiting.filter(|p| if p.deleted { opts.on_deleted == OnDeleted::Restore } else { !opts.import_duplicates }) {
         let earlier = p.other_content_hash();
-        let keys = || original_keys(p.content_hash.as_deref(), p.sha1.as_deref()).chain(original_keys(earlier.as_deref(), None));
-        if asked.is_some_and(|asked| !keys().any(|k| asked.contains(&k))) || !awaits_original(p, lib_dir) {
-            continue;
-        }
-        out.extend(keys().map(|k| (k, p.id)));
+        let keys = original_keys(p.content_hash.as_deref(), p.sha1.as_deref()).chain(original_keys(earlier.as_deref(), None));
+        out.extend(keys.map(|k| (k, p.id)));
     }
     out
 }
@@ -1549,6 +1548,7 @@ impl ScanInput {
             probe: s.media.file_probe.clone(),
             skip,
             library,
+            waiting: s.waiting_for_original(),
             cache: std::mem::take(&mut s.import_probes),
             companions: s.raw_jpeg_companions(),
         };
@@ -1687,7 +1687,7 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
         // (and the browsed files the library has by path: they are offered unless it has the content too)
         .chain(by_path.values().filter(|(_, c, _)| c.local).filter_map(|(_, _, h)| h.as_deref()));
     let mut seen_hash: HashMap<String, Option<u64>> =
-        library_hashes(&input.library, probed_hashes, input.skip.as_deref()).into_iter().map(|(h, id)| (h, Some(id.0))).collect();
+        library_hashes(&input.library, probed_hashes, input.skip.as_deref(), &input.waiting).into_iter().map(|(h, id)| (h, Some(id.0))).collect();
     let mut out = Vec::with_capacity(files.len());
     let mut kept = HashMap::new();
     for f in files {
@@ -1887,7 +1887,9 @@ pub struct ImportJob {
     /// content hash → a photo in Recently Deleted that has it, and its file: a match only for a
     /// file of its own that is gone ([`ImportJob::content_holder`], issue #2016)
     trashed_hash: HashMap<String, (PhotoId, String)>,
-    /// Photos waiting for their original ([`waiting_originals`]): they don't hold their content.
+    /// The photos that waited for their original when the import was set up.
+    listed: Waiting,
+    /// Those this import gives it ([`waiting_originals`]): they don't hold their content.
     waiting: HashMap<String, PhotoId>,
     probe: Option<crate::media::FileProbe>,
     file_bytes: Option<crate::merge::ByteReader>,
@@ -2159,8 +2161,7 @@ impl Prepared {
             if let Source::File { path } = &photo.source {
                 paths.insert(normalize_import_path(path), photo.id);
             }
-            if photo.content_hash.as_deref().is_some_and(|h| asked.contains(crate::sync::base_hash(h))) && awaits_original(photo, lib_dir.as_deref())
-            {
+            if photo.content_hash.as_deref().is_some_and(|h| asked.contains(crate::sync::base_hash(h))) && s.awaits_original(photo.id) {
                 continue;
             }
             match (&photo.content_hash, &photo.source) {
@@ -2303,6 +2304,7 @@ impl ImportJob {
             by_path: HashMap::new(),
             by_hash: HashMap::new(),
             trashed_hash: HashMap::new(),
+            listed: s.waiting_for_original(),
             waiting: HashMap::new(),
             probe,
             file_bytes: s.media.file_bytes.clone(),
@@ -2458,9 +2460,9 @@ impl ImportJob {
         let (library, fresh) = self.library.take()?;
         let mut by_hash = HashMap::new();
         let mut trashed = HashMap::new();
-        // (in Recently Deleted only where the import restores: skipping and importing as new go as they did)
         if !self.opts.local {
-            self.waiting = waiting_originals(&library, self.lib_dir.as_deref(), self.opts.on_deleted == OnDeleted::Restore, None);
+            let listed = self.listed.iter().filter_map(|id| library.photo(*id)).filter(|p| may_take_original(p));
+            self.waiting = waiting_originals(listed, &self.opts);
         }
         let waits: std::collections::HashSet<PhotoId> = self.waiting.values().copied().collect();
         for p in library.photos() {
@@ -3783,7 +3785,6 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
         }
     }
     // photos waiting for their original: a new file with such a photo's content becomes its file
-    let lib_dir = s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.clone());
     let asked: std::collections::HashSet<String> = prepared
         .items
         .iter()
@@ -3793,7 +3794,13 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
     let mut waiting = if opts.local || asked.is_empty() {
         HashMap::new()
     } else {
-        waiting_originals(&s.catalog, lib_dir.as_deref(), opts.on_deleted == OnDeleted::Restore, Some(&asked))
+        // (asked of the session again: what was so when the import was set up may not be any more)
+        let wanted = |p: &&std::sync::Arc<Photo>| {
+            let earlier = p.other_content_hash();
+            let keys = original_keys(p.content_hash.as_deref(), p.sha1.as_deref()).chain(original_keys(earlier.as_deref(), None));
+            keys.into_iter().any(|k| asked.contains(&k)) && s.awaits_original(p.id)
+        };
+        waiting_originals(s.catalog.photos().filter(wanted), opts)
     };
     // Local records of those files, forgotten when the file becomes the photo's (where nothing was done to them)
     let mut looked_at: HashMap<String, Vec<PhotoId>> = HashMap::new();

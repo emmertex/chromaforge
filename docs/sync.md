@@ -115,8 +115,9 @@ photo out, so it isn't offered back as this device's own. Not kept: what doesn't
 ## Importing the original
 
 A photo listed with only a thumbnail or preview carries its original's content hash. It *waits for its original* while
-its file under `<library>/Synced/` isn't there (`import::awaits_original`; not link-only photos, virtual copies or Local
-records), and then doesn't count as holding that content
+this device is in the group, the replica holds less than `full` of it, and its file under `<library>/Synced/` is known
+not to be there (`Session::awaits_original`; not link-only photos, virtual copies or Local records), and then doesn't
+count as holding that content
 (nor in the import review's background check, `import::check`):
 
 - Add, Copy and Move read, copy or move the file as any new one. At commit the waiting photo is relinked to it
@@ -126,6 +127,10 @@ records), and then doesn't count as holding that content
 - The replica's `have` becomes `full`, so the original isn't asked for and can be served; undoing the import takes that
   back.
 - A file held elsewhere that is out of reach (an unplugged drive) is not under `Synced/`: its copy is a duplicate.
+  So is the copy of an original that came and was lost since, of a photo whose group this device has left, and of one
+  whose file can't be looked at (no permission).
+- Where suspected duplicates are imported (`importDuplicates`), the file becomes a photo of its own, and the waiting one
+  goes on waiting.
 
 ## Photo identity
 

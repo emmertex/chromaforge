@@ -1462,6 +1462,14 @@ impl Session {
         false
     }
     #[cfg(target_arch = "wasm32")]
+    pub(crate) fn awaits_original(&self, _: PhotoId) -> bool {
+        false
+    }
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn waiting_for_original(&self) -> import::Waiting {
+        Default::default()
+    }
+    #[cfg(target_arch = "wasm32")]
     pub fn sync_picture_coming(&self, _: PhotoId) -> bool {
         false
     }

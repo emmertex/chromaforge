@@ -684,6 +684,19 @@ impl Session {
         (have < Depth::Full).then_some((lib, key, have))
     }
 
+    /// Whether photo `id` waits for its original, so importing that gives the photo its file: [`Session::original_elsewhere`]
+    /// as far as sync has been read (nothing is given a file on a guess), and the file is known not to be there.
+    pub(crate) fn awaits_original(&self, id: PhotoId) -> bool {
+        self.listed_without_original(id).is_some() && self.catalog.photo(id).is_some_and(|p| crate::import::may_take_original(p))
+    }
+
+    /// The photos sync lists here without their original, for an import's threads: these look for the files themselves
+    /// ([`crate::import::may_take_original`]). Goes through the photos sync knows only.
+    pub(crate) fn waiting_for_original(&self) -> crate::import::Waiting {
+        let ids = self.device_sync.lib.iter().flat_map(|l| l.ids.keys().copied());
+        ids.filter(|id| self.listed_without_original(*id).is_some()).collect::<HashSet<_>>().into()
+    }
+
     /// Whether this catalogue syncs with a group: only then can a photo's original be elsewhere.
     pub fn sync_in_group(&self) -> bool {
         self.device_sync.lib.as_ref().is_some_and(|l| l.replica.group.as_ref().is_some_and(|g| g.has(&l.replica.device)))
