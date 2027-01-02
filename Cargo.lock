@@ -5054,6 +5054,7 @@ dependencies = [
 name = "lcc-genfill"
 version = "26.53.0"
 dependencies = [
+ "jpeg-encoder",
  "lcc-brand",
  "lcc-color",
  "lcc-net",
@@ -5068,6 +5069,8 @@ dependencies = [
  "serde",
  "serde_json",
  "unicode-normalization",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]

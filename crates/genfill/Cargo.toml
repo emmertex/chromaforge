@@ -11,7 +11,7 @@ workspace = true
 [features]
 default = []
 # provider clients over HTTPS (lcc-net), API keys, the mock server; native only
-cloud = ["dep:lcc-net", "dep:png"]
+cloud = ["dep:lcc-net", "dep:png", "dep:zune-jpeg", "dep:zune-core"]
 # FLUX.2 [klein] 4B on this computer through ONNX Runtime (lcc-onnxrt; its `ort` feature brings the runtime itself)
 local = ["cloud", "dep:lcc-onnxrt", "dep:regex", "dep:unicode-normalization"]
 
@@ -29,11 +29,15 @@ lcc-readcap = { workspace = true }
 log = { workspace = true }
 lcc-net = { workspace = true, optional = true }
 png = { workspace = true, optional = true }
+# a service may answer with a JPEG
+zune-jpeg = { workspace = true, optional = true }
+zune-core = { workspace = true, optional = true }
 lcc-onnxrt = { workspace = true, optional = true }
 regex = { workspace = true, optional = true }
 unicode-normalization = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 lcc-testkit = { workspace = true }
+jpeg-encoder = { workspace = true }
 # the local model's tests run the real runtime when one is found (`<PREFIX>_ONNXRUNTIME`)
 lcc-onnxrt = { workspace = true, features = ["ort"] }

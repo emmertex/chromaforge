@@ -45,6 +45,18 @@ pub struct Wanted {
     pub variations: u32,
 }
 
+impl Wanted {
+    /// The results each area is sent for: what was chosen, within what one Generate makes and the service can give.
+    pub fn results(&self) -> u32 {
+        let n = self.variations.clamp(1, crate::genfill::MAX_VARIATIONS);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(p) = lcc_genfill::cloud::Provider::from_id(&self.provider) {
+            return lcc_genfill::cloud::variations_for(p, lcc_genfill::cloud::Intent::of(self.fill, &self.prompt), n);
+        }
+        n
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum WantedJob {
     /// Spots, as `(index, stroke key)`, in the order they are sent.

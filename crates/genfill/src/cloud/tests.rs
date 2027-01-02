@@ -1,6 +1,7 @@
 //! Every provider client against the local mock server (never the internet).
 
 use super::mock::{MockServer, mean_filler};
+use super::util::{Multipart, b64_encode, png_encode};
 use super::*;
 use std::sync::Mutex;
 
@@ -29,7 +30,7 @@ fn every_provider_round_trips_through_the_mock() {
         for (prompt, intent) in [("", Intent::Erase), ("green lawn", Intent::Fill)] {
             let r = request_as(96, 64, prompt, 2, intent);
             let out = generate(p, KEY, &at, &r, &ctl(&cancel)).unwrap_or_else(|e| panic!("{p:?} {prompt:?}: {e}"));
-            assert_eq!(out.len(), 2, "{p:?}");
+            assert_eq!(out.len(), variations_for(p, intent, 2) as usize, "{p:?} {intent:?}");
             for img in &out {
                 assert_eq!(img.rgb.len(), img.width * img.height * 3);
                 if p == Provider::OpenAi {
@@ -56,7 +57,125 @@ fn every_provider_round_trips_through_the_mock() {
     assert!(seen.iter().all(|s| s.path != "/v1/flux-pro-1.0-fill"));
     assert!(seen.iter().any(|s| s.path == "/fal-ai/object-removal/mask"));
     // fal is asked not to store the request
-    assert!(seen.iter().filter(|s| s.method == "POST" && s.path.starts_with("/fal-ai/")).all(|s| s.store_io.as_deref() == Some("0")));
+    let fal: Vec<_> = seen.iter().filter(|s| s.method == "POST" && s.path.starts_with("/fal-ai/")).collect();
+    assert!(!fal.is_empty() && fal.iter().all(|s| s.store_io.as_deref() == Some("0")));
+    // what fal hosts is to go after a day, and no other model is to stand in
+    assert!(
+        fal.iter().all(|s| s.lifecycle.as_deref() == Some(r#"{"expiration_duration_seconds":86400}"#) && s.no_fallback.as_deref() == Some("true"))
+    );
+}
+
+/// fal's object removal takes no seed: more requests would be paid for the same picture.
+#[test]
+fn fal_removal_is_bought_once_however_many_results_are_asked() {
+    for (asked, erase, other) in [(0, 1, 1), (1, 1, 1), (2, 1, 2), (4, 1, 4), (9, 1, 8), (u32::MAX, 1, 8)] {
+        assert_eq!(variations_for(Provider::Fal, Intent::Erase, asked), erase, "{asked}");
+        for (p, intent) in [(Provider::Fal, Intent::Fill), (Provider::Bfl, Intent::Erase), (Provider::OpenAi, Intent::Erase)] {
+            assert_eq!(variations_for(p, intent, asked), other, "{p:?} {intent:?} {asked}");
+        }
+    }
+    assert_eq!((requests_for(Provider::Fal, 4, true), requests_for(Provider::Fal, 4, false)), (1, 1));
+    assert_eq!(requests_for(Provider::Bfl, 4, true), 4);
+
+    let mock = MockServer::start(0, Some(KEY), mean_filler()).unwrap();
+    let at = Endpoint::mock(&mock.base).unwrap();
+    let cancel = AtomicBool::new(false);
+    let out = generate(Provider::Fal, KEY, &at, &request(64, 64, "", 4), &ctl(&cancel)).unwrap();
+    assert_eq!((out.len(), posts(&mock)), (1, 1));
+}
+
+/// fal does not say which format its object removal answers in.
+#[test]
+fn a_jpeg_answer_is_read_like_a_png_one() {
+    let mock = MockServer::start(0, Some(KEY), mean_filler()).unwrap();
+    let at = Endpoint::mock(&mock.base).unwrap();
+    let cancel = AtomicBool::new(false);
+    let mut jpeg = Vec::new();
+    jpeg_encoder::Encoder::new(&mut jpeg, 95).encode(&[200u8; 64 * 48 * 3], 64, 48, jpeg_encoder::ColorType::Rgb).unwrap();
+    // removal answers with a link, fill with the picture itself
+    for (prompt, intent) in [("", Intent::Erase), ("a lawn", Intent::Fill)] {
+        mock.answer_next_with(jpeg.clone());
+        let out = generate(Provider::Fal, KEY, &at, &request_as(64, 48, prompt, 1, intent), &ctl(&cancel)).unwrap();
+        let img = out.first().unwrap();
+        assert_eq!((img.width, img.height, img.rgb.len()), (64, 48, 64 * 48 * 3), "{intent:?}");
+        assert!(img.rgb.iter().all(|v| v.abs_diff(200) <= 3), "{intent:?}");
+    }
+    assert!(mock.seen().iter().any(|s| s.path.starts_with("/mock/sample/")));
+}
+
+#[test]
+fn a_task_not_found_is_given_the_first_thirty_seconds_only() {
+    for (age, gone) in [(0, false), (29_999, false), (30_000, true), (30_001, true), (600_000, true)] {
+        assert_eq!(bfl_task_is_gone(Duration::from_millis(age)), gone, "{age} ms");
+    }
+    let mock = MockServer::start(0, Some(KEY), mean_filler()).unwrap();
+    let at = Endpoint::mock(&mock.base).unwrap();
+    let cancel = AtomicBool::new(false);
+    let told = Told::default();
+    let c = Control { journal: Some(&told), ..ctl(&cancel) };
+    mock.drop_next("/v1/get_result", READ_TRIES as usize);
+    generate(Provider::Bfl, KEY, &at, &request(64, 64, "", 1), &c).unwrap_err();
+    told.take();
+    let (slot, addresses) = told.addresses.lock().unwrap().pop().unwrap();
+    // from here on the service does not know the task
+    mock.end_next("Task not found");
+    // a young request: waited for, and nothing says it is over
+    let young = Accepted { addresses: &addresses, asked: 1, age: Duration::from_secs(5) };
+    let impatient = Control { deadline: Duration::from_millis(600), ..c };
+    let out = fetch_result(Provider::Bfl, KEY, &at, slot, &young, &impatient);
+    assert!(matches!(&out.error, Some(GenError::Network(m)) if m.contains("too long")), "{:?}", out.error);
+    assert!(told.take().is_empty());
+    // an old one: gone, said at once, and with an error that ends a send (`Failed` would let it go on)
+    let old = Accepted { age: Duration::from_secs(30), ..young };
+    let out = fetch_result(Provider::Bfl, KEY, &at, slot, &old, &impatient);
+    assert!(
+        matches!(&out.error, Some(GenError::Provider(m)) if m.contains("no longer has this request") && m.contains("may still have been billed")),
+        "{:?}",
+        out.error
+    );
+    assert_eq!(told.take(), ["0 gone"]);
+}
+
+/// The status the mock answers `body`, posted to `path`, with.
+fn answer_to(mock: &MockServer, path: &str, content_type: &str, body: &[u8]) -> u16 {
+    use std::io::{Read, Write};
+    let mut s = std::net::TcpStream::connect(mock.base.trim_start_matches("http://")).unwrap();
+    write!(s, "POST {path} HTTP/1.1\r\nAuthorization: Key {KEY}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\r\n", body.len()).unwrap();
+    s.write_all(body).unwrap();
+    let mut reply = String::new();
+    s.read_to_string(&mut reply).unwrap();
+    reply.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap()
+}
+
+#[test]
+fn the_mock_refuses_what_the_documentation_does_not_have() {
+    let mock = MockServer::start(0, Some(KEY), mean_filler()).unwrap();
+    let png = b64_encode(&png_encode(8, 8, 3, &[9; 192]).unwrap());
+    let uri = format!("data:image/png;base64,{png}");
+    let json = |path: &str, body: Value| answer_to(&mock, path, "application/json", body.to_string().as_bytes());
+    let remove = "/fal-ai/object-removal/mask";
+    let good = serde_json::json!({"image_url": uri, "mask_url": uri, "model": "best_quality"});
+    assert_eq!(json(remove, good.clone()), 200);
+    assert_eq!(json(remove, serde_json::json!({"image_url": uri})), 422, "a required field is missing");
+    assert_eq!(json(remove, serde_json::json!({"image_url": uri, "mask_url": uri, "sync_mode": true})), 422, "no such field");
+    assert_eq!(json(remove, serde_json::json!({"image_url": uri, "mask_url": uri, "model": "best"})), 422, "no such model");
+    assert_eq!(json("/fal-ai/object-removal/masks", good), 404, "no such endpoint");
+    assert_eq!(json("/fal-ai/flux-pro/v1/fill", serde_json::json!({"image_url": uri, "mask_url": uri})), 422, "no prompt");
+    let erase = "/v1/flux-tools/erase-v1";
+    assert_eq!(json(erase, serde_json::json!({"image": png, "mask": png})), 200);
+    assert_eq!(json(erase, serde_json::json!({"image": png, "mask": png, "prompt": "x"})), 422);
+    assert_eq!(json("/v1/flux-2-pro", serde_json::json!({"input_image": png})), 422);
+    assert_eq!(json("/v1/flux-pro-1.0-fill", serde_json::json!({"image": png, "mask": png})), 404, "retired");
+    let form = |model: &str, extra: &str| {
+        let mut m = Multipart::new(7);
+        m.text("model", model).text("prompt", "x").text(extra, "1");
+        let picture = png_encode(8, 8, 3, &[9; 192]).unwrap();
+        m.file("image", "i.png", "image/png", &picture).file("mask", "m.png", "image/png", &png_encode(8, 8, 4, &[0; 256]).unwrap());
+        let (ct, body) = m.finish();
+        answer_to(&mock, "/v1/images/edits", &ct, &body)
+    };
+    assert_eq!(form("gpt-image-2", "strength"), 400, "no such field");
+    assert_eq!(form("gpt-image-9", "n"), 404, "no such model");
 }
 
 #[test]
@@ -184,7 +303,9 @@ fn provider_facts_are_complete() {
     assert_eq!(ALL[0], Provider::Local);
     assert_eq!(Provider::from_id("local"), Some(Provider::Local));
     assert!(Provider::Local.is_local() && !SERVICES.iter().any(|p| p.is_local()));
-    assert!(l.key_url.is_empty() && l.policy.url.starts_with("https://") && !l.policy.trains_by_default);
+    assert!(l.key_url.is_empty() && l.policy.url.starts_with("https://") && l.policy.training == Training::No);
+    let training = |p: Provider| p.info().policy.training.known();
+    assert_eq!((training(Provider::OpenAi), training(Provider::Bfl), training(Provider::Fal)), (Some(false), Some(true), None));
     assert_eq!(requests_for(Provider::OpenAi, 3, true), 1);
     assert_eq!(requests_for(Provider::Bfl, 3, true), 3);
     assert_eq!(openai_size(300, 100), "1536x1024");
@@ -279,7 +400,8 @@ fn a_paid_generation_is_fetched_again_not_bought_again() {
         // not over: nothing says it failed
         assert_eq!(&lines[1..], ["0 accepted"], "{p:?}");
         let (slot, addresses) = told.addresses.lock().unwrap().pop().unwrap();
-        let out = fetch_result(p, KEY, &at, slot, &addresses, 1, &c);
+        let on_record = Accepted { addresses: &addresses, asked: 1, age: Duration::ZERO };
+        let out = fetch_result(p, KEY, &at, slot, &on_record, &c);
         assert_eq!((out.images.len(), &out.error), (1, &None), "{p:?}");
         assert_eq!(posts(&mock) - before, 1, "{p:?}: not paid for again");
         assert_eq!(told.take(), ["0 replied", "0 picture 0", "0 received"], "{p:?}");

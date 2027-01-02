@@ -289,3 +289,48 @@ fn a_waiting_result_is_listed_and_only_the_person_throws_it_away() {
         assert_eq!(filled, press.starts_with("genfillRecordFetch"), "{press}");
     }
 }
+
+/// fal does not say whether it trains on uploads: neither screen answers "No" for it, and its warning is in the open.
+#[test]
+fn a_service_that_does_not_say_whether_it_trains_is_shown_so() {
+    let mut r = rig_sized("genfill-not-stated", 1, 1400.0);
+    set_key_by_user(&mut r.h.app.session, "fal", Some(KEY)).unwrap();
+    let shows = |h: &mut Headless, what: &str| h.painted_text().iter().any(|t| t.contains(what));
+    // the Send window, with Details closed
+    for (pid, caveat, in_the_open) in [("fal", "FLUX models are under", true), ("openai", "The model redraws the whole crop", false)] {
+        r.h.app.ui.genfill_provider = pid.into();
+        r.h.app.ui.genfill.providers = None;
+        r.let_it_arm();
+        r.click("button:genfillRemove");
+        assert!(r.dialog_open(), "{pid}: {:?}", r.h.app.ui.dialog);
+        assert_eq!(shows(&mut r.h, caveat), in_the_open, "{pid}");
+        r.h.app.ui.dialog = None;
+        r.h.step();
+    }
+    r.h.app.ui.dialog = Some(Dialog::Settings { tab: "genfill".into() });
+    r.settle();
+    assert!(shows(&mut r.h, "Not stated"));
+    assert_eq!(r.posts(), 0);
+}
+
+/// fal's removal makes one result, and the panel says so to someone who has chosen more.
+#[test]
+fn a_choice_of_several_removals_with_fal_is_said_to_make_one() {
+    let mut r = rig_sized("genfill-fal-one", 1, 1400.0);
+    set_key_by_user(&mut r.h.app.session, "fal", Some(KEY)).unwrap();
+    r.h.app.ui.genfill_provider = "fal".into();
+    r.h.app.ui.genfill.providers = None;
+    for (chosen, said) in [(1, false), (4, true)] {
+        r.h.app.ui.genfill_variations = chosen;
+        r.h.app.ui.genfill.plan = None;
+        r.settle();
+        assert_eq!(r.h.painted_text().iter().any(|t| t.contains("makes one result")), said, "{chosen}");
+    }
+    r.let_it_arm();
+    r.click("button:genfillRemove");
+    if r.dialog_open() {
+        r.let_it_arm();
+        r.click("button:genfillSend");
+    }
+    assert_eq!(r.posts(), 1);
+}

@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use lcc_net::{Client, ClientConfig, Method, NetError, Stage, Url};
 use serde_json::{Value, json};
 
-use util::{Multipart, b64_decode, b64_encode, data_uri_bytes, png_decode_rgb, png_encode};
+use util::{Multipart, b64_decode, b64_encode, data_uri_bytes, picture_decode_rgb, png_encode};
 
 /// A provider the app can send a crop to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -38,14 +38,34 @@ pub struct Policy {
     pub summary: &'static str,
     /// The provider's own page to read.
     pub url: &'static str,
-    /// Uploads may train models unless the user opts out in their account.
-    pub trains_by_default: bool,
+    /// Whether uploads may train models unless the user opts out in their account.
+    pub training: Training,
     /// When this summary was checked against the provider's pages.
     pub checked: &'static str,
     /// What the provider puts in results marking them AI-made (provenance metadata, invisible
     /// watermarks), as far as it says. The app keeps only the filled pixels, so metadata (C2PA)
     /// never reaches the photo or exports; a watermark in the pixels may.
     pub provenance: &'static str,
+}
+
+/// What a provider says about training its models on what it is sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Training {
+    Yes,
+    No,
+    /// Its pages do not say.
+    NotStated,
+}
+
+impl Training {
+    /// `true`, `false`, or `None` where the provider does not say.
+    pub fn known(self) -> Option<bool> {
+        match self {
+            Training::Yes => Some(true),
+            Training::No => Some(false),
+            Training::NotStated => None,
+        }
+    }
 }
 
 /// Static facts about a provider.
@@ -152,7 +172,7 @@ const LOCAL: Info = Info {
             "Runs on this computer: nothing is sent anywhere and nothing is paid for. The model (about 6.7 GB) is downloaded once, in Settings ▸ AI Models.",
         ),
         url: "https://huggingface.co/black-forest-labs/FLUX.2-klein-4B",
-        trains_by_default: false,
+        training: Training::No,
         checked: "2026-12-11",
         provenance: "",
     },
@@ -176,7 +196,7 @@ const OPENAI: Info = Info {
             "OpenAI does not use API data to train its models unless you opt in. It keeps request logs for up to 30 days to check for abuse, and may keep an image longer if its safety systems flag it (zero retention needs OpenAI's approval).",
         ),
         url: "https://developers.openai.com/api/docs/guides/your-data",
-        trains_by_default: false,
+        training: Training::No,
         checked: "2026-10-14",
         provenance: lcc_brand::msgid(
             "OpenAI says images from its API carry C2PA provenance metadata and an invisible SynthID watermark in the pixels.",
@@ -207,7 +227,7 @@ const BFL: Info = Info {
             "Black Forest Labs' API terms allow it to use what you send and receive to train its models, with no opt-out offered, and they do not allow photos of anyone under 18 or of identifiable people without their consent. Results are a link that expires after 10 minutes.",
         ),
         url: "https://bfl.ai/legal/flux-api-service-terms",
-        trains_by_default: true,
+        training: Training::Yes,
         checked: "2026-10-14",
         provenance: lcc_brand::msgid("Black Forest Labs may embed C2PA Content Credentials in results, and its terms forbid removing them."),
     },
@@ -226,11 +246,11 @@ const FAL: Info = Info {
     key_url: "https://fal.ai/dashboard/keys",
     policy: Policy {
         summary: lcc_brand::msgid(
-            "The app asks fal not to store the request (X-Fal-Store-IO: 0) and to return the result inline; fal does not say whether it trains on uploads. The model maker's terms also apply: for FLUX, Black Forest Labs' (no photos of anyone under 18).",
+            "The app asks fal not to keep the request in its history (X-Fal-Store-IO: 0), to return what Generate makes directly, and to delete the pictures it hosts after 24 hours; until then anyone with the address of a result of Remove or Fill Edges may be able to open it. fal does not say whether it trains on uploads. The model maker's terms also apply: for FLUX, Black Forest Labs' (no photos of anyone under 18).",
         ),
         url: "https://fal.ai/docs/model-apis/data-retention",
-        trains_by_default: false,
-        checked: "2026-10-14",
+        training: Training::NotStated,
+        checked: "2027-01-01",
         provenance: lcc_brand::msgid("Depends on the model; fal does not document it (FLUX: Black Forest Labs may embed C2PA Content Credentials)."),
     },
     caveat: lcc_brand::msgid("FLUX models are under Black Forest Labs' terms: not for photos of children."),
@@ -293,6 +313,13 @@ fn price_for(own_model: bool, p: Provider, intent: Intent, input: (usize, usize)
 /// The OpenAI model the user put first, if any.
 fn openai_model_override() -> Option<String> {
     lcc_brand::env("GENFILL_OPENAI_MODEL").map(|m| m.trim().to_string()).filter(|m| !m.is_empty())
+}
+
+/// The results to ask `p` for when the person wants `asked`. fal's object removal takes no seed, so more requests would
+/// be paid for the same picture.
+pub fn variations_for(p: Provider, intent: Intent, asked: u32) -> u32 {
+    let most = if p == Provider::Fal && intent == Intent::Erase { 1 } else { 8 };
+    asked.clamp(1, most)
 }
 
 /// Default provider (privacy terms, real mask, one synchronous call).
@@ -865,8 +892,8 @@ fn json_body(body: &[u8]) -> Result<Value, GenError> {
     serde_json::from_slice(body).map_err(|e| GenError::Provider(format!("unreadable reply: {e}")))
 }
 
-fn decode_png(bytes: &[u8]) -> Result<Image, GenError> {
-    let (w, h, rgb) = png_decode_rgb(bytes).map_err(GenError::Provider)?;
+fn decode_picture(bytes: &[u8]) -> Result<Image, GenError> {
+    let (w, h, rgb) = picture_decode_rgb(bytes).map_err(GenError::Provider)?;
     Ok(Image { width: w, height: h, rgb })
 }
 
@@ -985,7 +1012,7 @@ pub fn post_generation(p: Provider, key: &str, at: &Endpoint, r: &Request, ctl: 
         }
         _ => {}
     }
-    let n = r.variations.clamp(1, 8);
+    let n = variations_for(p, r.intent, r.variations);
     let started = Instant::now();
     let mut out = Vec::new();
     let done = match p {
@@ -1013,9 +1040,20 @@ fn redacted(e: GenError, key: &str) -> GenError {
     }
 }
 
-/// Fetch the result of request `slot` that the service accepted before, at `addresses` ([`Journal::accepted`]):
-/// `asked` pictures of it. Reads only: nothing is sent, and nothing is billed.
-pub fn fetch_result(p: Provider, key: &str, at: &Endpoint, slot: u32, addresses: &Value, asked: u32, ctl: &Control) -> Outcome {
+/// A request the service accepted before, as it is on record.
+#[derive(Clone, Copy, Debug)]
+pub struct Accepted<'a> {
+    /// Where its result will be ([`Journal::accepted`]).
+    pub addresses: &'a Value,
+    /// The pictures it asked for.
+    pub asked: u32,
+    /// How long ago it was sent.
+    pub age: Duration,
+}
+
+/// Fetch the result of request `slot`. Reads only: nothing is sent, and nothing is billed.
+pub fn fetch_result(p: Provider, key: &str, at: &Endpoint, slot: u32, on_record: &Accepted, ctl: &Control) -> Outcome {
+    let Accepted { addresses, asked, age } = *on_record;
     let key = key.trim();
     if key.is_empty() {
         return Outcome::failed(GenError::NoKey);
@@ -1029,7 +1067,7 @@ pub fn fetch_result(p: Provider, key: &str, at: &Endpoint, slot: u32, addresses:
     }
     let mut out = Vec::new();
     let done = match (p, text("polling"), text("status"), text("response")) {
-        (Provider::Bfl, Some(polling), ..) => bfl_collect(key, at, slot, polling, ctl, started).map(|image| out.push(image)),
+        (Provider::Bfl, Some(polling), ..) => bfl_collect(key, at, slot, polling, age, ctl, started).map(|image| out.push(image)),
         (Provider::Fal, _, Some(status), Some(response)) => fal_collect(key, at, slot, (status, response), asked.clamp(1, 8), ctl, started, &mut out),
         _ => Err(GenError::Provider("there is nothing to fetch this result by".into())),
     };
@@ -1145,7 +1183,7 @@ fn openai_with(
             match bytes.and_then(|bytes| {
                 came = true;
                 ctl.journal(|j| j.picture(slot, k as u32, &bytes));
-                decode_png(&bytes)
+                decode_picture(&bytes)
             }) {
                 Ok(image) => out.push(image),
                 Err(e) => {
@@ -1254,11 +1292,21 @@ fn bfl(key: &str, at: &Endpoint, r: &Request, i: u32, ctl: &Control, started: In
     let v = json_body(&reply)?;
     let polling = v.get("polling_url").and_then(Value::as_str).ok_or_else(|| GenError::Provider("no polling address in the reply".into()))?;
     ctl.journal(|j| j.accepted(i, &json!({"polling": polling})));
-    bfl_collect(key, at, i, polling, ctl, started)
+    bfl_collect(key, at, i, polling, Duration::ZERO, ctl, started)
 }
 
-/// Wait for and download what BFL accepted at `polling`.
-fn bfl_collect(key: &str, at: &Endpoint, i: u32, polling: &str, ctl: &Control, started: Instant) -> Result<Image, GenError> {
+/// How long after a task was sent BFL may still answer "Task not found" for one it is only starting on. Later, the
+/// task is gone (its results last 10 minutes; how long it keeps the task itself it does not say).
+const BFL_NOT_FOUND_GRACE: Duration = Duration::from_secs(30);
+
+/// Whether "Task not found" is the last word on a task sent `age` ago.
+fn bfl_task_is_gone(age: Duration) -> bool {
+    age >= BFL_NOT_FOUND_GRACE
+}
+
+/// Wait for and download what BFL accepted at `polling`, `age` ago.
+fn bfl_collect(key: &str, at: &Endpoint, i: u32, polling: &str, age: Duration, ctl: &Control, started: Instant) -> Result<Image, GenError> {
+    let called = Instant::now();
     let polling = at.follow(Provider::Bfl, polling)?;
     let headers = [("x-key", key.to_string())];
     let over = |e: GenError| {
@@ -1268,6 +1316,11 @@ fn bfl_collect(key: &str, at: &Endpoint, i: u32, polling: &str, ctl: &Control, s
     let (res, reply) =
         poll(Provider::Bfl, i, key, &polling, &headers, ctl, started, |v| match v.get("status").and_then(Value::as_str).unwrap_or_default() {
             "Ready" => Ok(true),
+            "Task not found" if bfl_task_is_gone(age.saturating_add(called.elapsed())) => {
+                ctl.journal(|j| j.gone(i));
+                // (not `Failed`: that lets a send go on to its next area, and a service losing requests would lose those too)
+                Err(GenError::Provider("the service no longer has this request (it may have expired); it may still have been billed".into()))
+            }
             "Pending" | "Reasoning" | "Generating" | "Queued" | "Task not found" => Ok(false),
             s if s.contains("Moderated") => Err(over(GenError::Refused(s.to_string()))),
             s @ ("Error" | "Failed") => Err(over(GenError::Failed(format!("status {s}")))),
@@ -1278,10 +1331,13 @@ fn bfl_collect(key: &str, at: &Endpoint, i: u32, polling: &str, ctl: &Control, s
     let bytes = fetch_bytes(Provider::Bfl, at, sample, ctl)?;
     ctl.journal(|j| j.picture(i, 0, &bytes));
     // (what cannot be read is not what was paid for: it stays to be fetched again)
-    let image = decode_png(&bytes)?;
+    let image = decode_picture(&bytes)?;
     ctl.journal(|j| j.received(i));
     Ok(image)
 }
+
+/// How long fal is asked to keep what it hosts for a request.
+const FAL_KEEP_SECONDS: u32 = 24 * 60 * 60;
 
 #[allow(clippy::too_many_arguments)]
 fn fal(key: &str, at: &Endpoint, r: &Request, n: u32, ctl: &Control, started: Instant, post: &Posting, out: &mut Vec<Image>) -> Result<(), GenError> {
@@ -1293,6 +1349,10 @@ fn fal(key: &str, at: &Endpoint, r: &Request, n: u32, ctl: &Control, started: In
         ("Content-Type", "application/json".to_string()),
         ("Accept", "application/json".to_string()),
         ("X-Fal-Store-IO", "0".to_string()),
+        // what fal hosts for a request goes after a day (its default is the account's setting, "forever" if unset)
+        ("X-Fal-Object-Lifecycle-Preference", json!({"expiration_duration_seconds": FAL_KEEP_SECONDS}).to_string()),
+        // the person chose this model: fal is not to hand the picture to another one
+        ("x-app-fal-disable-fallback", "true".to_string()),
     ];
     let one = |slot: u32, model: &str, body: Value, asked: u32, out: &mut Vec<Image>| -> Result<(), GenError> {
         let body = serde_json::to_vec(&body).map_err(|e| GenError::Provider(e.to_string()))?;
@@ -1391,7 +1451,7 @@ fn fal_collect(
             Ok(bytes) => {
                 ctl.journal(|j| j.picture(slot, k as u32, &bytes));
                 came += 1;
-                match decode_png(&bytes) {
+                match decode_picture(&bytes) {
                     Ok(image) => out.push(image),
                     Err(e) => {
                         unreadable.get_or_insert(e);
@@ -1441,7 +1501,7 @@ fn local(r: &Request, ctl: &Control) -> Result<Vec<Image>, GenError> {
 
 /// Requests a generation of `variations` results takes with `p` (cost estimate).
 pub fn requests_for(p: Provider, variations: u32, remove: bool) -> u32 {
-    let n = variations.clamp(1, 8);
+    let n = variations_for(p, if remove { Intent::Erase } else { Intent::Fill }, variations);
     match p {
         Provider::OpenAi => n.div_ceil(OPENAI.per_request),
         Provider::Fal if !remove => n.div_ceil(FAL.per_request),

@@ -73,7 +73,7 @@ impl Token {
         !view.edges
             && view.photo == self.wanted.photo
             && view.provider == self.wanted.provider
-            && view.variations == self.wanted.variations
+            && view.variations == self.wanted.results()
             && (t.areas, u64::from(t.requests), t.left_out) == (1, self.requests, 0)
             && t.usd() == Some(self.usd)
             && view.key_hint == self.key_hint
@@ -306,9 +306,10 @@ pub(crate) fn body(app: &mut LccApp, ui: &mut egui::Ui, plan: &str) {
             }
         }
     }
-    let trains = policy.get("trainsByDefault") == Some(&Value::Bool(true));
+    // a service that may train, or does not say, has its caveat in the open; only a plain "no" puts it under Details
+    let may_train = policy.get("trainsByDefault") != Some(&Value::Bool(false));
     let caveat = crate::i18n::tr(&text(&p, "caveat")).to_string();
-    if trains && !caveat.is_empty() {
+    if may_train && !caveat.is_empty() {
         caution(ui, caveat.clone());
     }
     egui::CollapsingHeader::new(crate::i18n::tr("Details")).id_salt("genfill-send-details").default_open(false).show(ui, |ui| {
@@ -331,7 +332,7 @@ pub(crate) fn body(app: &mut LccApp, ui: &mut egui::Ui, plan: &str) {
             )
             .to_string(),
         );
-        if !trains && !caveat.is_empty() {
+        if !may_train && !caveat.is_empty() {
             line(ui, caveat.clone());
         }
         let r = ui.link(crate::i18n::tr_format!("Read {name}'s policy", name = name));

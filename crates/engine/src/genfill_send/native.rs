@@ -12,12 +12,12 @@ use lcc_catalog::PhotoId;
 use lcc_develop::{DevelopSettings, Spot, SpotMode};
 use lcc_genfill::PatchLayer;
 use lcc_genfill::cloud::keys::KeySource;
-use lcc_genfill::cloud::{Control, Endpoint, GenError, Image, Intent, Journal, Outcome, Posting, Price, Provider, Request};
+use lcc_genfill::cloud::{Accepted, Control, Endpoint, GenError, Image, Intent, Journal, Outcome, Posting, Price, Provider, Request};
 use lcc_raster::Rgb32f;
 
 use super::{Job, NEEDS_PRESS, OnRecord, PLAN_TTL, PlanView, Totals, Wanted, WantedJob};
 use crate::activity::Cancel;
-use crate::genfill::{Generated, JobState, Limits, MAX_REQUESTS, MAX_VARIATION_BYTES, MAX_VARIATIONS, PatchCache, Plan, Record};
+use crate::genfill::{Generated, JobState, Limits, MAX_REQUESTS, MAX_VARIATION_BYTES, PatchCache, Plan, Record};
 use crate::genfill_records as records;
 use crate::{Session, genfill};
 
@@ -641,7 +641,8 @@ fn fetch_pending(rec: &Recovery, id: &str, cancel: &AtomicBool) -> Vec<String> {
         let Some(addresses) = &r.addresses else { continue };
         let journal = records::Writer::new(&rec.dir, id, r.asked);
         let ctl = Control { cancel, stall: STALL, deadline: DEADLINE, journal: Some(&journal) };
-        let out = lcc_genfill::cloud::fetch_result(provider, key, at, slot, addresses, r.asked, &ctl);
+        let on_record = Accepted { addresses, asked: r.asked, age: r.age() };
+        let out = lcc_genfill::cloud::fetch_result(provider, key, at, slot, &on_record, &ctl);
         errors.extend(journal.broken());
         errors.extend(out.error.map(|e| e.to_string()));
     }
@@ -775,7 +776,7 @@ impl Session {
                 tally.add(provider, intent, send, 1);
             }
             WantedJob::Areas(areas) => {
-                let n = wanted.variations.clamp(1, MAX_VARIATIONS);
+                let n = wanted.results();
                 let lim = Limits::for_provider(provider);
                 let mut planned = 0;
                 for (index, stroke) in areas {
@@ -884,7 +885,7 @@ impl Session {
         if p.width >= 16 && p.height >= 16 {
             self.genfill_estimate(wanted)?;
         }
-        let n = wanted.variations.clamp(1, MAX_VARIATIONS);
+        let n = wanted.results();
         let on_record = records::read_all(&self.genfill_dir(wanted.photo));
         // (a result waiting for a file that has since changed, or that could not be fetched, is not had by this send:
         // its area would be paid for again)
